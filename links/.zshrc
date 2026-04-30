@@ -185,3 +185,6 @@ fi
 # Profiling output
 # =============================================================================
 [[ -n "$ZSH_PROFILE" ]] && zprof
+
+# Google Drive auto-mount (managed by drive-mount plugin)
+[ -f ~/.claude/drive-mount-scripts/auto-mount.sh ] && ( source ~/.claude/drive-mount-scripts/auto-mount.sh ) &>/dev/null & disown
