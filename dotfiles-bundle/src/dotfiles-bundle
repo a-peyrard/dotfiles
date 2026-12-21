@@ -237,16 +237,22 @@ def compute_deploy_excludes(
     conflicts: list[str],
     no_manifest: list[str],
     push_force: bool,
+    package_files: list[str] = (),
+    only: list[str] = (),
 ) -> list[str]:
     """Files to hold back from the push so it cannot clobber remote-side changes.
 
-    Forcing returns an empty list, deliberately overwriting the remote with
-    local state — this is the old 'deploy --force' behaviour.
+    Forcing holds back none of those, deliberately overwriting the remote with
+    local state — this is the old 'deploy --force' behaviour. With --only, every
+    package file outside it is held back too, forced or not: the push rsyncs the
+    whole package, and the remote-changed lists were narrowed to --only
+    (2026-12-03: one file asked, 80 deployed over newer remote copies).
     """
+    outside = [p for p in package_files if not filter_paths_by_only([p], only)] if only else []
     if push_force:
-        return []
+        return outside
 
-    return remote_only + conflicts + no_manifest
+    return remote_only + conflicts + no_manifest + outside
 
 
 def filter_paths_by_only(paths: list[str], only_patterns: list[str]) -> list[str]:
@@ -289,6 +295,7 @@ class Destination:
     name: str
     target: str
     ssh_opts: str = ""
+    control_path: str = ""
     default_bundle: str | None = None
 
 
@@ -381,6 +388,11 @@ class BundleResolver:
         if bundle.extends:
             parent = self.resolve(bundle.extends)
             bundle = self._merge_bundles(parent, bundle)
+
+        # bundle.toml.private (dotfiles-private, linked here) adds the entries that name private things
+        private_path = self.bundles_dir / name / "bundle.toml.private"
+        if private_path.exists():
+            bundle = self._merge_bundles(bundle, self._parse_bundle(name, load_toml(private_path)))
 
         self._resolving.discard(name)
         self._cache[name] = bundle
@@ -627,7 +639,7 @@ class OverrideManager:
                 continue
 
             # Skip special files
-            if override_file.name in ("bundle.toml", "destination.private", "destination.private.example"):
+            if override_file.name in ("bundle.toml", "bundle.toml.private", "destination.private", "destination.private.example"):
                 continue
 
             parsed = self._parse_override_filename(override_file, override_dir, relative_path)
@@ -859,6 +871,7 @@ def load_destination_for_bundle(bundle_name: str, bundles_dir: Path | None = Non
         name=bundle_name,
         target=data.get("target", ""),
         ssh_opts=data.get("ssh_opts", ""),
+        control_path=data.get("control_path", ""),
         default_bundle=bundle_name,
     )
 
@@ -1054,6 +1067,21 @@ class Deployer:
             host = target
 
         self._control_host = host
+
+        # A master opened outside the sync (tmux-remote's, through the ET tunnel): ride it
+        if self.destination.control_path:
+            check = subprocess.run(
+                ["ssh", "-O", "check", "-o", f"ControlPath={self.destination.control_path}", host],
+                capture_output=True, text=True,
+            )
+            if check.returncode != 0:
+                die(
+                    f"No SSH connection to reuse at {self.destination.control_path}.\n"
+                    "Open it first (`tmux-remote health` says how: the server's devs tab, or prefix C), then sync again."
+                )
+            self._control_path = self.destination.control_path
+            return True
+
         self._control_path = f"/tmp/dotfiles-bundle-ssh-{os.getpid()}"
 
         ssh_opts = self.destination.ssh_opts.split() if self.destination.ssh_opts else []
@@ -1070,12 +1098,13 @@ class Deployer:
         return True
 
     def stop_multiplexing(self):
-        """Close the SSH ControlMaster connection."""
+        """Close the SSH ControlMaster connection, unless the sync only rode it."""
         if self._control_path and self._control_host:
-            subprocess.run(
-                ["ssh", "-O", "exit", "-o", f"ControlPath={self._control_path}", self._control_host],
-                capture_output=True, text=True,
-            )
+            if not self.destination.control_path:
+                subprocess.run(
+                    ["ssh", "-O", "exit", "-o", f"ControlPath={self._control_path}", self._control_host],
+                    capture_output=True, text=True,
+                )
             self._control_path = None
 
     def _ssh_opts(self) -> list[str]:
@@ -1083,6 +1112,9 @@ class Deployer:
         opts = self.destination.ssh_opts.split() if self.destination.ssh_opts else []
         if self._control_path:
             opts.extend(["-o", f"ControlPath={self._control_path}"])
+            if self.destination.control_path:
+                # No new connection if the master drops mid-sync (it would ask for a second factor)
+                opts.extend(["-o", "ControlMaster=no", "-o", "BatchMode=yes"])
         return opts
 
     def preview(self, package_dir: Path, extra_excludes: list[str] | None = None) -> tuple[list[str], list[str]]:
@@ -1861,7 +1893,7 @@ def cmd_show(args):
     override_dir = BUNDLES_DIR / args.name
     if override_dir.exists() and any(override_dir.iterdir()):
         header(f"{Color.MAGENTA}OVERRIDES:{Color.RESET}")
-        skip_files = {"bundle.toml", "destination.private", "destination.private.example"}
+        skip_files = {"bundle.toml", "bundle.toml.private", "destination.private", "destination.private.example"}
         for override_file in sorted(override_dir.rglob("*")):
             if override_file.is_file() and override_file.name not in skip_files:
                 rel = override_file.relative_to(override_dir)
@@ -2200,7 +2232,8 @@ def cmd_sync(args):
             f"No destination configured for bundle '{bundle_name}'.\n"
             f"Create bundles/{bundle_name}/destination.private with:\n"
             f"  target = \"user@host:~\"\n"
-            f"  ssh_opts = \"\"  # optional"
+            f"  ssh_opts = \"\"  # optional\n"
+            f"  control_path = \"\"  # optional: an open SSH master to reuse"
         )
 
     do_apply = args.apply or args.yes
@@ -2515,8 +2548,11 @@ def cmd_sync(args):
         # --- Phase 3: Deploy local-only changes ---
         deployed_count = 0
         if not pull_only and (deploy_count or push_force):
+            package_files = [
+                str(p.relative_to(package_dir)) for p in package_dir.rglob("*") if not p.is_dir()
+            ]
             deploy_excludes = compute_deploy_excludes(
-                remote_only_files, conflict_files, no_manifest_files, push_force
+                remote_only_files, conflict_files, no_manifest_files, push_force, package_files, only
             )
             changes, _ = deployer.preview(package_dir, extra_excludes=deploy_excludes)
             if changes:

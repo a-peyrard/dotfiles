@@ -5,10 +5,15 @@ target = "linux"
 
 [files]
 include = [
+    ".agents/",
     ".aliases",
     ".bin/",
     ".claude/",
     ".local/bin/",
+    ".config/agent-sessions/codex-hooks.json",
+    ".config/agent-sessions/jump-link",
+    ".config/agent-sessions/muse-hooks.json",
+    ".config/agent-sessions/servers.toml",
     ".config/devbridge/",
     ".config/nvim/",
     ".config/starship.toml",
@@ -17,9 +22,11 @@ include = [
     ".gitconfig",
     ".gitignore_global",
     ".tmux.conf",
+    ".tmux/themes/",
     ".vimrc",
     ".zshenv",
     ".zshrc",
+    ".zsh_completions/",
     ".zsh_completions.private/",
 ]
 exclude = [
@@ -33,8 +40,13 @@ exclude = [
     ".bin/color",
     ".bin/create-problem",
     ".bin/dotfiles-bundle",
+    ".zsh_completions/_dotfiles-bundle",
     ".bin/dotfiles-package",
     ".bin/fix_virtualenv",
+    ".bin/agent-jump-click",  # the Mac's: what a ping's click runs
+    ".bin/agent-jump-link",  # the Mac's listener for a Slack ping's link
+    ".bin/tile-first-tab.sh",  # AeroSpace
+    ".zsh_completions/_agent-jump-link",
     ".bin/local-tmux",
     # ".bin/notify",  # now works on devserver via devbridge
     ".bin/pushn",
@@ -51,9 +63,23 @@ exclude = [
     ".env.d/common/14_docker.env",
     ".env.d/common/33_pyenv.env",
     ".config/devbridge/handlers/notify",
+    ".config/devbridge/handlers/open-url",
+    ".config/devbridge/handlers/jump",
+    ".config/devbridge/handlers/jump-back",
+    ".config/devbridge/handlers/jump-ping",
+    ".config/devbridge/handlers/jump-trace",
+    ".config/devbridge/handlers/notify-remove",
+    ".config/devbridge/checks/editor-url",
+    ".config/devbridge/checks/nvim-remote",
     ".config/nvim/lua/plugins/codeium.lua",
     ".config/nvim/lazy-lock.json",
-    # Claude runtime data (not config — only deploy CLAUDE.md + commands/)
+    # Links into ~/.agents (rules and skills): the bundle carries their targets under .agents/
+    ".claude/CLAUDE.md",
+    ".claude/skills/",
+    ".claude/commands/",
+    # A plugin copy that is a git repo of its own, installed apart
+    ".agents/plugins/",
+    # Claude runtime data (not config)
     ".claude/file-history/",
     ".claude/projects/",
     ".claude/sessions/",
@@ -66,17 +92,20 @@ exclude = [
     ".claude/todos/",
     ".claude/paste-cache/",
     ".claude/shell-snapshots/",
-    ".claude/plugin-market/",
-    ".claude/drive-mount-scripts/",
     ".claude/history.jsonl",
     ".claude/settings.json",
     ".claude/settings.json.*",
     ".claude/stats-cache.json",
-    ".claude/.plugin-templates-manifest.json",
     ".claude/image-cache/",
     ".claude/statusline-costs/",
     ".claude/usage-data/",
     ".claude/infra-audit.log",
+    ".claude/telemetry/",
+    ".claude/dcr/",
+    ".claude/brain-nudge/",
+    ".claude/cache/",
+    ".claude/code-video-sessions/",
+    ".claude/state/",
     # Python cache
     "**/__pycache__/",
 ]
@@ -122,4 +151,16 @@ ignore = [
     # Claude runtime state
     ".claude/.last-cleanup",
     ".claude/dcr/",
+    ".claude/telemetry/",
+    ".claude/brain-nudge/",
+    ".claude/cache/",
+    ".claude/code-video-sessions/",
+    ".claude/restore-settings.json",
+    ".claude/mcp-needs-auth-cache.json",
+    ".claude/dojo-settings.json",
+    ".claude/state/",
+    # Devserver's archive of retired skills (git history has them)
+    ".claude/skills-retired/",
+    # Disabled env files (only *.env is sourced)
+    ".env.d/**/*.off",
 ]

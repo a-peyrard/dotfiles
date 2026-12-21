@@ -5,6 +5,7 @@ Run with: uv run pytest tests/test_dotfiles_bundle.py -v
 """
 
 import json
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -59,6 +60,7 @@ read_last_sync = dotfiles_bundle.read_last_sync
 bundle_sync_status = dotfiles_bundle.bundle_sync_status
 filter_paths_by_only = dotfiles_bundle.filter_paths_by_only
 compute_deploy_excludes = dotfiles_bundle.compute_deploy_excludes
+load_destination_for_bundle = dotfiles_bundle.load_destination_for_bundle
 BundleConfig = dotfiles_bundle.BundleConfig
 BundleResolver = dotfiles_bundle.BundleResolver
 FileResolver = dotfiles_bundle.FileResolver
@@ -66,6 +68,8 @@ OverrideManager = dotfiles_bundle.OverrideManager
 PackageBuilder = dotfiles_bundle.PackageBuilder
 ResolvedFile = dotfiles_bundle.ResolvedFile
 FileProvenance = dotfiles_bundle.FileProvenance
+Deployer = dotfiles_bundle.Deployer
+Destination = dotfiles_bundle.Destination
 
 
 # ============================================================================
@@ -428,6 +432,42 @@ install = ["tmux"]
         assert config.files_include == [".zshrc", ".gitconfig", ".vimrc"]
         assert config.files_exclude == [".bin/"]
         assert config.packages_install == ["git", "vim", "tmux"]
+
+    def test_bundle_resolver_should_add_the_private_bundle_lists(self, mock_repo: MockDotfilesRepo):
+        # GIVEN a bundle whose private bundle.toml.private adds entries that name private things
+        mock_repo.create_bundle(
+            "server",
+            """
+[bundle]
+name = "server"
+target = "linux"
+
+[runtime]
+exclude = [".claude/projects/"]
+
+[pull]
+ignore = [".cache/"]
+""",
+        )
+        (mock_repo.bundles_dir / "server" / "bundle.toml.private").write_text(
+            """
+[runtime]
+exclude = [".claude/private-plugin/"]
+
+[pull]
+ignore = [".private-tool.log"]
+"""
+        )
+        resolver = BundleResolver(mock_repo.bundles_dir)
+
+        # WHEN
+        config = resolver.resolve("server")
+
+        # THEN its lists come after the public ones; the rest is the public file's
+        assert config.name == "server"
+        assert config.target == "linux"
+        assert config.runtime_exclude == [".claude/projects/", ".claude/private-plugin/"]
+        assert config.pull_ignore == [".cache/", ".private-tool.log"]
 
     def test_bundle_resolver_should_list_all_bundles(self, mock_repo: MockDotfilesRepo):
         # GIVEN
@@ -2103,3 +2143,125 @@ class TestComputeDeployExcludes:
 
         # THEN
         assert result == []
+
+    def test_compute_deploy_excludes_should_hold_back_every_file_outside_only(self):
+        # GIVEN a sync restricted to one file, the remote-changed lists narrowed to it (2026-12-03:
+        # the push then sent the whole package, 80 files over newer remote copies)
+        package = [".zshrc", ".local/bin/agent-notify", ".config/agent-sessions/jump-link"]
+
+        # WHEN
+        result = compute_deploy_excludes(
+            [], [], [], push_force=False, package_files=package, only=[".config/agent-sessions/jump-link"]
+        )
+
+        # THEN only that file can go out
+        assert sorted(result) == [".local/bin/agent-notify", ".zshrc"]
+
+    def test_compute_deploy_excludes_should_hold_back_files_outside_only_even_when_forcing(self):
+        # GIVEN a forced push restricted to .local/bin/
+        package = [".zshrc", ".local/bin/agent-notify"]
+
+        # WHEN
+        result = compute_deploy_excludes(
+            [".local/bin/agent-notify"], [], [], push_force=True, package_files=package, only=[".local/bin/"]
+        )
+
+        # THEN forcing overwrites within --only, never outside it
+        assert result == [".zshrc"]
+
+
+# ============================================================================
+# Deployer: riding an SSH master opened outside the sync
+# ============================================================================
+
+
+RIDDEN = "/tmp/ssh-ctrl-me@host.example"
+
+
+class FakeRun:
+    """Stands in for subprocess.run: records each command, answers with `returncode`."""
+
+    def __init__(self, returncode: int = 0):
+        self.returncode = returncode
+        self.calls: List[List[str]] = []
+
+    def __call__(self, cmd: List[str], **kwargs) -> subprocess.CompletedProcess:
+        self.calls.append(cmd)
+        return subprocess.CompletedProcess(cmd, self.returncode, "", "")
+
+
+class TestDeployerControlPath:
+    """Tests for `control_path`: the sync rides a master it didn't open (tmux-remote's)."""
+
+    def test_start_multiplexing_should_ride_the_master_when_it_is_alive(self, monkeypatch):
+        # GIVEN a destination with a control path, and a live master there
+        run = FakeRun(returncode=0)
+        monkeypatch.setattr(dotfiles_bundle.subprocess, "run", run)
+        deployer = Deployer(Destination(name="d", target="me@host.example:~", control_path=RIDDEN))
+
+        # WHEN
+        started = deployer.start_multiplexing()
+
+        # THEN it only checks that master, and every later ssh call rides it without prompting
+        assert started
+        assert run.calls == [["ssh", "-O", "check", "-o", f"ControlPath={RIDDEN}", "me@host.example"]]
+        assert deployer._ssh_opts() == [
+            "-o", f"ControlPath={RIDDEN}", "-o", "ControlMaster=no", "-o", "BatchMode=yes",
+        ]
+
+    def test_start_multiplexing_should_stop_with_how_to_open_it_when_the_master_is_down(
+        self, monkeypatch, capsys
+    ):
+        # GIVEN no live master at the control path
+        run = FakeRun(returncode=255)
+        monkeypatch.setattr(dotfiles_bundle.subprocess, "run", run)
+        deployer = Deployer(Destination(name="d", target="me@host.example:~", control_path=RIDDEN))
+
+        # WHEN
+        with pytest.raises(SystemExit):
+            deployer.start_multiplexing()
+
+        # THEN it says how to open it, and opened no connection of its own
+        err = capsys.readouterr().err
+        assert RIDDEN in err
+        assert "Open it first" in err
+        assert len(run.calls) == 1
+
+    def test_stop_multiplexing_should_leave_a_ridden_master_open(self, monkeypatch):
+        # GIVEN a sync riding a live master
+        run = FakeRun(returncode=0)
+        monkeypatch.setattr(dotfiles_bundle.subprocess, "run", run)
+        deployer = Deployer(Destination(name="d", target="me@host.example:~", control_path=RIDDEN))
+        deployer.start_multiplexing()
+        run.calls.clear()
+
+        # WHEN
+        deployer.stop_multiplexing()
+
+        # THEN the master stays up for its owner
+        assert run.calls == []
+
+    def test_start_multiplexing_should_open_its_own_master_without_a_control_path(self, monkeypatch):
+        # GIVEN a destination without a control path
+        run = FakeRun(returncode=0)
+        monkeypatch.setattr(dotfiles_bundle.subprocess, "run", run)
+        deployer = Deployer(Destination(name="d", target="me@host.example:~"))
+
+        # WHEN
+        deployer.start_multiplexing()
+
+        # THEN it opens its own master, as before
+        assert run.calls[0][:2] == ["ssh", "-fNM"]
+
+    def test_load_destination_should_read_the_control_path(self, tmp_path):
+        # GIVEN a destination file with a control path
+        (tmp_path / "b").mkdir()
+        (tmp_path / "b" / "destination.private").write_text(
+            f'target = "me@host.example:~"\ncontrol_path = "{RIDDEN}"\n'
+        )
+
+        # WHEN
+        dest = load_destination_for_bundle("b", bundles_dir=tmp_path)
+
+        # THEN
+        assert dest.control_path == RIDDEN

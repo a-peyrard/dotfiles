@@ -2,34 +2,22 @@
 /.claude/
 links/.config/nvim/.claude/
 
-# Claude runtime data (not worth versioning)
-links/.claude/file-history/
-links/.claude/projects/
-links/.claude/sessions/
-links/.claude/session-env/
-links/.claude/plugins/
-links/.claude/meta/
-links/.claude/backups/
-links/.claude/plans/
-links/.claude/tasks/
-links/.claude/todos/
-links/.claude/paste-cache/
-links/.claude/shell-snapshots/
-links/.claude/plugin-market/
-links/.claude/drive-mount-scripts/
-links/.claude/image-cache/
-links/.claude/statusline-costs/
-links/.claude/usage-data/
-links/.claude/dcr/
-links/.claude/history.jsonl
-links/.claude/settings.json
-links/.claude/settings.json.*
-links/.claude/settings.local.json
-links/.claude/stats-cache.json
-links/.claude/.plugin-templates-manifest.json
-links/.claude/.last-cleanup
-links/.claude/infra-audit.log
+# links/.claude: only the keybindings and the public personas are versioned here; the rest is
+# Claude's runtime data, plugins' files, or private links (dotfiles-private-link: memory, skills,
+# agents, private personas). A new public file there needs its own ! line.
+links/.claude/*
+!links/.claude/keybindings.json
+!links/.claude/personas/
+links/.claude/personas/*
+!links/.claude/personas/ai-augustin.md
+!links/.claude/personas/ai-infra.md
+!links/.claude/personas/ai-justin.md
+!links/.claude/personas/ai-reviewer.md
+!links/.claude/personas/grumpy.md
+!links/.claude/personas/verifier.md
 **/CLAUDE.md
+links/.agents/AGENTS.md
+links/.config/nvim/AGENTS.md
 links/.vim/swaps
 links/.config/nvim/lazy-lock.json
 .netrwhist
@@ -45,15 +33,58 @@ bundles/**/.deploy.log
 # Private repo symlinks (created by dotfiles-private-link)
 links/.private-bin/*
 !links/.private-bin/.gitkeep
-links/.claude/oncall-prompt.md
-links/.claude/memory/private/
-links/.claude/personas/persona-c3.md
-links/.claude/personas/ai-msl.md
-links/.claude/personas/ai-dataeng.md
-links/.claude/commands/knowledge-harvest.md
-links/.claude/commands/noob.md
-links/.claude/commands/commit-sync.md
-# Private (via dotfiles-private-link) or plugin-market symlinks
-links/.claude/skills/
+links/.env.d/common/45_tmux_remote.env
+links/.local/bin/tbench-run
+links/.local/bin/agent-detect-fixtures/
+links/.local/bin/agent-metrics-fixtures/
+links/.local/bin/agent-copy-fixtures/
+links/.local/bin/agent-tower-fixtures/
+links/.local/bin/agent-native-fixtures/
+links/.config/agent-sessions/
+links/.local/bin/agent-urgent
+links/.local/bin/agent-urgent-test
+links/.local/bin/completions/_agent-urgent
+links/.local/bin/agent-hooks-fixtures/
+links/.local/bin/agent-codex-hooks
+links/.local/bin/agent-codex-hooks-test
+links/.local/bin/completions/_agent-codex-hooks
+links/.local/bin/completions/_agent-codex-hooks-test
+links/.local/bin/agents-layout
+links/.local/bin/agents-layout-test
+links/.local/bin/completions/_agents-layout
+links/.local/bin/completions/_agents-layout-test
+links/.local/bin/para-rename
+links/.local/bin/para-rename-test
+links/.local/bin/completions/_para-rename
+links/.local/bin/completions/_para-rename-test
+# The agent tooling's private files: ~/.local/bin/agent-tooling.private-files and its private
+# companion agent-tooling.private-files.site list them
+links/.local/bin/agent-site-lib
+links/.local/bin/agent_site.py
+links/.local/bin/agent-tooling.private-files.site
+links/.local/bin/agent-sync
+links/.local/bin/agent-sync-test
+links/.local/bin/completions/_agent-sync
+links/.local/bin/agent-doctor
+links/.local/bin/agent-doctor-test
+links/.local/bin/completions/_agent-doctor
+links/.local/bin/nvc-test
+links/.config/nvim/lua/claude/review.lua
+# Private (via dotfiles-private-link) or plugin-installed symlinks
+links/.agents/skills/*
+!links/.agents/skills/ascii-art/
 lib/
 userscripts/
+
+# Alfred: alfred/ is Alfred's sync folder (Alfred → Advanced → Syncing, 2026-12-12). Versioned: the
+# preferences, each Mac's window position and hotkey (preferences/local/<hash>/), themes and the generic
+# workflows. Never the clipboard settings, snippets or Alfred Remote, nor a workflow's own settings
+# (workflows/*/prefs.plist: API keys). The internal workflows live in dotfiles-private (alfred/workflows/),
+# linked into the bundle as workflows/<name>.private (ignored by *.private); alfred/workflows/ here holds
+# dotfiles-private-link's per-file links to them
+alfred/Alfred.alfredpreferences/**/*clipboard*
+alfred/Alfred.alfredpreferences/snippets/
+alfred/Alfred.alfredpreferences/remote/
+alfred/Alfred.alfredpreferences/preferences/remote/
+alfred/Alfred.alfredpreferences/workflows/*/prefs.plist
+alfred/workflows/

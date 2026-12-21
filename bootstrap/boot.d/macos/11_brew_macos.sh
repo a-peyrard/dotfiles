@@ -43,6 +43,11 @@ pkg_install "woff2" ${dry_run}
 # macOS-specific utilities
 pkg_install "cliclick" ${dry_run}
 
+# Notifications that run a command on a click (the notify devbridge handler: a click on an agent's
+# ping runs agent-jump-click). macOS refuses it until it's opened once as an app and allowed:
+# open "$(brew --prefix terminal-notifier)/terminal-notifier.app" --args -message test
+pkg_install "terminal-notifier" ${dry_run}
+
 # Window management (AeroSpace)
 pkg_add_tap "nikitabobko/tap" ${dry_run}
 pkg_install_cask "nikitabobko/tap/aerospace" ${dry_run}
