@@ -46,8 +46,10 @@ end
 --- Open an interactive diff review
 ---@param file string Absolute path to the original file
 ---@param proposed_file string Path to temp file with proposed content
----@param review_id string Unique ID for this review session
-function M.open(file, proposed_file, review_id)
+---@param opts? { report?: boolean } report = false: don't send the result to the Claude pane
+---  (<leader>cq's rewrites have no Claude pane to report to)
+function M.open(file, proposed_file, opts)
+  opts = opts or {}
   setup_highlights()
 
   local rel_path = file
@@ -94,7 +96,6 @@ function M.open(file, proposed_file, review_id)
     end
     vim.cmd("diffoff")
     os.remove(proposed_file)
-    os.remove("/tmp/nvc-diff-review-" .. review_id .. ".lua")
   end
 
   local function send_result(accepted)
@@ -106,8 +107,7 @@ function M.open(file, proposed_file, review_id)
     vim.notify("Diff " .. (accepted and "accepted" or "rejected") .. ": " .. rel_path,
       vim.log.levels.INFO)
 
-    local send = require("claude.send")
-    send.send(msg)
+    if opts.report ~= false then require("claude.send").send(msg) end
   end
 
   local function show_counter()

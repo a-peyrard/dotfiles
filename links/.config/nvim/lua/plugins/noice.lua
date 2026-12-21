@@ -25,6 +25,17 @@ return {
       enabled = true,
       view = "notify",
     },
+    -- Render LSP markdown (hover, signature, cmp docs) with Noice's formatter
+    lsp = {
+      -- Keep nvim's window/showMessage handler: noice's sets it to nil in this version
+      -- (assigns the undefined M._on_message), which breaks the rust-analyzer config
+      message = { enabled = false },
+      override = {
+        ["vim.lsp.util.convert_input_to_markdown_lines"] = true,
+        ["vim.lsp.util.stylize_markdown"] = true,
+        ["cmp.entry.get_documentation"] = true,
+      },
+    },
     presets = {
       bottom_search = false, -- use floating window for search too
       command_palette = true, -- cmdline and popupmenu together

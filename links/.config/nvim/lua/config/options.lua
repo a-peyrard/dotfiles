@@ -1,8 +1,15 @@
 -- Neovim options and environment configuration
 
--- Add Mason binaries to PATH so formatters/linters can be found
--- This only affects the Neovim process, not your shell environment
-vim.env.PATH = vim.fn.stdpath("data") .. "/mason/bin:" .. vim.env.PATH
+-- Disable remote-plugin providers: no plugin uses them
+vim.g.loaded_node_provider = 0
+vim.g.loaded_perl_provider = 0
+vim.g.loaded_ruby_provider = 0
+vim.g.loaded_python3_provider = 0
+
+-- The runtime's markdown.vim maps [[ ]] (n, x), then markdown.lua maps them (n) again: a reload's
+-- undo_ftplugin unmapped them twice, and `nvim --remote-expr` printed the silenced E31. Keep
+-- markdown.lua's maps only (no visual-mode [[ ]])
+vim.g.no_markdown_maps = 1
 
 -- ============================================================================
 -- Display & UI
@@ -65,15 +72,20 @@ vim.opt.swapfile = false        -- Don't create swap files
 
 -- Auto-reload files changed externally (JetBrains-like behavior)
 vim.opt.autoread = true         -- Auto-reload when file changes on disk
+-- A bare :checktime only checks buffers shown in a window: checking each buffer by number reloads
+-- hidden ones too (language servers read their text); nvim skips unloaded and special buffers
+local function checktime()
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    vim.cmd("silent! checktime " .. buf)
+  end
+end
 vim.api.nvim_create_autocmd({ "FocusGained", "BufEnter", "CursorHold" }, {
   group = vim.api.nvim_create_augroup("AutoReload", { clear = true }),
-  callback = function()
-    vim.cmd("silent! checktime")
-  end,
+  callback = checktime,
   desc = "Check for external file changes",
 })
 vim.fn.timer_start(2000, function()
-  pcall(vim.cmd, "silent! checktime")
+  pcall(checktime)
 end, { ["repeat"] = -1 })
 
 -- Mouse support (useful in tmux, even if you prefer keyboard)

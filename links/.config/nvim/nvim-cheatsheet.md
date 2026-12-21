@@ -369,6 +369,9 @@ Jump to any visible location with labels!
 7. Press `q` to close when done
 8. Save with `:w` and continue merge/rebase
 
+**The diffview tab is scoped to the repo** (tab-local cwd) — your other tabs keep their cwd.
+**From Claude / the shell:** `nvc review [--light] [--amend|--since-publish] [D123|hash|.]`
+
 ### Review Notes
 | Keybinding | Action |
 |------------|--------|
@@ -380,14 +383,21 @@ Jump to any visible location with labels!
 
 **In note input:** `Ctrl-S` save, `q` close, `Esc` enters normal mode
 **Notes display as diagnostics (HINT)** — navigate with `]d`/`[d`
+**Notes keep their line** after `:bd` / `:bwipeout` and reopening the file, and come back after
+an nvim restart (each note stays with the directory or review it was created in). Claude reads
+them with `nvc notes`.
 
 ---
 
-## 📋 Yank / Copy
+## 📋 Yank / Copy / Open Links
 
 | Keybinding | Action |
 |------------|--------|
 | `<leader>yf` | Copy absolute file path to clipboard |
+| `gx` | Open URL under cursor in the Mac browser |
+
+**URLs open on the Mac** through the `~/.local/bin/xdg-open` devbridge shim (http/https only;
+needs the Mac-side `open-url` handler).
 
 ---
 
@@ -556,6 +566,9 @@ The debug adapters (debugpy for Python, codelldb for Rust, delve for Go) are aut
 - `:Noice` — Open message history
 - `:Noice last` — Show last message
 - `:Noice errors` — Show errors only
+
+**Startup errors are only in the Snacks history** (`<leader>snh`) — noice takes over
+notifications later (VeryLazy). `nvc errors` shows both, plus `:messages`.
 
 ---
 

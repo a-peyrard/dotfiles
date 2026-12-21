@@ -1,5 +1,5 @@
 -- Claude highlight module — extracted from nvc bash script
--- Called via: require("claude.highlight").highlight(queries)
+-- Called via: require("claude.highlight").highlight(queries) (nvc: highlight_json)
 --             require("claude.highlight").clear()
 
 local M = {}
@@ -18,14 +18,18 @@ local block_types = {
 
 local function setup_highlights()
   vim.api.nvim_set_hl(0, 'ClaudeHighlight', { bg = '#292e42', default = true })
-  vim.api.nvim_set_hl(0, 'ClaudeHLSign', { fg = '#7aa2f7', bg = 'NONE', default = true })
-  vim.fn.sign_define('ClaudeHL', { text = '▍', texthl = 'ClaudeHLSign' })
 end
 
+-- Each line is a whole-line range (hl_eol: to the window edge) at a low priority, so range
+-- highlights such as the LSP's references (Snacks words) still show on it; a line_hl_group
+-- covered them at any priority. No gutter sign: the gutter shows changes alone (Augustin,
+-- 2026-12-07: highlight bars between the change bars looked patchy); the line background and
+-- the scrollbar mark the highlighted lines
 local function apply_highlight(bufnr, sr, er)
   for line = sr, er do
-    vim.api.nvim_buf_set_extmark(bufnr, M.ns, line, 0, { line_hl_group = 'ClaudeHighlight' })
-    vim.fn.sign_place(0, 'claude_signs', 'ClaudeHL', bufnr, { lnum = line + 1 })
+    vim.api.nvim_buf_set_extmark(bufnr, M.ns, line, 0, {
+      end_row = line + 1, end_col = 0, hl_group = 'ClaudeHighlight', hl_eol = true, priority = 10,
+    })
   end
 end
 
@@ -53,7 +57,6 @@ function M.clear()
       vim.api.nvim_buf_clear_namespace(b, M.ns, 0, -1)
     end
   end
-  vim.fn.sign_unplace('claude_signs')
   vim.notify('Claude highlights cleared')
 end
 
@@ -69,13 +72,13 @@ function M.highlight(queries)
   for _, q in ipairs(queries) do
     if not seen_files[q.file] then
       seen_files[q.file] = true
-      vim.cmd('edit ' .. q.file)
+      vim.cmd.edit(vim.fn.fnameescape(q.file))
     end
   end
 
   -- Apply highlights
   for _, q in ipairs(queries) do
-    if vim.fn.expand('%:p') ~= q.file then vim.cmd('edit ' .. q.file) end
+    if vim.fn.expand('%:p') ~= q.file then vim.cmd.edit(vim.fn.fnameescape(q.file)) end
     local bufnr = vim.fn.bufnr()
 
     if q.mode == 'lines' and q.line_end > 0 then
@@ -106,10 +109,21 @@ function M.highlight(queries)
 
   -- Navigate to first highlight
   if first_line then
-    if vim.fn.expand('%:p') ~= queries[1].file then vim.cmd('edit ' .. queries[1].file) end
+    if vim.fn.expand('%:p') ~= queries[1].file then vim.cmd.edit(vim.fn.fnameescape(queries[1].file)) end
     vim.api.nvim_win_set_cursor(0, { first_line, 0 })
     vim.cmd('normal! zz')
   end
+end
+
+--- Entry point for nvc (--remote-expr): the queries as a JSON list, shown in the tab's editing
+--- window, never a popup (claude/window.lua). The tab follows the first file's repo
+--- (claude/cwd.lua).
+--- @param json string
+function M.highlight_json(json)
+  local queries = vim.json.decode(json)
+  require("claude.window").call(function() M.highlight(queries) end)
+  require("claude.cwd").follow(queries[1].file)
+  return "ok"
 end
 
 -- Navigation keymaps (set once on first require)

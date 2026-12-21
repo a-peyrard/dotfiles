@@ -15,6 +15,10 @@ if not (vim.uv or vim.loop).fs_stat(lazypath) then
 end
 vim.opt.rtp:prepend(lazypath)
 
+-- lazy's rtp reset adds <prefix>/lib64/nvim whenever <prefix>/lib64 exists, but nvim keeps the
+-- parsers it ships (markdown, vimdoc...) in <prefix>/lib/nvim
+local nvim_lib = vim.fn.fnamemodify(vim.v.progpath, ":p:h:h") .. "/lib/nvim"
+
 -- Setup lazy.nvim
 require("lazy").setup({
   spec = {
@@ -22,12 +26,14 @@ require("lazy").setup({
     { import = "plugins" },
   },
   checker = { enabled = true }, -- Automatically check for plugin updates
+  rocks = { enabled = false }, -- No plugins need luarocks
   git = {
     -- Use HTTPS instead of SSH for Git clones
     url_format = "https://github.com/%s.git",
   },
   performance = {
     rtp = {
+      paths = (vim.uv or vim.loop).fs_stat(nvim_lib) and { nvim_lib } or {},
       disabled_plugins = {
         "gzip",
         "tarPlugin",

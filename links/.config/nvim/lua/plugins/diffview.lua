@@ -8,7 +8,11 @@ return {
   keys = {
     { "<leader>gd", "<cmd>DiffviewOpen<cr>", desc = "Open Diffview (conflicts)" },
     { "<leader>gD", "<cmd>DiffviewClose<cr>", desc = "Close Diffview" },
-    { "<leader>gh", "<cmd>DiffviewFileHistory %<cr>", desc = "File history" },
+    -- Absolute path: % can be relative to a cwd outside the repo (a file opened through a
+    -- symlinked repo in ~), which diffview resolves against the repo root: "No git history"
+    { "<leader>gh", function()
+      vim.cmd("DiffviewFileHistory " .. vim.fn.fnameescape(vim.fn.expand("%:p")))
+    end, desc = "File history" },
     { "<leader>gH", "<cmd>DiffviewFileHistory<cr>", desc = "Branch history" },
   },
   config = function()

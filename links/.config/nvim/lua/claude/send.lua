@@ -40,7 +40,7 @@ local function_types = {
 ---@param opts? { no_submit?: boolean }
 function M.send(text, opts)
   opts = opts or {}
-  local tmpfile = "/tmp/nvc-send-nvim-" .. vim.fn.getpid() .. ".txt"
+  local tmpfile = require("claude.paths").tmp("nvc-send-nvim-" .. vim.fn.getpid() .. ".txt")
   local f = io.open(tmpfile, "w")
   if not f then
     vim.notify("Failed to write temp file", vim.log.levels.ERROR)
@@ -54,15 +54,27 @@ function M.send(text, opts)
     table.insert(cmd, "--no-submit")
   end
 
+  local stderr = {}
   vim.fn.jobstart(cmd, {
+    stderr_buffered = true,
+    on_stderr = function(_, data) stderr = data end,
     on_exit = function(_, code)
       os.remove(tmpfile)
       vim.schedule(function()
         if code == 0 then
           vim.notify("Sent to Claude", vim.log.levels.INFO)
-        else
-          vim.notify("Failed to send to Claude (exit " .. code .. ")", vim.log.levels.ERROR)
+          return
         end
+
+        -- agent-inject's exit codes (nvc send passes them through)
+        local reasons = {
+          [3] = "Claude didn't submit the prompt: press Enter in its pane",
+          [4] = "Claude's pane shows a dialog: answer it, then send again",
+        }
+        local msg = reasons[code] or ("Failed to send to Claude (exit " .. code .. ")")
+        local detail = vim.trim(table.concat(stderr, "\n"))
+        if detail ~= "" then msg = msg .. "\n" .. detail end
+        vim.notify(msg, vim.log.levels.ERROR)
       end)
     end,
   })

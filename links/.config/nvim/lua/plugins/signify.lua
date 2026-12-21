@@ -78,12 +78,6 @@ return {
         if review_state.review_mode then set_review_mode(false) end
       elseif mode == "amend" then
         set_review_mode(true, rev or ".", base)
-      elseif mode == "toggle" then
-        if review_state.review_mode and review_state.current_rev == rev then
-          set_review_mode(false)
-        else
-          set_review_mode(true, rev, base)
-        end
       else
         set_review_mode(true, rev, base)
       end
@@ -258,11 +252,18 @@ return {
         vim.notify("File revert disabled in review mode", vim.log.levels.WARN)
         return
       end
-      local file = vim.fn.expand("%")
-      local cmd = vim.fn.executable("sl") == 1 and "sl revert " or "hg revert "
-      vim.fn.system(cmd .. vim.fn.shellescape(file))
+      -- Absolute path, run from the file's directory: % can be relative to a cwd outside the repo
+      -- (a file opened through a symlinked repo), where the revert would fail
+      local file = vim.fn.expand("%:p")
+      local tool = vim.fn.executable("sl") == 1 and "sl" or "hg"
+      local res = vim.system({ tool, "revert", file }, { cwd = vim.fs.dirname(file), text = true }):wait()
+      if res.code ~= 0 then
+        vim.notify("Revert failed: " .. vim.trim(res.stderr ~= "" and res.stderr or res.stdout),
+          vim.log.levels.ERROR)
+        return
+      end
       vim.cmd("edit!")
-      vim.notify("Reverted: " .. file, vim.log.levels.INFO)
+      vim.notify("Reverted: " .. vim.fn.expand("%:~:."), vim.log.levels.INFO)
     end, { desc = "Signify: Revert file" })
 
     -- List all hunks in quickfix

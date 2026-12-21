@@ -1,5 +1,5 @@
 diff --git a/lua/diffview/vcs/adapters/hg/init.lua b/lua/diffview/vcs/adapters/hg/init.lua
-index 94d2594..23959cd 100644
+index 94d2594..569ea71 100644
 --- a/lua/diffview/vcs/adapters/hg/init.lua
 +++ b/lua/diffview/vcs/adapters/hg/init.lua
 @@ -51,49 +51,22 @@ function HgAdapter.run_bootstrap()
@@ -155,7 +155,36 @@ index 94d2594..23959cd 100644
  ---@param paths string[]
  ---@param argo ArgObject
  function HgAdapter:file_history_options(range, paths, argo)
-@@ -518,21 +513,21 @@ function HgAdapter:stream_fh_data(state)
+@@ -494,21 +489,27 @@ function HgAdapter:stream_fh_data(state)
+           mjob:kill(64)
+         else
+           logger:warn("Received shutdown signal, but no jobs are running. Nothing to do.")
+         end
+ 
+         stream:push({ JobStatus.KILLED })
+         return
+       end
+ 
+       local ok, err = mjob:is_success()
+-      if mjob:is_done() and ok then on_stdout(nil, "\0") end
++      -- Flush the last record of both jobs: on_stdout picks the job's buffer from its 3rd
++      -- argument, so a bare on_stdout(nil, "\0") only flushed numstat and the oldest commit
++      -- (namestat never stored) was dropped from every file history
++      if mjob:is_done() and ok then
++        on_stdout(nil, "\0", namestat_job)
++        on_stdout(nil, "\0", numstat_job)
++      end
+ 
+       if not ok then
+         stream:push({
+           JobStatus.ERROR,
+           nil,
+           table.concat(utils.vec_join(err, mjob:stderr()), "\n")
+         })
+       else
+         stream:push({ JobStatus.SUCCESS })
+       end
+@@ -518,21 +519,21 @@ function HgAdapter:stream_fh_data(state)
    local rev_range = state.prepared_log_opts.rev_range and '--rev=' .. state.prepared_log_opts.rev_range or nil
    local log_opt = { label = "HgAdapter:incremental_fh_data()" }
  
@@ -178,7 +207,32 @@ index 94d2594..23959cd 100644
        "--",
        state.path_args
      ),
-@@ -1051,107 +1046,95 @@ HgAdapter.tracked_files = async.wrap(function (self, left, right, args, kind, op
+@@ -860,21 +861,23 @@ function HgAdapter:head_rev()
+ 
+   return HgRev(RevType.COMMIT, s, true)
+ end
+ 
+ function HgAdapter:rev_to_args(left, right)
+   assert(
+     not (left.type == RevType.LOCAL and right.type == RevType.LOCAL),
+     "Can't diff LOCAL against LOCAL!"
+   )
+   if left.type == RevType.COMMIT and right.type == RevType.COMMIT then
+-    return { '--rev=' .. left.commit .. '::' .. right.commit}
++    -- Two explicit revs, not the left::right DAG range: that range is empty when the commits
++    -- aren't ancestor/descendant (amend predecessor vs successor, rebased published version)
++    return { '--rev=' .. left.commit, '--rev=' .. right.commit }
+   elseif left.type == RevType.STAGE and right.type == RevType.LOCAL then
+     return {}
+   else
+     return { '--rev=' .. left.commit }
+   end
+ end
+ 
+ 
+ ---Determine whether a rev arg is a range.
+ ---@param rev_arg string
+@@ -1051,107 +1054,95 @@ HgAdapter.tracked_files = async.wrap(function (self, left, right, args, kind, op
        "--deleted",
        "--template={status} {path}\n",
        args

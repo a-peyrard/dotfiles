@@ -18,11 +18,24 @@ return {
         },
       })
 
-      -- Enable highlighting automatically for all filetypes
+      -- A base highlights query exists (files under after/queries only extend one). Leftover
+      -- parsers from the old master branch (lazy/nvim-treesitter/parser) have none on main:
+      -- starting them would turn off Vim's regex syntax and leave the buffer uncolored.
+      local function has_highlights(lang)
+        for _, file in ipairs(vim.treesitter.query.get_files(lang, "highlights")) do
+          if not file:find("/after/queries/", 1, true) then return true end
+        end
+        return false
+      end
+
+      -- Treesitter highlighting when the language has highlight rules, else Vim syntax
       vim.api.nvim_create_autocmd("FileType", {
         pattern = "*",
-        callback = function()
-          pcall(vim.treesitter.start) -- Use pcall in case parser not installed
+        callback = function(args)
+          local lang = vim.treesitter.language.get_lang(args.match)
+          if lang and has_highlights(lang) then
+            pcall(vim.treesitter.start, args.buf, lang) -- pcall in case the parser is missing
+          end
         end,
       })
     end,
