@@ -1,0 +1,138 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>bundleid</key>
+	<string>net.kopischke.diskspace</string>
+	<key>category</key>
+	<string>Productivity</string>
+	<key>connections</key>
+	<dict>
+		<key>2A40E2F1-322F-4984-9891-A320992C098B</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>F4E6583A-854D-4209-896A-83A28F0CBA9B</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>modifiersubtext</key>
+				<string></string>
+			</dict>
+			<dict>
+				<key>destinationuid</key>
+				<string>36020EF0-AF8F-40EB-B6DC-8CE127AB7096</string>
+				<key>modifiers</key>
+				<integer>8388608</integer>
+				<key>modifiersubtext</key>
+				<string>Browse drive in Alfred.</string>
+			</dict>
+		</array>
+	</dict>
+	<key>createdby</key>
+	<string>Martin Kopischke</string>
+	<key>description</key>
+	<string>A quick display of available hard drive disk space.</string>
+	<key>disabled</key>
+	<false/>
+	<key>name</key>
+	<string>Disk space</string>
+	<key>objects</key>
+	<array>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>argumenttype</key>
+				<integer>2</integer>
+				<key>escaping</key>
+				<integer>59</integer>
+				<key>keyword</key>
+				<string>space</string>
+				<key>runningsubtext</key>
+				<string>Retrieving drive information…</string>
+				<key>script</key>
+				<string>echo '&lt;?xml version="1.0"?&gt;&lt;items&gt;'
+
+while read -r item; do
+	[[ $item == /dev/* ]] || continue
+
+	items=($item)
+	path="${items[@]:8}"
+	[[ "$path" == "/" ]] &amp;&amp; name="$(diskutil info ${items[0]} | sed -nE 's/^ *Volume Name: +([^ ].*) *$/\1/p')" || name="${path##*/}"
+
+	size=${items[1]:0:$((${#items[1]}-1))}
+	size_unit=${items[1]:$((${#items[1]}-1))}b
+
+	used=${items[2]:0:$((${#items[2]}-1))}
+	used_unit=${items[2]:$((${#items[2]}-1))}b
+
+	free=${items[3]:0:$((${#items[3]}-1))}
+	free_unit=${items[3]:$((${#items[3]}-1))}b
+
+	perc=$((100-${items[4]:0:$((${#items[4]}-1))}))
+
+	echo '&lt;item arg="'"$path"'" valid="yes"&gt;'
+	echo '&lt;title&gt;&lt;![CDATA['"$name: $perc % ($free $free_unit) free"']]&gt;&lt;/title&gt;'
+	echo '&lt;subtitle&gt;&lt;![CDATA['"$used $used_unit used of $size $size_unit total."']]&gt;&lt;/subtitle&gt;'
+	echo '&lt;icon type="fileicon"&gt;&lt;![CDATA['"$path"']]&gt;&lt;/icon&gt;&lt;/item&gt;'
+done &lt; &lt;(df -Hl)
+
+echo "&lt;/items&gt;"</string>
+				<key>subtext</key>
+				<string>Show how much free space is left on your computer’s hard drives.</string>
+				<key>title</key>
+				<string>Hard drive free space</string>
+				<key>type</key>
+				<integer>0</integer>
+				<key>withspace</key>
+				<false/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.input.scriptfilter</string>
+			<key>uid</key>
+			<string>2A40E2F1-322F-4984-9891-A320992C098B</string>
+			<key>version</key>
+			<integer>0</integer>
+		</dict>
+		<dict>
+			<key>type</key>
+			<string>alfred.workflow.action.revealfile</string>
+			<key>uid</key>
+			<string>F4E6583A-854D-4209-896A-83A28F0CBA9B</string>
+			<key>version</key>
+			<integer>0</integer>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict/>
+			<key>type</key>
+			<string>alfred.workflow.action.browseinalfred</string>
+			<key>uid</key>
+			<string>36020EF0-AF8F-40EB-B6DC-8CE127AB7096</string>
+			<key>version</key>
+			<integer>0</integer>
+		</dict>
+	</array>
+	<key>readme</key>
+	<string>Originally created by Florian Pellet, florianpellet.com.</string>
+	<key>uidata</key>
+	<dict>
+		<key>2A40E2F1-322F-4984-9891-A320992C098B</key>
+		<dict>
+			<key>ypos</key>
+			<real>10</real>
+		</dict>
+		<key>36020EF0-AF8F-40EB-B6DC-8CE127AB7096</key>
+		<dict>
+			<key>ypos</key>
+			<real>130</real>
+		</dict>
+		<key>F4E6583A-854D-4209-896A-83A28F0CBA9B</key>
+		<dict>
+			<key>ypos</key>
+			<real>10</real>
+		</dict>
+	</dict>
+	<key>webaddress</key>
+	<string>http://martin.kopischke.net</string>
+</dict>
+</plist>

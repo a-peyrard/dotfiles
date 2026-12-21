@@ -1,0 +1,61 @@
+{
+  "alfredtheme" : {
+    "result" : {
+      "textSpacing" : 4,
+      "subtext" : {
+        "size" : 10,
+        "colorSelected" : "#0000007F",
+        "font" : "System Light",
+        "color" : "#00000000"
+      },
+      "shortcut" : {
+        "size" : 13,
+        "colorSelected" : "#42424200",
+        "font" : "System Light",
+        "color" : "#00000000"
+      },
+      "backgroundSelected" : "#FEFFFE00",
+      "text" : {
+        "size" : 16,
+        "colorSelected" : "#000000FF",
+        "font" : "System Light",
+        "color" : "#0000004C"
+      },
+      "iconPaddingHorizontal" : 5,
+      "paddingVertical" : 2,
+      "iconSize" : 32
+    },
+    "search" : {
+      "paddingVertical" : 10,
+      "background" : "#00000000",
+      "spacing" : 10,
+      "text" : {
+        "size" : 36,
+        "colorSelected" : "#000000FF",
+        "font" : "System Light",
+        "color" : "#000000FF"
+      },
+      "backgroundSelected" : "#B5D5FFFF"
+    },
+    "window" : {
+      "color" : "#EBF0F1F2",
+      "paddingHorizontal" : 20,
+      "width" : 680,
+      "borderPadding" : 20,
+      "borderColor" : "#FDFFFD00",
+      "blur" : 30,
+      "roundness" : -52,
+      "paddingVertical" : 20
+    },
+    "credit" : "Lee Fuhr",
+    "separator" : {
+      "color" : "#00000000",
+      "thickness" : 4
+    },
+    "scrollbar" : {
+      "color" : "#FEFFFE7F",
+      "thickness" : 1
+    },
+    "name" : "Almost clouds (v4)"
+  }
+}

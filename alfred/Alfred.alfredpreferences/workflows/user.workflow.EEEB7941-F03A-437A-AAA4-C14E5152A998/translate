@@ -1,0 +1,23 @@
+# Set locale and normalize Unicode composition for international support:
+export LC_ALL="$(defaults read .GlobalPreferences AppleLocale).UTF-8"
+query="$(echo "${@:3}" | iconv -s -f UTF-8-Mac -t UTF-8)"
+
+# Build Google Translate query string (see https://github.com/soimort/translate-shell/commit/8354bbe738419d4b1d6ae00d125fb348f76b692d):
+data=('ie=UTF-8' 'oe=UTF-8') # encoding
+data+=('client=t')           # client
+data+=('sl=auto' tl="$1")    # start and target language
+data+=('dt=bd' 'dt=ex' 'dt=ld' 'dt=qca' 'dt=rw' 'dt=rm' 'dt=ss' 'dt=t' 'dt=at')
+
+# Retrieve and parse Google Translate answer:
+response="$(curl -G --data-urlencode q="$query" $(printf ' --data %s' ${data[@]}) --silent --user-agent 'Mozilla/5.0' 'http://translate.google.com/translate_a/single')"
+response_re='^\[\[\["([^"]+)",'
+[[ $response =~ $response_re ]] && translation="${BASH_REMATCH[1]}" || translation="No translation found!"
+
+# Write feedback:
+echo '<?xml version="1.0" encoding="UTF-8"?><items>
+  <item uid="translation" arg="'"${translation//\"/&quot;}"'">
+	<title><![CDATA['"$translation"']]></title>
+	<icon>icon.png</icon>
+	<subtitle>”'"$query"'” in '$2'.</subtitle>
+  </item>
+</items>'

@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>bundleid</key>
+	<string>net.kopischke.refresh-finder</string>
+	<key>category</key>
+	<string>Productivity</string>
+	<key>connections</key>
+	<dict>
+		<key>69A86E7B-B94A-41D8-8462-0F201FB2E4C6</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>FAD2F0CC-E1FC-462B-96F0-BAB407F3A829</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>modifiersubtext</key>
+				<string></string>
+			</dict>
+		</array>
+		<key>71109AAA-8177-4D20-AB7A-2E821E333AAF</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>6BB61ED5-4EC2-483A-A109-A2F2B79BFEF7</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>modifiersubtext</key>
+				<string></string>
+			</dict>
+		</array>
+		<key>F9A641FE-8E91-41AB-BCF0-18A36A5B19D6</key>
+		<array>
+			<dict>
+				<key>destinationuid</key>
+				<string>6BB61ED5-4EC2-483A-A109-A2F2B79BFEF7</string>
+				<key>modifiers</key>
+				<integer>0</integer>
+				<key>modifiersubtext</key>
+				<string></string>
+			</dict>
+			<dict>
+				<key>destinationuid</key>
+				<string>FAD2F0CC-E1FC-462B-96F0-BAB407F3A829</string>
+				<key>modifiers</key>
+				<integer>524288</integer>
+				<key>modifiersubtext</key>
+				<string>Refresh all Finder windows’s contents.</string>
+			</dict>
+		</array>
+	</dict>
+	<key>createdby</key>
+	<string>Martin Kopischke</string>
+	<key>description</key>
+	<string>Refresh the frontmost (or all) Finder window(s).</string>
+	<key>disabled</key>
+	<false/>
+	<key>name</key>
+	<string>Refresh Finder</string>
+	<key>objects</key>
+	<array>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>action</key>
+				<integer>0</integer>
+				<key>argument</key>
+				<integer>0</integer>
+				<key>leftcursor</key>
+				<false/>
+				<key>modsmode</key>
+				<integer>0</integer>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.trigger.hotkey</string>
+			<key>uid</key>
+			<string>71109AAA-8177-4D20-AB7A-2E821E333AAF</string>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>applescript</key>
+				<string># refresh frontmost Finder window
+on alfred_script(query)	tell application "Finder"		tell window 1 of application "Finder"			try				update every item with necessity			end try		end tell	end tell
+end alfred_script</string>
+				<key>cachescript</key>
+				<true/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.action.applescript</string>
+			<key>uid</key>
+			<string>6BB61ED5-4EC2-483A-A109-A2F2B79BFEF7</string>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>argumenttype</key>
+				<integer>2</integer>
+				<key>keyword</key>
+				<string>refresh</string>
+				<key>subtext</key>
+				<string>Refresh the frontmost Finder window’s contents.</string>
+				<key>text</key>
+				<string>Refresh Finder window(s)</string>
+				<key>withspace</key>
+				<false/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.input.keyword</string>
+			<key>uid</key>
+			<string>F9A641FE-8E91-41AB-BCF0-18A36A5B19D6</string>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>action</key>
+				<integer>0</integer>
+				<key>argument</key>
+				<integer>0</integer>
+				<key>leftcursor</key>
+				<false/>
+				<key>modsmode</key>
+				<integer>0</integer>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.trigger.hotkey</string>
+			<key>uid</key>
+			<string>69A86E7B-B94A-41D8-8462-0F201FB2E4C6</string>
+		</dict>
+		<dict>
+			<key>config</key>
+			<dict>
+				<key>applescript</key>
+				<string># refresh all Finder windows.
+on alfred_script(query)	tell application "Finder"		repeat with i from 1 to count of Finder windows
+			tell window i				try					update every item with necessity				end try
+			end tell		end repeat	end tellend alfred_script</string>
+				<key>cachescript</key>
+				<true/>
+			</dict>
+			<key>type</key>
+			<string>alfred.workflow.action.applescript</string>
+			<key>uid</key>
+			<string>FAD2F0CC-E1FC-462B-96F0-BAB407F3A829</string>
+		</dict>
+	</array>
+	<key>readme</key>
+	<string>Ported from Söderhavet’s Refresh Finder utility – http://soderhavet.com/refresh/refresh-finder/</string>
+	<key>uidata</key>
+	<dict>
+		<key>69A86E7B-B94A-41D8-8462-0F201FB2E4C6</key>
+		<dict>
+			<key>ypos</key>
+			<real>180</real>
+		</dict>
+		<key>6BB61ED5-4EC2-483A-A109-A2F2B79BFEF7</key>
+		<dict>
+			<key>ypos</key>
+			<real>10</real>
+		</dict>
+		<key>71109AAA-8177-4D20-AB7A-2E821E333AAF</key>
+		<dict>
+			<key>ypos</key>
+			<real>10</real>
+		</dict>
+		<key>F9A641FE-8E91-41AB-BCF0-18A36A5B19D6</key>
+		<dict>
+			<key>ypos</key>
+			<real>90</real>
+		</dict>
+		<key>FAD2F0CC-E1FC-462B-96F0-BAB407F3A829</key>
+		<dict>
+			<key>ypos</key>
+			<real>180</real>
+		</dict>
+	</dict>
+	<key>webaddress</key>
+	<string>http://martin.kopischke.net</string>
+</dict>
+</plist>

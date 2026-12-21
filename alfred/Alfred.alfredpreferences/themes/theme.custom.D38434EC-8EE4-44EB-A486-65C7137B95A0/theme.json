@@ -1,0 +1,60 @@
+{
+  "alfredtheme" : {
+    "result" : {
+      "textSpacing" : 4,
+      "subtext" : {
+        "size" : 11,
+        "colorSelected" : "#A9A9A9FF",
+        "font" : "Helvetica Neue Light",
+        "color" : "#FEFFFF00"
+      },
+      "shortcut" : {
+        "size" : 13,
+        "colorSelected" : "#FEFFFF00",
+        "font" : "Helvetica Neue Light",
+        "color" : "#FEFFFF00"
+      },
+      "backgroundSelected" : "#00000000",
+      "text" : {
+        "size" : 16,
+        "colorSelected" : "#000000FF",
+        "font" : "Helvetica Neue Light",
+        "color" : "#929292FF"
+      },
+      "iconPaddingHorizontal" : 5,
+      "paddingVertical" : 0,
+      "iconSize" : 40
+    },
+    "separator" : {
+      "color" : "#00000000",
+      "thickness" : 1
+    },
+    "search" : {
+      "paddingVertical" : 2,
+      "background" : "#00000000",
+      "spacing" : 10,
+      "text" : {
+        "size" : 24,
+        "colorSelected" : "#FEFFFFFF",
+        "font" : "Helvetica Neue Light",
+        "color" : "#000000FF"
+      },
+      "backgroundSelected" : "#B2D7FFFF"
+    },
+    "scrollbar" : {
+      "color" : "#00000007",
+      "thickness" : 2
+    },
+    "name" : "myYosemite",
+    "window" : {
+      "color" : "#EAE19F00",
+      "paddingHorizontal" : 10,
+      "width" : 680,
+      "borderPadding" : 14,
+      "borderColor" : "#FEFFFFFF",
+      "blur" : 0,
+      "roundness" : -25,
+      "paddingVertical" : 10
+    }
+  }
+}
