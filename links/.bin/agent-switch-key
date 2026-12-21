@@ -18,4 +18,6 @@ esac
 
 client=$(tmux list-clients -F '#{client_activity} #{client_tty}' | sort -rn | head -1 | cut -d' ' -f2)
 [ -n "$client" ] || fail "the Mac's tmux has no client"
-exec tmux display-popup -c "$client" -E -w 90% -h 80% agent-switch
+# By its full path: the popup's shell has the tmux server's PATH, not this one (Ghostty's server has
+# no ~/.local/bin: the bare name exited 127 and -E closed the popup at once, 12-21)
+exec tmux display-popup -c "$client" -E -w 90% -h 80% "$HOME/.local/bin/agent-switch"
