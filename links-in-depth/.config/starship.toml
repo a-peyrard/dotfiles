@@ -35,6 +35,21 @@ show_always = false
 [hostname]
 disabled = true
 
+[custom.host]
+when = 'test -n "$SSH_CONNECTION"'
+command = '''
+h=$(hostname -s)
+# STARSHIP_HOST_COLOR: an ANSI colour code from this host's tmux theme (~/.tmux/themes/<theme>.conf,
+# chosen by its servers.toml entry); plain without one
+if [ -n "$STARSHIP_HOST_COLOR" ]; then
+  printf "\033[%sm[@%s]\033[0m" "$STARSHIP_HOST_COLOR" "$h"
+else
+  printf "[@%s]" "$h"
+fi
+'''
+format = "$output: "
+shell = ["bash", "--noprofile", "--norc"]
+
 [directory]
 format = "[$path]($style) "
 style = "blue"
@@ -89,32 +104,40 @@ disabled = true
 [docker_context]
 disabled = true
 
+# The git modules rely on starship's own repo detection (when = true + require_repo): a `when`
+# command started a shell and a `git rev-parse` per module on every prompt
+
 # Custom module to show green checkmark when git repo is clean
 [custom.git_clean]
 command = "~/.bin/git-clean-check"
-when = "git rev-parse --git-dir 2>/dev/null"
+when = true
+require_repo = true
 format = "([$output](green) )"
 disabled = false
 
 # Custom module to show yellow flag for modified files in index
 [custom.git_modified]
 command = "~/.bin/git-modified-check"
-when = "git rev-parse --git-dir 2>/dev/null"
+when = true
+require_repo = true
 format = "([$output](yellow) )"
 disabled = false
 
 # Custom module to show ahead/behind status at the end
 [custom.git_ahead_behind]
 command = "~/.bin/git-ahead-behind-check"
-when = "git rev-parse --git-dir 2>/dev/null"
+when = true
+require_repo = true
 format = "([$output](blue) )"
 disabled = false
 
-# Sapling (sl) custom modules
+# Sapling (sl) custom modules, Linux only (os): Sapling isn't installed on the Mac, where each
+# `sl root` when-command still started a shell on every prompt. Drop the os lines if it ever is.
 # Smart branch: named bookmark > diff number (D12345) > commit title > short hash
 [custom.sl_branch]
 command = "~/.bin/sl-branch-check"
 when = "sl root 2>/dev/null"
+os = "linux"
 format = "[$output]($style) "
 style = "yellow"
 disabled = false
@@ -123,6 +146,7 @@ disabled = false
 [custom.sl_status]
 command = "~/.bin/sl-status-check"
 when = "sl root 2>/dev/null"
+os = "linux"
 format = "([$output](yellow) )"
 disabled = false
 
@@ -130,6 +154,7 @@ disabled = false
 [custom.sl_clean]
 command = "~/.bin/sl-clean-check"
 when = "sl root 2>/dev/null"
+os = "linux"
 format = "([$output](green) )"
 disabled = false
 
@@ -137,5 +162,6 @@ disabled = false
 [custom.sl_draft]
 command = "~/.bin/sl-draft-check"
 when = "sl root 2>/dev/null"
+os = "linux"
 format = "([$output](blue) )"
 disabled = false

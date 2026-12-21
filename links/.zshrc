@@ -19,7 +19,7 @@ zmodload zsh/datetime  # provides $EPOCHREALTIME (no fork)
 # =============================================================================
 
 # Detect OS type for conditional configuration
-if [[ "$(uname -s)" == "Darwin" ]]; then
+if [[ $OSTYPE == darwin* ]]; then
   export OS_TYPE="macos"
   export DISTRO=""
 else
@@ -107,7 +107,7 @@ if [ -d ~/.env.d ]; then
   # First, collect from common/
   if [ -d ~/.env.d/common ]; then
     for env_file in ~/.env.d/common/*.env(N) ~/.env.d/common/*.env.private(N); do
-      local filename=$(basename "$env_file")
+      local filename=${env_file:t}
       env_files[$filename]="$env_file"
     done
   fi
@@ -115,7 +115,7 @@ if [ -d ~/.env.d ]; then
   # Then, collect from OS-specific directory (e.g., macos/ or linux/)
   if [ -d ~/.env.d/$OS_TYPE ]; then
     for env_file in ~/.env.d/$OS_TYPE/*.env(N) ~/.env.d/$OS_TYPE/*.env.private(N); do
-      local filename=$(basename "$env_file")
+      local filename=${env_file:t}
       env_files[$filename]="$env_file"  # Override if exists
     done
   fi
@@ -123,7 +123,7 @@ if [ -d ~/.env.d ]; then
   # Finally, collect from distro-specific directory (e.g., linux_centos/)
   if [ -n "$DISTRO" ] && [ -d ~/.env.d/${OS_TYPE}_${DISTRO} ]; then
     for env_file in ~/.env.d/${OS_TYPE}_${DISTRO}/*.env(N) ~/.env.d/${OS_TYPE}_${DISTRO}/*.env.private(N); do
-      local filename=$(basename "$env_file")
+      local filename=${env_file:t}
       env_files[$filename]="$env_file"  # Override if exists
     done
   fi
@@ -176,15 +176,10 @@ fi
 # Reload the shell
 alias reload="exec ${SHELL} -l"
 
-# Reuse existing ssh-agent; only start a new one if none available
-if ! ssh-add -l &>/dev/null 2>&1; then
-    eval "$(ssh-agent)" &>/dev/null
-fi
+# SSH agent setup lives in ~/.env.d/{linux,macos}/26_ssh_agent.env (Linux: stable-socket
+# scheme that survives tmux reconnects and never hangs on a stale forwarded socket).
 
 # =============================================================================
 # Profiling output
 # =============================================================================
 [[ -n "$ZSH_PROFILE" ]] && zprof
-
-# Google Drive auto-mount (managed by drive-mount plugin)
-[ -f ~/.claude/drive-mount-scripts/auto-mount.sh ] && ( source ~/.claude/drive-mount-scripts/auto-mount.sh ) &>/dev/null &!
