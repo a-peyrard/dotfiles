@@ -55,6 +55,11 @@ initial-window = true
 window-decoration = auto
 macos-titlebar-style = tabs
 macos-window-buttons = hidden
+# Option: the left one types macOS accents (Option-e e = é), the right one is Alt for the terminal
+# (nvim's M- keys); unset, both are Alt on a U.S. layout
+macos-option-as-alt = right
+# new tabs (cmd-t, devs tunnel --open-tabs) go at the end, not after the current one
+window-new-tab-position = end
 window-padding-x = 10
 window-padding-y = 10
 
@@ -102,6 +107,17 @@ initial-command = /Users/augustin/.bin/local-tmux
 # navigate between tabs
 keybind = cmd+left=previous_tab
 keybind = cmd+right=next_tab
+# cmd+1..8 reach tabs 1-8 by default (cmd+9 the last tab, cmd+0 the font reset):
+# tabs 11-19 on cmd+alt+1..9 (2026-12-12; these chords are free in AeroSpace, macOS and Alfred)
+keybind = cmd+alt+1=goto_tab:11
+keybind = cmd+alt+2=goto_tab:12
+keybind = cmd+alt+3=goto_tab:13
+keybind = cmd+alt+4=goto_tab:14
+keybind = cmd+alt+5=goto_tab:15
+keybind = cmd+alt+6=goto_tab:16
+keybind = cmd+alt+7=goto_tab:17
+keybind = cmd+alt+8=goto_tab:18
+keybind = cmd+alt+9=goto_tab:19
 
 # Force Nerd Font for Private Use Area codepoints
 # This ensures FA, Powerline, and other icon ranges use the Nerd Font

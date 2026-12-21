@@ -7,7 +7,9 @@ config-version = 2
 
 # You can use it to add commands that run after AeroSpace startup.
 # Available commands : https://nikitabobko.github.io/AeroSpace/commands
-after-startup-command = ['exec-and-forget /opt/homebrew/bin/borders']
+# Ghostty too (12-12, Q20): it starts the Mac's tmux (local-tmux), so a reboot restores tmux and the
+# agents without anyone opening Ghostty; already running: nothing
+after-startup-command = ['exec-and-forget /opt/homebrew/bin/borders', 'exec-and-forget pgrep -xq ghostty || open -a Ghostty']
 
 # Start AeroSpace at login
 start-at-login = true
@@ -40,6 +42,10 @@ on-focused-monitor-changed = ['move-mouse monitor-lazy-center']
 # Useful if you don't use this macOS feature, but accidentally hit cmd-h or cmd-alt-h key
 # Also see: https://nikitabobko.github.io/AeroSpace/goodies#disable-hide-app
 automatically-unhide-macos-hidden-apps = false
+
+# macOS native tabs (Ghostty's) as one window with its tabs, not one window per tab (0.22.0; read
+# when AeroSpace starts: a restart, not reload-config, turns it on or off)
+experimental-native-tabs = true
 
 # List of workspaces that should stay alive even when they contain no windows,
 # even when they are invisible.
@@ -77,6 +83,7 @@ on-mode-changed = []
 
 [workspace-to-monitor-force-assignment]
     2 = 'secondary'
+    G = 'main'
 
 # 'main' binding mode declaration
 # See: https://nikitabobko.github.io/AeroSpace/guide#binding-modes
@@ -205,13 +212,26 @@ on-mode-changed = []
     # See: https://nikitabobko.github.io/AeroSpace/commands#move-workspace-to-monitor
     alt-shift-tab = 'move-workspace-to-monitor --wrap-around next'
 
+    # Back where the last agent jump left, as tmux's prefix BSpace but without the devserver hop
+    # (the devbridge jump handler, run here: Augustin, 2026-12-03); Homebrew's python, not launchd's
+    alt-shift-backspace = 'exec-and-forget /opt/homebrew/bin/python3 ~/.config/devbridge/handlers/jump --back --key'
+    # The newest agent ping, as tmux's prefix Tab but from any app (12-12, Q37): its click, run here
+    # (agent-jump-ping-key); again goes to the next older one
+    alt-a = 'exec-and-forget ~/.bin/agent-jump-ping-key'
+
     # See: https://nikitabobko.github.io/AeroSpace/commands#mode
     alt-shift-semicolon = 'mode service'
 
     # toggle iterm (commented to give a try to ghostty)
 #    ctrl-shift-z = 'exec-and-forget ~/.bin/toggle-iterm.sh'
-    # toggle ghostty
-		cmd-j= 'exec-and-forget ~/.bin/toggle-app.sh Ghostty com.mitchellh.ghostty S'
+    # Ghostty lives on G: cmd-j goes there, or back, as alt-g and alt-tab do (instant). Through
+    # toggle-app.sh it lagged: a script starts a process that asks AeroSpace back (2026-12-02).
+    # After a restart Ghostty isn't running (not a login item): G was empty (2026-12-11), so it's
+    # opened, after the switch so the switch doesn't wait
+		cmd-j= ['workspace --auto-back-and-forth G', 'exec-and-forget pgrep -xq ghostty || open -a Ghostty']
+    # The agent switcher from any app (12-12, item 1): the 👻 tab, then agent-switch in a tmux popup
+    # there; the jump-back key returns where you were
+    ctrl-alt-j = 'exec-and-forget ~/.bin/agent-switch-key'
 
 # 'service' binding mode declaration.
 # See: https://nikitabobko.github.io/AeroSpace/guide#binding-modes
@@ -235,5 +255,30 @@ run = 'layout floating'
 
 [[on-window-detected]]
 if.app-id = 'com.mitchellh.ghostty'
-run = 'layout floating'
+run = 'move-node-to-workspace G'
+
+# Apps that always live on the same workspace; AeroSpace also runs these rules when it starts,
+# so a crash and relaunch puts the windows back
+[[on-window-detected]]
+if.app-name-regex-substring = 'slack'   # Slack and the apps that wrap it (any case)
+run = 'move-node-to-workspace 2'
+
+[[on-window-detected]]
+if.app-id = 'md.obsidian'
+run = 'move-node-to-workspace 2'
+
+[[on-window-detected]]
+if.app-id = 'org.mozilla.firefox'
+run = 'move-node-to-workspace 3'
+
+[[on-window-detected]]
+if.app-id = 'com.spotify.client'
+run = 'move-node-to-workspace 9'
+
+# Chrome only when AeroSpace starts: every window lands on 1 (the mail one belongs there), and
+# the two others are moved to 4 and 5 by hand; a window opened during the day stays where it opens
+[[on-window-detected]]
+if.app-id = 'com.google.Chrome'
+if.during-aerospace-startup = true
+run = 'move-node-to-workspace 1'
 

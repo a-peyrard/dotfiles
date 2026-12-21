@@ -1,0 +1,4 @@
+#!/bin/sh
+# devbridge handler (Mac): click the newest ping still showing, without the mouse (prefix Tab):
+# the notify handler's --jump-ping, which documents it
+exec "$(dirname "$0")/notify" --jump-ping

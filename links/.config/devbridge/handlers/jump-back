@@ -1,0 +1,4 @@
+#!/bin/sh
+# devbridge handler (Mac): jump back to where the last jump left (prefix BSpace): the jump
+# handler's --back, which documents it
+exec "$(dirname "$0")/jump" --back

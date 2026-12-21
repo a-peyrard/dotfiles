@@ -1,0 +1,237 @@
+#!/bin/bash
+# agent-jump-click <alias>:<pane> [<session> [<group>]] — what a click on an agent session's ping
+# runs (the notify devbridge handler's terminal-notifier -execute, or its jump-ping): brings that
+# session forward, as agent-tower's Enter does, then takes that ping away (its notification
+# <group>: Augustin, the ping should close on click; once the jump is done, which it delayed by
+# ~90 ms when it went first).
+# The Mac's jump handler jumps, given {"alias", "pane", "session" (when given: agent-switch's Enter
+# gives none for the Mac's own panes, 12-12), "read": "1"} and the workspace
+# the group ends with, when it does (<id>/<alias>:<pane>/<ms>/<workspace>: the ping's tmux
+# session):
+# - a devserver's session: the tab of that workspace comes forward at once while agent-jump
+#   --tmux-only selects the window and pane there (one tmux-remote call, nothing called back:
+#   Augustin, 2026-12-02, one round trip; it follows a session that moved, then that tab comes
+#   forward);
+# - one of the Mac's own (servers.toml's laptop alias): the Mac's tmux selects the pane, then
+#   its tab comes forward.
+# read: landed on the pane itself, it's marked read at once, not after the status bar's 2 s
+# dwell, which is for passing through windows (Augustin, 2026-12-02; a devserver's pane: agent-jump
+# --read there; the Mac's own: the jump handler, mark_read).
+# Nothing shown on success, but a closed worker's ping (the jump lands on its window or its
+# swarm's master): a "Jumped elsewhere" notification says why; a failure: a "Jump failed"
+# notification with what the jump handler answered. Each click logged to
+# ~/.cache/devbridge/agent-jump-click.log (devbridge logs shows it).
+# A click runs with launchd's PATH (/usr/bin:/bin:/usr/sbin:/sbin), from /, under macOS's bash 3.2.
+# Until the keyboard's focus after a click is settled (2026-12-02), the log also says which app is
+# in front once it's done, and 1 s later (terminal-notifier gone).
+# Traced for a while (Augustin, 2026-12-02: where a jump's time goes): with a chain's id
+# (JUMP_TRACE, from jump-ping) or while the switch is on, its start, the jump handler's answer,
+# the ping's removal and its end go to ~/.cache/devbridge/jump-trace.log under the id and host
+# the jump handler answered (its Trace says the format).
+# A devserver's pane: its select asked of agent-jump-link's warm shell first, by the click itself
+# (GET /select from bash's /dev/tcp: sent before any program starts; 12-12), on fd 3, which the
+# jump handler inherits (AGENT_JUMP_LINK_FD=3) and reads the answer from while the tab comes
+# forward: the click never waits for it; the listener can't take it (none, no template): the
+# handler asks, as before.
+# The jump handler's warm copy first (jump --serve on 127.0.0.1:19994; 12-12: a click's handler
+# started 123-129 ms after it, ~100 ms of it python and its imports): the click hands it the
+# template's token and the args from bash (/dev/tcp: no program started), it forks for this click,
+# which asks the select itself, and answers "ok"; the click's "go" (only for an ok in time: a late
+# one made two jumps), then the handler's lines and "rc=<exit code>". No ok within 2 s (none
+# listening, the handler changed): the handler started here, as above, then the warm copy for
+# the next click (a click's lineage and environment, TCC's too: neither agent-jump-link nor a
+# shell starts it). An ok, then no rc= line: a failure, never a second jump.
+# Exit: 0 jumped, 1 failed, 2 bad arguments.
+# Env (tests): DEVBRIDGE_JUMP_HANDLER, DEVBRIDGE_NOTIFIER, AGENT_JUMP_LINK_PORT, AGENT_JUMP_WARM_PORT
+# (0: no warm copy, none started).
+
+set -uo pipefail
+
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+JUMP_HANDLER="${DEVBRIDGE_JUMP_HANDLER:-$HOME/.config/devbridge/handlers/jump}"
+NOTIFIER="${DEVBRIDGE_NOTIFIER:-terminal-notifier}"
+LOG="$HOME/.cache/devbridge/agent-jump-click.log"
+TRACE_SWITCH="$HOME/.cache/agent-sessions/jump-trace-until" TRACE_LOG="$HOME/.cache/devbridge/jump-trace.log"
+LINK_TEMPLATE="$HOME/.config/agent-sessions/jump-link" LINK_PORT="${AGENT_JUMP_LINK_PORT:-19997}"
+[[ $LINK_PORT =~ ^[0-9]+$ ]] || LINK_PORT=19997
+WARM_PORT="${AGENT_JUMP_WARM_PORT:-19994}"
+[[ $WARM_PORT =~ ^[0-9]+$ ]] || WARM_PORT=19994
+
+TARGET="${1:-}" SESSION="${2:-}" GROUP="${3:-}"
+
+log() { mkdir -p "${LOG%/*}" && echo "[$(date '+%Y-%m-%d %H:%M:%S')] $TARGET: $1" >> "$LOG"; }
+
+# show <title> <line> — a notification
+show() { printf '%s' "$2" | "$NOTIFIER" -title "$1" >/dev/null 2>&1; }
+
+# fail <exit code> <line> — logged, and shown as a "Jump failed" notification
+fail() {
+    log "$2"
+    show "Jump failed" "$2"
+    exit "$1"
+}
+
+# remove_ping — the clicked ping goes (when the click names it), once the jump is done
+remove_ping() { [ -z "$GROUP" ] || "$NOTIFIER" -remove "$GROUP" </dev/null >/dev/null 2>&1; }
+
+# close_ping — remove_ping, once (right after the jump handler answered, else on exit), its trace
+# step with it
+close_ping() {
+    [ -z "$ping_closed" ] || return 0
+    ping_closed=1
+    remove_ping
+    [ -z "$trace_id" ] || [ -z "$GROUP" ] || trace "$(now)" notifier-remove
+}
+
+# now — the epoch with ms (perl: macOS's date and bash 3.2 have none)
+now() { perl -MTime::HiRes=time -e 'printf "%.3f\n", time'; }
+
+# trace <epoch.ms> <step> [k=v]… — a line of the jump's trace, under the id and host the jump
+# handler answered; nothing when it answered none
+trace() {
+    [ -n "$trace_id" ] || return 0
+    local at=$1; shift
+    printf '[%s] %s %s %s agent-jump-click %s\n' "$(date -r "${at%.*}" '+%Y-%m-%d %H:%M:%S')" "$at" \
+        "$trace_host" "$trace_id" "$*" >> "$TRACE_LOG" 2>/dev/null
+}
+
+# finish — on exit: the ping's removal (close_ping, when not done yet), the trace's last lines, then the jump handler's warm copy
+# started when this click found none: in the background, its output nowhere (the click's caller
+# waits for what holds the click's), fd 3 closed (it would keep agent-jump-link's connection),
+# without this click's JUMP_TRACE (it serves every click after)
+finish() {
+    local rc=$?
+    close_ping
+    [ -z "$trace_id" ] || trace "$(now)" end rc=$rc
+    if [ -n "$start_warm" ]; then   # not `[ … ] || … &`: that backgrounds a subshell holding the output
+        (unset JUMP_TRACE; exec "$JUMP_HANDLER" --serve < /dev/null > /dev/null 2>&1 3>&- 4>&-) &
+    fi
+}
+
+# front_app — the app in front, by name (lsappinfo's first line: "Ghostty" ASN:…)
+front_app() { lsappinfo info "$(lsappinfo front)" 2>/dev/null | sed -n '1s/^"\(.*\)" ASN:.*/\1/p'; }
+
+last_line() { grep -v '^[[:space:]]*$' <<< "$1" | tail -1; }
+
+# json_field <name> — that field of the JSON object on stdin, empty when it isn't one
+json_field() { python3 -c 'import json, sys; print(json.load(sys.stdin).get(sys.argv[1], ""))' "$1" 2>/dev/null; }
+
+# answer_word <name> — that field of the jump handler's answer when its value is a plain word
+# (result, trace, host: letters, digits, . _ -), read in bash (12-12: the python each json_field
+# starts held the ping's removal; a quote inside a JSON string is escaped, so the match can't start
+# inside one); empty otherwise
+answer_word() {
+    local re="\"$1\": \"([A-Za-z0-9_.-]*)\""
+    [[ $answer =~ $re ]] && echo "${BASH_REMATCH[1]}"
+}
+
+# link_token — token: agent-jump-link's, the t= of the jump-link template's first line; fails
+# without one
+link_token() {
+    local line
+    { read -r line < "$LINK_TEMPLATE"; } 2>/dev/null || return 1
+    token=${line#*[?&]t=}
+    [ "$token" != "$line" ] || return 1
+    token=${token%%&*}
+}
+
+# warm_jump — answer and rc: the jump handler's, from its warm copy, the token and the args sent
+# from bash itself (/dev/tcp); fails, nothing jumped, when it doesn't take the jump (none, no ok
+# within 2 s: no go sent, so a late ok jumps nothing); took it, then no rc= line within 30 s
+# (agent-jump-link's wait for a handler): a failure
+warm_jump() {
+    local line
+    [ "$WARM_PORT" != 0 ] && link_token || return 1
+    { exec 4<>"/dev/tcp/127.0.0.1/$WARM_PORT"; } 2>/dev/null || return 1
+    printf '%s\n%s\n' "$token" "{$args}" >&4
+    if ! IFS= read -r -t 2 line <&4 || [ "$line" != ok ]; then
+        exec 4<&-
+        return 1
+    fi
+    printf 'go\n' >&4
+    answer="" rc=""
+    while IFS= read -r -t 30 line <&4; do
+        case $line in
+            rc=*) rc=${line#rc=}; break ;;
+            *) answer="$answer$line"$'\n' ;;
+        esac
+    done
+    exec 4<&-
+    answer=${answer%$'\n'}
+    [[ $rc =~ ^[0-9]+$ ]] || { answer="the jump handler's warm copy gave no answer" rc=1; }
+}
+
+# link_ask — agent-jump-link's /select for the pane, sent on fd 3 from bash itself (/dev/tcp: no
+# program started before it, 12-12), its answer left there for the jump handler; fails when it
+# can't be sent (no template, nothing listening)
+link_ask() {
+    link_token || return 1
+    { exec 3<>"/dev/tcp/127.0.0.1/$LINK_PORT"; } 2>/dev/null || return 1
+    printf 'GET /select?alias=%s&pane=%%25%s%s&read=1%s&t=%s HTTP/1.0\r\n\r\n' \
+        "$server" "${pane#%}" "${SESSION:+&session=$SESSION}" "${chain:+&trace=$chain}" "$token" >&3
+}
+
+target_re='^[A-Za-z0-9_-]+:%[0-9]+$' session_re='^[A-Za-z0-9._-]+$'
+group_re='^[A-Za-z0-9._-]+/[A-Za-z0-9_-]+:%[0-9]+/[0-9]+(/[A-Za-z0-9_][A-Za-z0-9_.-]*)?$'
+if [ $# -lt 1 ] || [ $# -gt 3 ] || ! [[ $TARGET =~ $target_re ]] || { [ $# -ge 2 ] && ! [[ $SESSION =~ $session_re ]]; } \
+        || { [ -n "$GROUP" ] && ! [[ $GROUP =~ $group_re ]]; }; then
+    fail 2 "bad arguments (<alias>:%N [<session> [<group>]]): $*"
+fi
+server=${TARGET%%:*} pane=${TARGET#*:}
+workspace=""
+if [[ $GROUP =~ $group_re ]]; then workspace=${BASH_REMATCH[1]#/}; fi
+
+# Traced: a chain's id handed on, or the switch's epoch not 0 (the jump handler tells whether
+# it's still to come); the time taken only then
+trace_id="" trace_host="" clicked="" chain="" until=0
+[[ ${JUMP_TRACE:-} =~ ^[A-Za-z0-9_.-]+$ ]] && chain=$JUMP_TRACE
+{ read -r until < "$TRACE_SWITCH"; } 2>/dev/null
+if [ -n "$chain" ] || [ "${until:-0}" != 0 ]; then clicked=$(now); fi
+# The switch on and no chain: the jump handler's own id (<the laptop's alias>-<epoch ms>, the alias
+# from its cache) made here, so the select the click asks for traces under it on the devserver
+if [ -z "$chain" ] && [ -n "$clicked" ] && [ "${clicked%.*}" -lt "${until:-0}" ] 2>/dev/null; then
+    { IFS=$'\t' read -r _ alias < "$HOME/.cache/devbridge/laptop-alias"; } 2>/dev/null
+    [[ ${alias:-} =~ ^[A-Za-z0-9_.-]+$ ]] || alias=mac
+    chain="$alias-${clicked/./}"
+fi
+args=$(printf '"alias": "%s", "pane": "%s", "read": "1"' "$server" "$pane")
+[ -z "$SESSION" ] || args="$args, \"session\": \"$SESSION\""
+[ -z "$workspace" ] || args="$args, \"workspace\": \"$workspace\""
+[ -z "$chain" ] || args="$args, \"trace\": \"$chain\""
+start_warm="" ping_closed=""
+trap finish EXIT
+if ! warm_jump; then
+    [ "$WARM_PORT" = 0 ] || [ -z "${token:-}" ] || start_warm=1   # a copy without the token would refuse every click
+    link_fd=""
+    link_ask && link_fd=3
+    answer=$(echo "{$args}" | AGENT_JUMP_LINK_FD=$link_fd "$JUMP_HANDLER" 2>&1)
+    rc=$?
+    exec 3<&-
+fi
+if [ -n "$clicked" ]; then
+    trace_id=$(answer_word trace) trace_host=$(answer_word host)
+    trace "$clicked" start target="$TARGET" ${workspace:+workspace="$workspace"}
+    trace "$(now)" answered result="$(answer_word result)"
+fi
+close_ping   # before the checks below and the app-in-front log: nothing after the jump holds the ping
+[ $rc -eq 0 ] || fail 1 "$(last_line "$answer")"
+case $(answer_word result) in
+    focused) ;;
+    no-pane) message=$(json_field message <<< "$answer"); fail 1 "${message:-no pane $pane on $server}" ;;
+    no-tab) fail 1 "$(json_field message <<< "$answer")" ;;
+    *) fail 1 "jump: $(last_line "$answer")" ;;
+esac
+
+# A closed worker's ping: agent-jump landed on its window or its swarm's master, and says why (the
+# note decoded by python only when there's one)
+note=""
+case $answer in *'"note": '*) note=$(json_field note <<< "$answer") ;; esac
+case $note in
+    *" was closed: "*|*" is gone: "*)
+        log "jumped elsewhere: $note"
+        show "Jumped elsewhere" "$note"
+        exit 0 ;;
+esac
+
+log "jumped (front: $(front_app))"
+( sleep 1; [ -d "${LOG%/*}" ] && log "1 s after the jump, front: $(front_app)" ) </dev/null >/dev/null 2>&1 &

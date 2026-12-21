@@ -1,4 +1,10 @@
 #!/bin/bash
 printf '\033]0;👻\007'
-TMUX=$(command -v tmux || { [ -x /opt/homebrew/bin/tmux ] && echo /opt/homebrew/bin/tmux; } || echo /usr/local/bin/tmux)
-exec "$TMUX" new-session -A
+# Ghostty runs this without a login shell, so the tmux server would keep launchd's PATH (no
+# Homebrew): .tmux.conf's run-shell calls (the theme, tpm, so resurrect and continuum) then find
+# no tmux. Seen after the 2026-12-11 restart.
+export PATH="/usr/local/bin:/opt/homebrew/bin:$PATH"
+# The tab's title, 👻, then the status bar's marks once it sets them (12-12, item 6: " 🔴1 🟡2", the
+# workspace's hidden AGENT_MARKS: an option write would repaint every client): tmux writes it;
+# exactly 👻 without marks (devs and the jump handler find the tab by it, marks or not)
+exec tmux new-session -A \; set -g set-titles on \; set -g set-titles-string '👻#{AGENT_MARKS}'

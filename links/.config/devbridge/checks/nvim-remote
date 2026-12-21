@@ -1,0 +1,5 @@
+#!/bin/sh
+# What NvimRemote.app runs: nvim-remote-open (dotfiles-private) and its config
+if [ ! -x "$HOME/.private-bin/nvim-remote-open" ]; then echo "~/.private-bin/nvim-remote-open missing or not executable"; exit 1; fi
+if [ ! -r "$HOME/.config/nvim-remote/config" ]; then echo "~/.config/nvim-remote/config missing"; exit 1; fi
+echo "nvim-remote-open + config"

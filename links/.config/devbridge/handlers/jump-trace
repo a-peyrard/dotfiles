@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""devbridge handler (Mac): the jump trace's switch, for a while (Augustin, 2026-12-02: where a
+jump's time goes). {"until": "<epoch>"} has the Mac's jump tools (the jump handler,
+agent-jump-click) trace every jump until then, in ~/.cache/devbridge/jump-trace.log; "0" turns it
+off. It writes ~/.cache/agent-sessions/jump-trace-until, as agent-jump-trace on/off
+(which sends this) does on the devservers. Prints what it set, exit 0; an until that isn't a
+whole epoch: exit 1.
+"""
+
+import json
+import sys
+import time
+from pathlib import Path
+
+SWITCH = Path.home() / ".cache/agent-sessions/jump-trace-until"
+
+
+def main() -> None:
+    until = str(json.load(sys.stdin).get("until", ""))
+    if not until.isdigit():
+        print("Missing or bad 'until' argument (an epoch, 0 for off)", file=sys.stderr)
+        sys.exit(1)
+
+    SWITCH.parent.mkdir(parents=True, exist_ok=True)
+    SWITCH.write_text(f"{until}\n")
+    on = int(until) > time.time()
+    print(f"jump trace on until {time.strftime('%Y-%m-%d %H:%M', time.localtime(int(until)))}" if on else "jump trace off")
+
+
+if __name__ == "__main__":
+    main()

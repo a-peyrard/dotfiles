@@ -1,0 +1,21 @@
+#!/bin/bash
+# agent-jump-ping-key — the newest ping from any Mac app (AeroSpace's alt-a; 12-12, Q37): what tmux's
+# prefix Tab does, without tmux or the devserver hop: the jump-ping handler (the notify handler's
+# --jump-ping) runs here and starts that ping's click, which takes the ping away, so again goes to
+# the next older one. No ping showing: a notification that goes after a few seconds; a failure: one
+# that stays. AeroSpace runs it with launchd's PATH.
+export PATH="$HOME/.local/bin:$HOME/.bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+GROUP=agent-jump-ping-key   # the notifications' group: not a ping's (the handler's GROUP), so never jumped to
+
+say() { terminal-notifier -title "Jump to ping" -group "$GROUP" -message "$1" > /dev/null 2>&1; }
+
+answer=$(printf '{}' | "$HOME/.config/devbridge/handlers/jump-ping" 2>&1) || { say "jump-ping failed: $answer"; exit 1; }
+case $answer in
+    *'"result": "jumped"'*) exit 0 ;;
+    *'"result": "nothing"'*)
+        say "No ping showing"
+        (sleep 4; terminal-notifier -remove "$GROUP" > /dev/null 2>&1) &
+        exit 0 ;;
+    *) say "jump-ping: $answer"; exit 1 ;;
+esac

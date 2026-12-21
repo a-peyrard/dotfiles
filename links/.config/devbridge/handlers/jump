@@ -1,0 +1,910 @@
+#!/usr/bin/env python3
+"""devbridge handler (Mac): bring an agent session's Ghostty tab forward, for agent-jump on a
+devserver (agent-tower's Enter) and for a ping's click (agent-jump-click); with --back (the
+jump-back handler, prefix BSpace), go back to where the last jump left.
+
+Args (JSON stdin): {"alias": "dev_b", "workspace": "oncall"} for a devserver's session (agent-jump
+has already selected its window and pane there; "from": the pane that workspace showed before);
+{"alias": "mac", "pane": "%12"} for one of the Mac's own sessions: the Mac's tmux selects the
+pane's window and the pane first; "read": "1" (a click's, or agent-jump --read's) has it marked
+read once its tab is in front (agent_sessions_common's mark_read: Augustin, 2026-12-02).
+{"alias": "dev_b", "pane": "%93"} for a devserver's session, a click's ("session": its id,
+"read": "1", "workspace": the ping's): the tab of that workspace comes forward at once while
+`agent-jump --tmux-only` selects the pane there: on agent-jump-link's warm shell first (GET
+/select: no program started here, no ssh session; 12-11; agent-jump-click sends it before this
+starts, its answer read on fd 3: AGENT_JUMP_LINK_FD=3), else one tmux-remote call (the
+devserver doesn't call back: Augustin, 2026-12-02, one round trip); "read" has it marked read there. A session that
+moved to another workspace (or no "workspace"): the tab of the one agent-jump answers, after.
+Then the tab comes forward, titled as devs titles it, with no devs started: by its window when
+AeroSpace lists it (aerospace focus --window-id), else through Ghostty's AppleScript (a tab
+AeroSpace dropped: it selects the tab, in any window). A workspace with no tab is reported with
+what opens one, not opened (Augustin, 2026-11-29).
+
+Where he was, recorded once the tab came forward (~/.cache/devbridge/jump-from.json), from the
+window AeroSpace had focused before:
+- the laptop's tab (👻): its tmux's active pane;
+- a devserver's tab ("🏢 <alias>[ · <ws>]", devs's titles) showing the jump's workspace: "from"
+  (agent-jump's, or agent-jump --tmux-only's; without it nothing new: that workspace has already
+  moved); another one: the tab alone (a select elsewhere doesn't change its active pane);
+- any other window: its id.
+--back goes there without agent-jump, whose `devbridge send jump` would queue behind this busy
+server: a tab, or the tab of a pane, by the window recorded (aerospace focus --window-id: no devs
+to start; that window gone, as a jump does); a devserver's pane, its tab, then the answer names the
+pane for the caller to select (agent-mac-jump, on the host where the key was pressed: one round
+trip, Augustin, 2026-12-02); a Mac pane, as above; another app's window, aerospace focus. It
+records the place it leaves as a jump does, "from": <alias>:<pane>, the pane the key leaves
+(agent-mac-jump's), so a second press comes back. --back --key: the Mac's own jump-back key
+(AeroSpace's alt-shift-backspace: no devserver hop, Augustin 2026-12-03), the same history; no
+stdin, no "from" (window-level toggles; prefix BSpace stays for panes within a tab); a devserver
+pane it selects itself (tmux-remote --server, while the tab comes forward), and what went wrong
+it shows as a notification. The laptop's alias is kept in ~/.cache/devbridge/laptop-alias under
+servers.toml's stamp (agent_sessions_common's import, the first step, only once it changed).
+
+Answer: one JSON line, exit 0: devbridge send collapses a handler's failures into exit 1, so
+callers tell them apart by this line. A jump: {"result": "focused" | "no-tab" | "no-pane",
+"title", "message", "window", "note"} ("note": why agent-jump --tmux-only landed elsewhere, a
+closed worker's window, or that the session moved), anything else exits 1 with one line on
+stderr. --back: {"result": "select", "alias", "pane", "line"} for a devserver's pane, else
+{"result": "jumped" | "nothing" | "failed", "line"}.
+Traced for a while (Augustin, 2026-12-02: where a jump's time goes; class Trace): each step's
+time in ~/.cache/devbridge/jump-trace.log, the answer then carrying "trace" and "host".
+tmux, aerospace, osascript and tmux-remote run with ~/.local/bin and Homebrew first on PATH (the
+server may come from a bare context) and without TMUX/TMUX_PANE (the Mac's server was started from
+a pane of an earlier tmux server; every call names its target).
+--serve: the warm copy agent-jump-click hands a click's jump to (serve: python and its imports paid
+once, a fork for each click; 12-12).
+Env (tests): DEVBRIDGE_OSASCRIPT, DEVBRIDGE_TMUX, DEVBRIDGE_AEROSPACE, DEVBRIDGE_TMUX_REMOTE,
+DEVBRIDGE_NOTIFIER, AGENT_JUMP_LINK_PORT, AGENT_JUMP_WARM_PORT.
+"""
+
+import io
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import NamedTuple, NoReturn
+from urllib.parse import parse_qs, urlencode, urlsplit
+
+STARTED = time.time()   # the trace's start: python's own (~20 ms) comes before
+KEY = sys.argv[1:] == ["--back", "--key"]   # the Mac's jump-back key's run (AeroSpace's)
+
+NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")   # an alias or a workspace: never a flag
+PANE = re.compile(r"%[0-9]+")
+SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")   # an agent session's id, as agent-jump takes it
+# The status bar's marks after a tab's title (12-12, item 6): needs input, unread, snoozed, each
+# with its count, a space before each and between a mark and its count ("🏢 dev_b · oncall 🔴 2 🔸 1";
+# before 12-13 without that second space, still taken); unread is 🔸 since 12-14 (🟡 before, still
+# taken); devs's TAB_MARKS
+TAB_MARKS = ("🔴", "🟡", "🔸", "💤")
+TAB = re.compile(rf"🏢 ({NAME.pattern})(?: · ({NAME.pattern}))?(?: (?:{'|'.join(TAB_MARKS)}) ?[0-9]+)*")   # devs's titles (tab_title)
+LAPTOP_TAB = "👻"   # the laptop's own tmux's tab (devs's LAPTOP_TAB)
+GHOSTTY = "com.mitchellh.ghostty"
+# The tab titled item 1 of argv (exactly, or that, a space and one of the marks, the rest of argv:
+# titled()), in any window: selected, its window and Ghostty brought forward; "selected", else
+# "none". devs's GHOSTTY_SELECT_TAB: a change goes in both
+GHOSTTY_SELECT_TAB = """on run argv
+    set wanted to item 1 of argv
+    set marks to rest of argv
+    tell application "Ghostty"
+        repeat with w in windows
+            repeat with t in tabs of w
+                set n to name of t
+                set hit to (n is wanted)
+                repeat with m in marks
+                    if n starts with (wanted & " " & m) then set hit to true
+                end repeat
+                if hit then
+                    select tab t
+                    activate window w
+                    activate
+                    return "selected"
+                end if
+            end repeat
+        end repeat
+    end tell
+    return "none"
+end run"""
+PLACE = Path.home() / ".cache/devbridge/jump-from.json"
+SERVERS = Path.home() / ".config/agent-sessions/servers.toml"
+ALIAS_CACHE = Path.home() / ".cache/devbridge/laptop-alias"
+TMUX = os.environ.get("DEVBRIDGE_TMUX", "tmux")
+AEROSPACE = os.environ.get("DEVBRIDGE_AEROSPACE", "aerospace")
+TMUX_REMOTE = os.environ.get("DEVBRIDGE_TMUX_REMOTE", "tmux-remote")
+NOTIFIER = os.environ.get("DEVBRIDGE_NOTIFIER", "terminal-notifier")
+OSASCRIPT = os.environ.get("DEVBRIDGE_OSASCRIPT", "osascript")
+TRACE_SWITCH = Path.home() / ".cache/agent-sessions/jump-trace-until"
+TRACE_LOG = Path.home() / ".cache/devbridge/jump-trace.log"
+TRACE_ID = re.compile(r"[A-Za-z0-9_.-]+")   # it goes into a remote command line
+LINK_PORT = int(os.environ.get("AGENT_JUMP_LINK_PORT", 19997))   # agent-jump-link's
+LINK_TEMPLATE = Path.home() / ".config/agent-sessions/jump-link"   # its token, the t= of its first line
+VISITS = Path.home() / ".cache/agent-sessions/visits.log"   # where he went: back-key-visits.tmux's hooks, on each host
+VISITS_LINES = 100   # agent-jump-link's VISITS_TAIL reads the devservers' logs the same way: a change goes in both
+PASSED = 0.5   # s: a visit left sooner was passed through (a tab coming forward before its window is selected)
+LINK_TIMEOUT = 2   # s, just above the listener's own SELECT_DEADLINE (1.5 s): a stalled one falls back soon
+LINK_ASKED = os.environ.get("AGENT_JUMP_LINK_FD") == "3"   # agent-jump-click's /select, its answer on fd 3
+WARM_PORT = int(os.environ.get("AGENT_JUMP_WARM_PORT", 19994))   # --serve's, agent-jump-click's
+WARM = False   # a run forked by --serve, for a click
+
+Place = dict[str, str]
+Front = tuple[str, str, str]
+
+
+class Visit(NamedTuple):
+    """A place he was: a visits log's line "<epoch.ms> fin|swc <session> <pane>" on <alias>."""
+    at: float
+    kind: str
+    alias: str
+    session: str
+    pane: str
+
+
+class Failed(Exception):
+    """A step that failed, with its line."""
+
+
+class Gone(Exception):
+    """A devserver's pane, or the session it ran, that's gone: agent-jump's line."""
+
+
+class Selected(NamedTuple):
+    """What agent-jump --tmux-only selected: the pane's workspace, the pane that workspace showed
+    before ("" for none), why it landed elsewhere ("" for none)."""
+    workspace: str
+    from_pane: str
+    note: str
+
+
+class Trace:
+    """This run's trace, while Augustin looks at where a jump's time goes (2026-12-02, for a
+    while): its steps, written at the end to ~/.cache/devbridge/jump-trace.log in the format
+    agent-jump-trace reads, "[<date> <time>] <epoch.ms> <host> <trace id> <tool> <step>
+    [k=v …]", <host> being servers.toml's laptop alias. On when the request names a trace (trace=:
+    the chain's first tool made it), or while ~/.cache/agent-sessions/jump-trace-until holds an
+    epoch to come (agent-jump-trace on, through the jump-trace handler): then its own id,
+    <host>-<epoch ms>. Handed on to agent-jump --tmux-only (JUMP_TRACE) and in the answer."""
+
+    def __init__(self) -> None:
+        self.tool, self.id, self.on = "jump", "", False
+        self.steps: list[tuple[float, str]] = []
+
+    def begin(self, tool: str, trace_id: str, **fields: str) -> None:
+        self.tool = tool
+        self.id = trace_id if TRACE_ID.fullmatch(trace_id) else ""
+        try:
+            self.on = bool(self.id) or float(TRACE_SWITCH.read_text().strip() or 0) > time.time()
+        except (OSError, ValueError):
+            self.on = False
+        self.step("start", at=STARTED, **fields)
+
+    def step(self, name: str, at: float | None = None, **fields: str | int) -> None:
+        if self.on:
+            words = [name, *(f"{key}={value}" for key, value in fields.items() if value != "")]
+            self.steps.append((at or time.time(), " ".join(words)))
+
+    def trace_id(self) -> str:
+        """The id to hand on, "" while off; made here when the request named none."""
+        if self.on and not self.id:
+            alias = laptop_alias()
+            self.id = f"{alias if TRACE_ID.fullmatch(alias) else 'mac'}-{round(STARTED * 1000)}"
+        return self.id
+
+    def end(self, result: str) -> dict[str, str]:
+        """The last step, the lines written: the answer's "trace" and "host" ({} while off)."""
+        if not self.on:
+            return {}
+        self.step("end", result=result)
+        trace_id, host = self.trace_id(), laptop_alias() or "mac"
+        try:
+            TRACE_LOG.parent.mkdir(parents=True, exist_ok=True)
+            with TRACE_LOG.open("a") as log:
+                log.writelines(f"[{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(at))}] {at:.3f} {host} "
+                               f"{trace_id} {self.tool} {text}\n" for at, text in self.steps)
+        except OSError:
+            pass
+        return {"trace": trace_id, "host": host}
+
+
+TRACE = Trace()
+
+
+def child_env() -> dict[str, str]:
+    """The environment tmux, aerospace and osascript run in: their homes first on PATH, no TMUX or
+    TMUX_PANE."""
+    env = {k: v for k, v in os.environ.items() if k not in ("TMUX", "TMUX_PANE")}
+    homes = [str(Path.home() / ".local/bin"), "/opt/homebrew/bin", "/usr/local/bin"]
+    env["PATH"] = os.pathsep.join([*homes, env.get("PATH", "")])
+    return env
+
+
+def run(argv: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+    """<argv> in child_env, its output captured; Failed when it outlasts <timeout> s."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=child_env())
+    except subprocess.TimeoutExpired:
+        raise Failed(f"{Path(argv[0]).name}: no answer within {timeout} s") from None
+
+
+def answer(result: str, **fields: str) -> NoReturn:
+    traced = TRACE.end(result)
+    if KEY and result in ("nothing", "failed"):
+        show("Jump back", fields.get("line", ""))
+    print(json.dumps({"result": result, **fields, **traced}, ensure_ascii=False))
+    sys.exit(0)
+
+
+def fail(message: str) -> NoReturn:
+    TRACE.end("error")
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def show(title: str, line: str) -> None:
+    """A notification: the key has no tmux client to tell."""
+    try:
+        subprocess.run([NOTIFIER, "-title", title], input=line, capture_output=True, text=True, timeout=5, env=child_env())
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def laptop_alias() -> str:
+    """servers.toml's laptop entry's alias, "" without one: kept in ALIAS_CACHE under the file's
+    stamp, agent_sessions_common imported (a jump's first step, 74-194 ms under load) only once it
+    changed."""
+    try:
+        st = SERVERS.stat()
+        stamp = f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        stamp = "none"
+    try:
+        kept, alias = ALIAS_CACHE.read_text().rstrip("\n").split("\t")
+        if kept == stamp:
+            return alias
+    except (OSError, ValueError):
+        pass
+
+    sys.path.insert(0, str(Path.home() / ".local/bin"))
+    from agent_sessions_common import laptop_alias as alias_of
+    alias = alias_of() or ""
+    try:
+        ALIAS_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        ALIAS_CACHE.write_text(f"{stamp}\t{alias}\n")
+    except OSError:
+        pass
+    return alias
+
+
+def mark_read(pane: str) -> None:
+    """agent_sessions_common's: the Mac pane's unread mark, its prefix-u protection and the status
+    bar's dwell entry go at once."""
+    sys.path.insert(0, str(Path.home() / ".local/bin"))
+    from agent_sessions_common import mark_read as read
+    read(pane)
+
+
+def select_mac_pane(pane: str) -> str | None:
+    """The Mac's tmux selects the pane's window and the pane: its window index, None when the
+    pane is gone (select-window fails first, which stops the chain)."""
+    p = run([TMUX, "select-window", "-t", pane, ";", "select-pane", "-t", pane, ";",
+             "display-message", "-p", "-t", pane, "#{window_index}"], 5)
+    TRACE.step("tmux", rc=p.returncode)
+    if p.returncode != 0:
+        if "can't find pane" in p.stderr:
+            return None
+        raise Failed(f"tmux: {p.stderr.strip() or f'exit {p.returncode}'}")
+
+    return p.stdout.strip()
+
+
+def link_token() -> str:
+    """agent-jump-link's token, "" without its template (a sandbox HOME: never the real listener)."""
+    try:
+        line = LINK_TEMPLATE.read_text().splitlines()[0]
+    except (OSError, IndexError):
+        return ""
+    return parse_qs(urlsplit(line).query).get("t", [""])[0]
+
+
+def link_open(path: str, query: dict[str, str]) -> socket.socket:
+    """A connection to agent-jump-link, GET /<path>?<query> sent with its token; OSError when there's
+    none (no token, nothing listening)."""
+    secret = link_token()
+    if not secret:
+        raise OSError("no token")
+    link = socket.create_connection(("127.0.0.1", LINK_PORT), timeout=LINK_TIMEOUT)
+    link.sendall(f"GET /{path}?{urlencode(query | {'t': secret})} HTTP/1.0\r\n\r\n".encode())
+    return link
+
+
+def link_reply(link: socket.socket) -> dict[str, object]:
+    """agent-jump-link's JSON answer on <link>, read by its Content-Length (the listener drains a
+    mark-read after it); OSError unless it's a 200, ValueError when it isn't JSON."""
+    reply = b""
+    while b"\r\n\r\n" not in reply or len(reply.partition(b"\r\n\r\n")[2]) < content_length(reply):
+        chunk = link.recv(65536)
+        if not chunk:
+            break
+        reply += chunk
+    head, _, body = reply.partition(b"\r\n\r\n")
+    if head.split(b" ", 2)[1:2] != [b"200"]:
+        raise OSError(head.split(b"\r\n", 1)[0].decode(errors="replace"))
+    return json.loads(body)
+
+
+def content_length(reply: bytes) -> int:
+    """The Content-Length <reply>'s head gives, once it's all there (else a large number)."""
+    head = reply.partition(b"\r\n\r\n")[0].decode(errors="replace").lower()
+    found = re.search(r"^content-length: *([0-9]+)", head, re.M)
+    return int(found[1]) if found else 1 << 30
+
+
+class LinkSelect:
+    """agent-jump --tmux-only through agent-jump-link's warm shell on the devserver (GET /select),
+    asked in a thread: no program started here, no ssh session opened (12-11, bench: a click's
+    select 376 → 120 ms median at load 74). Answers as the Popen it stands for (communicate,
+    returncode, kill); when the listener can't serve (none, no token, a 503, a bad answer), it
+    starts <fallback>, start_remote_select's tmux-remote exec, and answers as that one. A click's
+    run (LINK_ASKED): agent-jump-click sent the GET, the answer is read from its connection."""
+
+    def __init__(self, query: dict[str, str], fallback: Callable[[], subprocess.Popen[str]]) -> None:
+        self.fallback, self.popen = fallback, None
+        self.out, self.err, self.returncode, self.how = "", "", None, "click" if LINK_ASKED else "link"
+        self.thread = threading.Thread(target=self.ask, args=(query,), daemon=True)
+        self.thread.start()
+
+    def ask(self, query: dict[str, str]) -> None:
+        try:
+            with self.connect(query) as link:
+                answer = link_reply(link)
+            self.returncode, line = int(str(answer["rc"])), str(answer["line"])
+            self.out, self.err = (line, "") if self.returncode == 0 else ("", line)
+        except (OSError, ValueError, KeyError, TypeError):
+            self.how, self.popen = "tmux-remote", self.fallback()
+
+    def connect(self, query: dict[str, str]) -> socket.socket:
+        """agent-jump-link's connection, the GET sent: agent-jump-click's, on fd 3, when it asked."""
+        if self.how == "click":
+            link = socket.socket(fileno=3)
+            link.settimeout(LINK_TIMEOUT)
+            return link
+        return link_open("select", query)
+
+    def communicate(self, timeout: float) -> tuple[str, str]:
+        started = time.time()
+        self.thread.join(timeout)
+        if self.thread.is_alive():
+            raise subprocess.TimeoutExpired("agent-jump-link", timeout)
+        if self.popen is None:
+            return self.out, self.err
+        out, err = self.popen.communicate(timeout=max(0.1, timeout - (time.time() - started)))
+        self.returncode = self.popen.returncode
+        return out, err
+
+    def kill(self) -> None:
+        if self.popen is not None:
+            self.popen.kill()
+
+    def who(self) -> str:
+        """What answers this select, for a message."""
+        return "tmux-remote" if self.how == "tmux-remote" else "agent-jump-link"
+
+
+def visit_lines(alias: str, text: str) -> list[Visit]:
+    """The visits in <alias>'s log <text>; a line off the format left out."""
+    visits = []
+    for line in text.splitlines():
+        words = line.split()
+        try:
+            visit = Visit(float(words[0]), words[1], alias, " ".join(words[2:-1]), words[-1])
+        except (IndexError, ValueError):
+            continue
+        if visit.kind in ("fin", "swc") and NAME.fullmatch(visit.session) and PANE.fullmatch(visit.pane):
+            visits.append(visit)
+    return visits
+
+
+def remote_visits() -> list[Visit] | None:
+    """Every devserver's last visits: agent-jump-link's /visits (each warm shell, one request); None
+    when it can't answer for every host (a shell that can't serve now: the first press after the
+    listener starts, or after a sleep), never a wait on a devserver: the key then does as before."""
+    try:
+        with link_open("visits", {}) as link:
+            found = link_reply(link)["visits"]
+        return [v for alias, answer in found.items() if NAME.fullmatch(alias) for v in visit_lines(alias, str(answer["line"]))]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
+def visits(remote: list[Visit]) -> list[Visit]:
+    """Where he was, oldest first, from every host's visits log (the Mac's own file and <remote>):
+    a focus-in is the tab in front (its host and session); a window change counts only in that tab
+    (tools select windows in background sessions); a visit left within PASSED was passed through;
+    the same place twice in a row is one visit."""
+    try:
+        here = visit_lines(laptop_alias(), "\n".join(VISITS.read_text().splitlines()[-VISITS_LINES:]))
+    except OSError:
+        here = []
+    tab, been = ("", ""), []
+    for visit in sorted(here + remote):
+        if visit.kind == "fin":
+            tab = (visit.alias, visit.session)
+        if (visit.alias, visit.session) == tab:
+            been.append(visit)
+    kept = [v for v, after in zip(been, been[1:] + [None]) if after is None or after.at - v.at >= PASSED]
+    return [v for v, before in zip(kept, [None, *kept[:-1]]) if before is None or v[2:] != before[2:]]
+
+
+def visit_tab(visit: Visit) -> tuple[str, str]:
+    """The tab <visit> shows in: its alias and workspace, the laptop's "" (its one tab, 👻, holds all
+    its tmux's sessions)."""
+    return visit.alias, "" if visit.alias == laptop_alias() else visit.session
+
+
+def in_front(visit: Visit, title: str) -> bool:
+    """Whether <visit> is in the Ghostty tab titled <title>: a devserver's by its alias and workspace
+    (TAB), the laptop's (👻) by its alias alone: one tab for all its tmux's sessions."""
+    if titled(title, LAPTOP_TAB):
+        return visit.alias == laptop_alias()
+    tab = TAB.fullmatch(title)
+    return bool(tab) and (visit.alias, visit.session) == (tab[1], tab[2] or "main")
+
+
+def went_before(remote: list[Visit], title: str) -> Place | None:
+    """The tab before this one (try/back-key-b: tabs only, C-a C-a stays the key within a tab),
+    whatever window it shows; None when the visits don't tell, or when their last one isn't the tab in
+    front, titled <title> (a host whose hooks aren't on, or a press before the focus-in's hook wrote:
+    the visits would name the tab before another one, 12-12 review)."""
+    been = visits(remote)
+    now = been[-1] if been else None
+    if now is None or not in_front(now, title):
+        return None
+
+    before = next((v for v in reversed(been) if visit_tab(v) != visit_tab(now)), None)
+    if before is None:
+        return None
+    TRACE.step("visits", found=len(been), to=f"{before.alias}:{before.session}")
+    alias, workspace = visit_tab(before)
+    return {"alias": alias, "workspace": workspace}
+
+
+def start_select(alias: str, pane: str, session: str, read: bool) -> LinkSelect:
+    """The select of <alias>'s <pane> (start_remote_select's), through agent-jump-link's warm shell
+    first."""
+    trace_id = TRACE.trace_id()
+    query = ({"alias": alias, "pane": pane} | ({"session": session} if session else {}) | ({"read": "1"} if read else {})
+             | ({"trace": trace_id} if trace_id else {}))
+    return LinkSelect(query, lambda: start_remote_select(alias, pane, session, read))
+
+
+def start_remote_select(alias: str, pane: str, session: str, read: bool) -> subprocess.Popen[str]:
+    """agent-jump --tmux-only on <alias>, started (remote_selected waits for it): it selects the
+    pane's window and the pane there (the one running <session> now, when given), and marks it
+    read with <read>."""
+    trace_id = TRACE.trace_id()
+    # agent-jump-link's select_command builds the same line for its warm shell: a flag changes in both
+    command = " ".join([*([f"JUMP_TRACE={trace_id}"] if trace_id else []), "agent-jump", "--tmux-only",
+                        *(["--read"] if read else []), *(["--session", session] if session else []), pane])
+    return subprocess.Popen([TMUX_REMOTE, "--timeout", "10", "exec", alias, command], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=child_env())
+
+
+def last_line(text: str) -> str:
+    lines = text.strip().splitlines()
+    return lines[-1].strip() if lines else ""
+
+
+def remote_selected(selecting: LinkSelect) -> Selected:
+    """agent-jump --tmux-only's answer, once it's done (its JSON line); Gone when the pane or its
+    session is (exit 2), Failed otherwise."""
+    waiting = time.time()
+    try:
+        out, err = selecting.communicate(timeout=15)
+    except subprocess.TimeoutExpired:
+        selecting.kill()
+        raise Failed(f"{selecting.who()}: no answer within 15 s") from None
+    TRACE.step("select", waited=round((time.time() - waiting) * 1000), rc=selecting.returncode, how=selecting.how)
+    if selecting.returncode != 0:
+        line = last_line(err) or last_line(out) or f"tmux-remote: exit {selecting.returncode}"
+        raise Gone(line) if selecting.returncode == 2 else Failed(line)
+
+    try:
+        selected = json.loads(next(line for line in out.splitlines() if line.startswith("{")))
+        workspace, from_pane, note = (selected.get(key) or "" for key in ("workspace", "from", "note"))
+    except (StopIteration, ValueError, AttributeError):
+        raise Failed(f"agent-jump --tmux-only answered: {last_line(out)}") from None
+    if not NAME.fullmatch(workspace) or (from_pane and not PANE.fullmatch(from_pane)):
+        raise Failed(f"agent-jump --tmux-only answered: {last_line(out)}")
+    return Selected(workspace, from_pane, note)
+
+
+def start_pane_select(alias: str, pane: str) -> LinkSelect:
+    """The key's select of a devserver pane, agent-mac-jump's after a select answer (its window,
+    then the pane), started while the tab comes forward (pane_selected waits for it): on
+    agent-jump-link's warm shell first (agent-jump --tmux-only; 12-07, through tmux-remote: 3.0 and
+    3.8 s under load, and tmux-remote's 5 s default timeout failed 3 quick presses on 12-04), else
+    tmux-remote --server. Through agent-jump, a pane gone there lands where agent-jump --tmux-only
+    takes it (a closed worker's window, or its lead's) instead of failing: a press that lands beats
+    one that fails (12-12)."""
+    trace_id = TRACE.trace_id()
+    return LinkSelect({"alias": alias, "pane": pane} | ({"trace": trace_id} if trace_id else {}),
+                      lambda: subprocess.Popen([TMUX_REMOTE, "--server", alias, "select-window", "-t", pane, ";",
+                                                "select-pane", "-t", pane], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                               stderr=subprocess.PIPE, text=True, env=child_env()))
+
+
+def pane_selected(selecting: LinkSelect, alias: str, pane: str) -> None:
+    """start_pane_select's, once it's done; answers failed when it did (the pane gone, tmux's "can't
+    find" or agent-jump's exit 2: no pane <pane> on <alias>, as agent-mac-jump says it)."""
+    waiting = time.time()
+    try:
+        out, err = selecting.communicate(timeout=15)
+    except subprocess.TimeoutExpired:
+        selecting.kill()
+        raise Failed(f"{selecting.who()}: no answer within 15 s") from None
+    TRACE.step("select", waited=round((time.time() - waiting) * 1000), rc=selecting.returncode, how=selecting.how)
+    if selecting.returncode != 0:
+        line = last_line(err) or last_line(out) or f"exit {selecting.returncode}"
+        gone = "can't find" in line or (selecting.how == "link" and selecting.returncode == 2)
+        answer("failed", line=f"no pane {pane} on {alias}" if gone else f"tmux on {alias} failed: {line}")
+
+
+def titled(name: str, title: str) -> bool:
+    """Whether a window named <name> is the tab titled <title>: exactly, or followed by the status
+    bar's marks (a space, then one of TAB_MARKS: a workspace's suffix starts " · "); devs's titled."""
+    return name == title or any(name.startswith(f"{title} {mark}") for mark in TAB_MARKS)
+
+
+class Tab(NamedTuple):
+    """A tab, as devs makes it: its title (tab_title; LAPTOP_TAB, the laptop's own tmux's) and what
+    opens one when there's none (tab_command)."""
+    title: str
+    opener: str
+
+
+def tab_of(alias: str, workspace: str) -> Tab:
+    """<alias>'s tab on <workspace>; Failed for another workspace of the laptop's: its one tab is
+    its own tmux's (as devs focus says)."""
+    main = workspace in ("", "main")
+    if alias == laptop_alias():
+        if not main:
+            raise Failed(f"{alias} is the laptop: its one tab is its own tmux's, no workspace {workspace}")
+        return Tab(LAPTOP_TAB, "a new Ghostty window opens it")
+    if main:
+        return Tab(f"🏢 {alias}", f"devs {alias}")
+    return Tab(f"🏢 {alias} · {workspace}", f"devs {alias} --workspace {workspace}")
+
+
+def listed_window(title: str) -> str:
+    """The id of the Ghostty window AeroSpace lists titled <title> (a tab, titled(): a substring
+    would take main's oncall tab for its main one); "" when it lists none (it drops Ghostty's
+    background tabs) or fails."""
+    # devs's focus_tab looks a tab up the same way: a change goes in both
+    p = run([AEROSPACE, "list-windows", "--monitor", "all", "--app-bundle-id", GHOSTTY,
+             "--format", "%{window-id}|%{window-title}"], 5)
+    windows = (line.partition("|") for line in p.stdout.splitlines()) if p.returncode == 0 else ()
+    return next((window for window, _, name in windows if titled(name, title) and window.isdigit()), "")
+
+
+def focus(alias: str, workspace: str) -> tuple[str, str]:
+    """The tab of <alias>'s <workspace> to the front, with no devs started (its launch was the
+    tab-moving jump's long pole, 12-12: 63 ms at rest, ~1 s under load): (its title, "") when it
+    came forward, ("", the line naming what opens one) when there's none. A tab AeroSpace lists, by
+    its window (aerospace focus --window-id); one it doesn't list or can't focus, Ghostty's
+    AppleScript."""
+    tab = tab_of(alias, workspace)
+    window = listed_window(tab.title)
+    if window:
+        rc = run([AEROSPACE, "focus", "--window-id", window], 5).returncode
+        TRACE.step("focus", how="aerospace", workspace=workspace or "main", window=window, rc=rc)
+        if rc == 0:
+            return tab.title, ""
+
+    return select_tab(tab, workspace)
+
+
+def select_tab(tab: Tab, workspace: str) -> tuple[str, str]:
+    """Ghostty's AppleScript selects <tab> in any window, that window and Ghostty brought forward
+    (a tab AeroSpace dropped): focus()'s answer; Failed when the AppleScript fails."""
+    p = run([OSASCRIPT, "-e", GHOSTTY_SELECT_TAB, tab.title, *TAB_MARKS], 5)
+    TRACE.step("focus", how="applescript", workspace=workspace or "main", rc=p.returncode)
+    if p.returncode != 0:
+        raise Failed(f"osascript: {' '.join(p.stderr.split()) or f'exit {p.returncode}'}")
+    if p.stdout.strip() != "selected":
+        return "", f'no tab "{tab.title}" on the laptop: {tab.opener}'
+
+    return tab.title, ""
+
+
+def focus_place(place: Place) -> tuple[str, str]:
+    """focus() for the tab a recorded place names: by its window (aerospace focus --window-id: no
+    AeroSpace list to read first), focus() when that window is gone (the tab reopened since)."""
+    window, title = place.get("window", ""), place.get("title", "")
+    if window and title:
+        rc = run([AEROSPACE, "focus", "--window-id", window], 5).returncode
+        TRACE.step("focus", how="window", window=window, rc=rc)
+        if rc == 0:
+            return title, ""
+    return focus(place.get("alias", ""), place.get("workspace", ""))
+
+
+def front() -> Front:
+    """AeroSpace's focused window: (its id, its app's bundle id, its title); empty when there's
+    none, or AeroSpace fails."""
+    p = run([AEROSPACE, "list-windows", "--focused", "--format", "%{window-id}|%{app-bundle-id}|%{window-title}"], 5)
+    window, _, rest = p.stdout.strip().partition("|")
+    bundle, _, title = rest.partition("|")
+    return (window, bundle, title) if p.returncode == 0 and window.isdigit() else ("", "", "")
+
+
+def mac_active_pane() -> str:
+    """The Mac's tmux's active pane, "" when it can't tell."""
+    p = run([TMUX, "display-message", "-p", "#{pane_id}"], 5)
+    pane = p.stdout.strip()
+    return pane if p.returncode == 0 and PANE.fullmatch(pane) else ""
+
+
+def place_here(alias: str, workspace: str, from_pane: str, seen: Front | None = None) -> Place | None:
+    """Where he is, before the jump to <alias>'s <workspace> (none: a Mac pane's, or a window)
+    moves him (<seen>: the window in front before a tab came forward, read then); None when
+    there's nothing new to record."""
+    window, bundle, title = seen or front()
+    if not window:
+        return None
+    place = {"window": window, "title": title}
+
+    if bundle == GHOSTTY and titled(title, LAPTOP_TAB):
+        pane = mac_active_pane()
+        return place | {"alias": laptop_alias()} | ({"pane": pane} if pane else {})
+
+    tab = TAB.fullmatch(title) if bundle == GHOSTTY else None
+    if tab:
+        place |= {"alias": tab[1], "workspace": tab[2] or "main"}
+        if (tab[1], tab[2] or "main") == (alias, workspace or "main"):
+            if not from_pane:
+                return None
+            place["pane"] = from_pane
+    return place
+
+
+def record(place: Place | None) -> None:
+    if place:
+        PLACE.parent.mkdir(parents=True, exist_ok=True)
+        PLACE.write_text(json.dumps(place, ensure_ascii=False) + "\n")
+    TRACE.step("record", place="yes" if place else "no")
+
+
+def jump_remote(alias: str, workspace: str, pane: str, session: str, read: bool) -> NoReturn:
+    """A devserver's pane: agent-jump --tmux-only selects it there while the tab of <workspace>
+    (the ping's) comes forward; then the tab of the workspace it answers, when that's another (the
+    session moved) or <workspace> wasn't given."""
+    selecting = start_select(alias, pane, session, read)
+    TRACE.step("select-start")
+    seen = front()
+    TRACE.step("front")
+    title, message = focus(alias, workspace) if workspace else ("", "")
+
+    try:
+        selected = remote_selected(selecting)
+    except Gone as e:
+        if title:
+            record(place_here(alias, workspace, "", seen))
+        answer("no-pane", message=str(e))
+
+    if selected.workspace != workspace:
+        title, message = focus(alias, selected.workspace)
+    if not title:
+        answer("no-tab", message=message)
+
+    record(place_here(alias, selected.workspace, selected.from_pane, seen))
+    answer("focused", title=title, **({"note": selected.note} if selected.note else {}))
+
+
+def jump(args: dict[str, str]) -> NoReturn:
+    alias, workspace, pane = args.get("alias", ""), args.get("workspace", ""), args.get("pane", "")
+    from_pane, session = args.get("from", ""), args.get("session", "")
+    if not NAME.fullmatch(alias):
+        fail("Missing or bad 'alias' argument")
+    if workspace and not NAME.fullmatch(workspace):
+        fail("Bad 'workspace' argument (a tmux session name)")
+    if pane and not PANE.fullmatch(pane):
+        fail("Bad 'pane' argument (a tmux pane id, %N)")
+    if from_pane and not PANE.fullmatch(from_pane):
+        fail("Bad 'from' argument (a tmux pane id, %N)")
+    if session and not SESSION.fullmatch(session):
+        fail("Bad 'session' argument (an agent session id)")
+    TRACE.begin("jump", args.get("trace", ""), alias=alias, pane=pane, workspace=workspace, warm="1" if WARM else "")
+
+    if pane:
+        remote = alias != laptop_alias()
+        TRACE.step("registry")
+        if remote:
+            jump_remote(alias, workspace, pane, session, args.get("read", "") == "1")
+
+    here = place_here(alias, workspace, from_pane)
+    TRACE.step("front")
+    window = ""
+    if pane:
+        window = select_mac_pane(pane)
+        if window is None:
+            answer("no-pane")
+
+    title, message = focus(alias, workspace)
+    if not title:
+        answer("no-tab", message=message)
+
+    record(here)
+    if pane and args.get("read", "") == "1":
+        mark_read(pane)
+        TRACE.step("read")
+    answer("focused", title=title, **({"window": window} if window else {}))
+
+
+def back(args: dict[str, str]) -> NoReturn:
+    from_alias, _, from_pane = args.get("from", "").partition(":")
+    if from_alias and not (NAME.fullmatch(from_alias) and PANE.fullmatch(from_pane)):
+        answer("failed", line="bad 'from' argument (<alias>:<pane>)")
+    TRACE.begin("jump-back-key" if KEY else "jump-back", args.get("trace", ""), **({"from": f"{from_alias}:{from_pane}"} if from_alias else {}))
+    seen, place = None, None
+    if KEY:   # the devservers' visits read while AeroSpace says what's in front
+        remote: dict[str, list[Visit] | None] = {}
+        reader = threading.Thread(target=lambda: remote.update(visits=remote_visits()), daemon=True)
+        reader.start()
+        seen = front()
+        reader.join(LINK_TIMEOUT + 1)
+        found = remote.get("visits")
+        place = went_before(found, seen[2]) if seen[1] == GHOSTTY and found is not None else None
+    if place is None:
+        try:
+            place = json.loads(PLACE.read_text())
+        except (OSError, ValueError):
+            answer("nothing", line="no jump to go back from yet")
+    alias, workspace, pane, window = (place.get(key, "") for key in ("alias", "workspace", "pane", "window"))
+    if ((alias and not NAME.fullmatch(alias)) or (workspace and not NAME.fullmatch(workspace))
+            or (pane and not PANE.fullmatch(pane)) or (window and not window.isdigit())):
+        answer("failed", line=f"the place recorded is damaged: {PLACE}")
+
+    if not alias:
+        here = place_here("", "", "")
+        TRACE.step("front")
+        line = place.get("title", "") or f"window {window}"
+        rc = run([AEROSPACE, "focus", "--window-id", window], 5).returncode if window else 1
+        TRACE.step("focus", how="window", window=window, rc=rc)
+        if rc != 0:
+            answer("failed", line=f"{line}: that window is gone")
+        record(here)
+        answer("jumped", line=line)
+
+    remote = bool(pane) and alias != laptop_alias()
+    TRACE.step("registry")
+    selecting = start_pane_select(alias, pane) if remote and KEY else None
+    if selecting:
+        TRACE.step("select-start")
+    here = place_here(alias, workspace, from_pane if remote and from_alias == alias else "", seen)
+    TRACE.step("front")
+    if pane and not remote and select_mac_pane(pane) is None:
+        answer("failed", line=f"no pane {pane} on {alias}")
+
+    title, message = focus_place(place)
+    if not title:
+        answer("failed", line=message)
+    if selecting:
+        pane_selected(selecting, alias, pane)
+    record(here)
+    if remote and not KEY:
+        answer("select", alias=alias, pane=pane, line=title)
+    answer("jumped", line=title)
+
+
+def stamp() -> list[tuple[int, int, int]]:
+    """This file's and python's (mtime, size, inode), through their links; [] when one is gone."""
+    try:
+        return [(s.st_mtime_ns, s.st_size, s.st_ino) for s in map(os.stat, (__file__, sys.executable))]
+    except OSError:
+        return []
+
+
+def serve() -> NoReturn:
+    """--serve: the warm copy a click hands its jump to (agent-jump-click, from bash's /dev/tcp; 12-12:
+    a click's handler started 123-129 ms after it at load 4-11, ~100 ms of it python and its imports,
+    each exec checked by the Mac's security agents): python started and the imports done once, it
+    listens on 127.0.0.1:WARM_PORT and forks for each connection, reading nothing itself (one that
+    sends nothing holds up no click); the child is warm_jump. This file or python changed since it
+    started (an update, a git restore): that connection closed unanswered (the click runs a handler
+    of its own, the new code), and this process starts again on the new code. Started by a click
+    that found none, so a click's environment and lineage (TCC's responsible process); in a session
+    of its own (a signal to the click's process group doesn't end it); another one already listening:
+    exit 1.
+    Forking is safe only while this process stays single-threaded and loads no CoreFoundation or
+    Objective-C before the fork (no urllib.request, platform.mac_ver, webbrowser; no thread): mind it
+    in the imports above. Nothing of main() here either: laptop_alias would import
+    agent_sessions_common, which each child imports afresh."""
+    import hmac  # here, not at the top: an exec'd run doesn't pay it (3 ms); warm_jump finds it loaded
+    handler, started = os.path.abspath(__file__), stamp()
+    try:
+        server = socket.create_server(("127.0.0.1", WARM_PORT))
+    except OSError as e:
+        sys.exit(f"jump --serve: 127.0.0.1:{WARM_PORT}: {e.strerror}")
+    try:
+        os.setsid()
+    except OSError:
+        pass
+    os.chdir("/")
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)   # the children reaped as they end
+    while True:
+        conn, _ = server.accept()
+        if stamp() != started:
+            conn.close()
+            server.close()
+            os.execv(handler, [handler, "--serve"])
+        if os.fork() == 0:
+            server.close()
+            warm_jump(conn)
+        conn.close()
+
+
+def warm_jump(conn: socket.socket) -> NoReturn:
+    """serve's child, for one connection: its first line agent-jump-link's token (nothing answered,
+    nothing run when it's not), then the jump's args; "ok", and once the click answers "go" (it took
+    the ok in time, so it won't run a handler of its own: a late ok made two jumps), the jump as a
+    run of its own (main, its stdout and stderr the connection), then "rc=<its exit code>"; its own
+    GET /select (fd 3 is the click's); never back into serve's loop."""
+    import hmac
+    global STARTED, LINK_ASKED, WARM
+    STARTED, LINK_ASKED, WARM = time.time(), False, True
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)   # subprocess waits for its own
+    rc = 1
+    try:
+        conn.settimeout(2)   # the click sends both lines at once
+        lines = conn.makefile("rb")
+        secret = link_token().encode()
+        if not secret or not hmac.compare_digest(lines.readline().rstrip(b"\n"), secret):
+            os._exit(1)
+        sys.stdin = io.StringIO(lines.readline().decode(errors="replace"))
+        for fd in (1, 2):
+            os.dup2(conn.fileno(), fd)
+        os.write(1, b"ok\n")
+        conn.settimeout(1)
+        try:
+            go = lines.readline()
+        except OSError:   # no go within 1 s: the click didn't wait
+            go = b""
+        if go != b"go\n":
+            os._exit(1)
+        conn.settimeout(None)
+        main()
+    except SystemExit as e:
+        rc = e.code if isinstance(e.code, int) else int(e.code is not None)
+    except Exception as e:   # what an exec'd run's traceback would end with
+        print(f"{type(e).__name__}: {e}", file=sys.stderr)
+    finally:
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os.write(1, f"rc={rc}\n".encode())
+        finally:
+            os._exit(rc)
+
+
+def main() -> None:
+    going_back = KEY or sys.argv[1:] == ["--back"]
+    try:
+        args = {} if KEY else json.load(sys.stdin)
+        if going_back:
+            back(args)
+        jump(args)
+    except Failed as e:
+        if going_back:
+            answer("failed", line=str(e))
+        fail(str(e))
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--serve"]:
+        serve()
+    main()

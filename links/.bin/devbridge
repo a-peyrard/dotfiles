@@ -10,29 +10,57 @@ Usage:
     devbridge send <cmd> [key=value ...]          Send a command
     devbridge send notify message="Build done"    Example: notification
     devbridge send file-receive f=a.png data=@f   @ = read + base64
-    devbridge status                              Check if server is running
+    devbridge status                              Check both listeners, run each side's checks
+    devbridge logs [-f] [-n N] [--since 10m] [--local|--remote]
+                                                  Both sides' logs, merged by time
+
+Checks: executables in ~/.config/devbridge/checks/, run by each side's server (in its
+environment): exit 0 = ok, the first line of output is shown, 5 s timeout. On a terminal,
+status takes the tmux status bar's colours (✓ sage, ✗ rose; local and remote bold yellow);
+never with NO_COLOR; DEVBRIDGE_COLOR=1 asks for it (tests, | less -R).
+
+A handler with a warm copy (WARM_HANDLERS: the Mac's jump, whose `jump --serve` a ping's click
+starts) gets the command's args through that copy while it listens, no handler started.
+
+Logs: ~/.cache/devbridge/<source>.log, the server's own being bridge.log. A line starts with
+[YYYY-MM-DD HH:MM:SS] in local time; the lines after it without one (a traceback) belong to
+it. Before each command, the server renames any log over 1 MB to <source>.log.1.
 """
+
+from __future__ import annotations   # its annotations as strings: runs on python 3.9 too
 
 import argparse
 import base64
 import json
-import logging
 import os
-import platform
 import re
+import signal
 import socket
 import struct
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 MAX_PAYLOAD = 4 * 1024 * 1024  # 4 MB
 HEADER_SIZE = 4
 CMD_PATTERN = re.compile(r"^[a-zA-Z0-9_-]+$")
 HANDLERS_DIR = Path.home() / ".config" / "devbridge" / "handlers"
-LOG_FILE = "/tmp/devbridge.log"
+CHECKS_DIR = Path.home() / ".config" / "devbridge" / "checks"
+CHECK_TIMEOUT = 5  # per check: the server runs one at a time, and nothing else meanwhile
+LOG_DIR = Path.home() / ".cache" / "devbridge"
+LOG_FILE = LOG_DIR / "bridge.log"
+MAX_LOG_SIZE = 1024 * 1024
+TIMESTAMP = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] ?")
+FOLLOW_INTERVAL = 1  # logs -f asks both sides for their new lines every second
+HANDLER_TIMEOUT = 30  # s for a handler's answer
+# a handler's warm copy, by command: the env var naming its port, and the port (0: none asked)
+WARM_HANDLERS = {"jump": ("AGENT_JUMP_WARM_PORT", 19994)}
+WARM_OK_WAIT = 0.5  # s for a warm copy's ok (~10 ms; a stuck listener costs a command no more)
+JUMP_LINK = Path.home() / ".config" / "agent-sessions" / "jump-link"  # the warm copies' token: its first line's t=
 
-IS_MAC = platform.system() == "Darwin"
+IS_MAC = sys.platform == "darwin"
+HOST = "mac" if IS_MAC else socket.gethostname().split(".")[0]  # logs' host column
 _SERVER_PORT = int(os.environ.get("DEVBRIDGE_SERVER_PORT", 19999))
 _MAC_PORT = int(os.environ.get("DEVBRIDGE_MAC_PORT", 19998))
 DEFAULT_LISTEN_PORT = _MAC_PORT if IS_MAC else _SERVER_PORT
@@ -40,9 +68,16 @@ DEFAULT_SEND_PORT = _SERVER_PORT if IS_MAC else _MAC_PORT
 
 
 # --- Logging ---
+# logging is imported when something is logged: send, run on every jump and ping, logs only its
+# failures (importing it was ~20 ms of send's ~100, 2026-12-12)
 
 def setup_logging(to_file: bool = False):
-    handlers = [logging.FileHandler(LOG_FILE)] if to_file else [logging.StreamHandler()]
+    import logging
+    import logging.handlers
+    if to_file:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+    # Watched: reopens LOG_FILE once rotate_logs has renamed it
+    handlers = [logging.handlers.WatchedFileHandler(LOG_FILE)] if to_file else [logging.StreamHandler()]
     logging.basicConfig(
         level=logging.INFO,
         format="[%(asctime)s] %(message)s",
@@ -51,7 +86,60 @@ def setup_logging(to_file: bool = False):
     )
 
 
-log = logging.getLogger("devbridge")
+class _Log:
+    """devbridge's logger, imported at its first use and set up then (to stderr) unless
+    setup_logging ran first (the server's, to its file)."""
+
+    def __getattr__(self, name):
+        import logging
+        if not logging.getLogger().handlers:
+            setup_logging()
+        return getattr(logging.getLogger("devbridge"), name)
+
+
+log = _Log()
+
+
+def rotate_logs():
+    """Rename each log over MAX_LOG_SIZE to <source>.log.1, replacing the previous one."""
+    for path in LOG_DIR.glob("*.log"):
+        if path.stat().st_size > MAX_LOG_SIZE:
+            path.rename(path.with_name(path.name + ".1"))
+
+
+def read_logs(offsets: dict[str, int] | None = None, n: int | None = None, since: float | None = None) -> dict:
+    """This side's log entries, read from each log's offset (from its start without one),
+    sorted by time, only those from since on if since (epoch seconds), then only the last n if
+    n. An entry is a timestamped line with the lines after it, its ts in epoch seconds (None
+    for lines before any timestamp). Also returns each log's new offset: the end of its last
+    complete line."""
+    entries, new_offsets = [], {}
+    for path in sorted(LOG_DIR.glob("*.log")):
+        start = (offsets or {}).get(path.name, 0)
+        with open(path, "rb") as f:
+            if start > os.fstat(f.fileno()).st_size:  # rotated since: a new file
+                start = 0
+            f.seek(start)
+            data = f.read()
+        data = data[: data.rfind(b"\n") + 1]  # a line still being written waits for the next read
+        new_offsets[path.name] = start + len(data)
+
+        source_entries = []
+        for line in data.decode("utf-8", errors="replace").splitlines():
+            m = TIMESTAMP.match(line)
+            if m:
+                ts = time.mktime(time.strptime(m[1], "%Y-%m-%d %H:%M:%S"))
+                source_entries.append({"ts": ts, "source": path.stem, "text": line[m.end():]})
+            elif source_entries:
+                source_entries[-1]["text"] += "\n" + line
+            else:
+                source_entries.append({"ts": None, "source": path.stem, "text": line})
+        entries += source_entries
+
+    if since:
+        entries = [e for e in entries if e["ts"] and e["ts"] >= since]
+    entries.sort(key=lambda e: e["ts"] or 0)
+    return {"entries": entries[-n:] if n else entries, "offsets": new_offsets}
 
 
 # --- Protocol ---
@@ -110,9 +198,11 @@ def cmd_server(args):
         try:
             msg = recv_msg(conn)
             if not msg:
-                log.warning(f"[{peer}] Empty message received")
+                # Mostly the devserver shells' startup check (41_devbridge.env): connect, close
+                log.debug(f"[{peer}] Empty message received")
                 continue
 
+            rotate_logs()
             cmd = msg.get("cmd", "")
             cmd_args = msg.get("args", {})
 
@@ -121,11 +211,21 @@ def cmd_server(args):
                 send_msg(conn, {"ok": False, "error": f"Invalid command: {cmd!r}"})
                 continue
 
+            if cmd == "_logs":  # not logged: logs -f asks every second
+                logs = read_logs(cmd_args.get("offsets"), cmd_args.get("n"), cmd_args.get("since"))
+                send_msg(conn, {"ok": True, "host": HOST, **logs})
+                continue
+
             log.info(f"[{peer}] Received: {cmd} {_summarize_args(cmd_args)}")
 
             if cmd == "_ping":
                 send_msg(conn, {"ok": True, "output": "pong"})
                 log.info(f"[{peer}] OK: _ping")
+                continue
+
+            if cmd == "_checks":
+                send_msg(conn, {"ok": True, "checks": run_checks()})
+                log.info(f"[{peer}] OK: _checks")
                 continue
 
             exit_code, stdout, stderr = dispatch(cmd, cmd_args)
@@ -154,6 +254,11 @@ def dispatch(cmd: str, args: dict) -> tuple[int, str, str]:
     if not os.access(handler_path, os.X_OK):
         return 1, "", f"Handler not executable: {handler_path}"
 
+    if cmd in WARM_HANDLERS:
+        warm = warm_dispatch(cmd, args)
+        if warm is not None:
+            return warm
+
     env = os.environ.copy()
     env["DEVBRIDGE_CMD"] = cmd
 
@@ -163,9 +268,98 @@ def dispatch(cmd: str, args: dict) -> tuple[int, str, str]:
         capture_output=True,
         text=True,
         env=env,
-        timeout=30,
+        timeout=HANDLER_TIMEOUT,
     )
     return result.returncode, result.stdout.strip(), result.stderr.strip()
+
+
+def warm_token() -> str:
+    """The jump-link template's t=, "" without one (agent-jump-link's token(), the jump handler's
+    link_token() and agent-jump-click's link_token read it too)."""
+    try:
+        found = re.search(r"[?&]t=([^&\s]*)", JUMP_LINK.read_text().split("\n", 1)[0])
+    except OSError:
+        return ""
+    return found.group(1) if found else ""
+
+
+def warm_dispatch(cmd: str, args: dict) -> tuple[int, str, str] | None:
+    """<cmd>'s answer from its warm copy (the jump handler's `jump --serve`: no python started for a
+    tower Enter's jump; 12-12), as dispatch's (the lines in stdout for exit 0, else in stderr, as the
+    handler splits them); None when it doesn't take the command (its port 0, no token, none
+    listening, no ok within WARM_OK_WAIT): dispatch starts the handler. An ok, then no rc= line: a
+    failure, never a second run. devbridge never starts a copy: a click does (a click's lineage,
+    for TCC).
+    The protocol (the handler's serve and warm_jump, agent-jump-click's warm_jump: a change goes in
+    all three): the token, then the args, a line each; its "ok"; "go"; the handler's lines;
+    "rc=<exit code>". The token goes to whatever listens on that port, as the click's does
+    (127.0.0.1 only)."""
+    var, port = WARM_HANDLERS[cmd]
+    port = int(os.environ.get(var, port))
+    secret = warm_token()
+    if not port or not secret:
+        return None
+
+    deadline = time.monotonic() + WARM_OK_WAIT   # for the connect, the send and the ok, in all
+    try:
+        conn = socket.create_connection(("127.0.0.1", port), timeout=WARM_OK_WAIT)
+    except OSError:
+        return None
+    with conn:
+        lines = conn.makefile("rb")
+        try:
+            conn.sendall(f"{secret}\n{json.dumps(args)}\n".encode())
+            conn.settimeout(max(0.001, deadline - time.monotonic()))
+            if lines.readline() != b"ok\n":
+                return None
+            conn.sendall(b"go\n")
+        except OSError:
+            return None
+
+        conn.settimeout(HANDLER_TIMEOUT)   # per read, where the exec'd handler's is in all: a copy writing a line every 29 s would pass it
+        output = []
+        try:
+            for raw in lines:
+                line = raw.decode(errors="replace").rstrip("\n")
+                if re.fullmatch(r"rc=[0-9]+", line):
+                    rc, text = int(line[3:]), "\n".join(output).strip()
+                    return (rc, text, "") if rc == 0 else (rc, "", text)
+                output.append(line)
+        except OSError:
+            pass
+    return 1, "", f"{cmd}'s warm copy gave no answer"
+
+
+def run_checks() -> list[dict]:
+    """Run each executable in CHECKS_DIR, by name: ok on exit 0, line = first line of stdout
+    (of stderr if stdout is empty)."""
+    if not CHECKS_DIR.is_dir():
+        return []
+
+    checks = []
+    for path in sorted(CHECKS_DIR.iterdir()):
+        if not path.is_file() or not os.access(path, os.X_OK):
+            continue
+
+        try:
+            result = subprocess.run(
+                [str(path)],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=CHECK_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            checks.append({"name": path.name, "ok": False, "line": f"timed out after {CHECK_TIMEOUT}s"})
+            continue
+        except OSError as e:  # e.g. its interpreter is missing: a Mac shebang on Linux
+            checks.append({"name": path.name, "ok": False, "line": f"can't run: {e.strerror}"})
+            continue
+
+        output = result.stdout.strip() or result.stderr.strip()
+        line = output.splitlines()[0] if output else ""
+        checks.append({"name": path.name, "ok": result.returncode == 0, "line": line})
+    return checks
 
 
 def _summarize_args(args: dict) -> str:
@@ -182,7 +376,6 @@ def _summarize_args(args: dict) -> str:
 # --- Client ---
 
 def cmd_send(args):
-    setup_logging()
     port = args.port or DEFAULT_SEND_PORT
     host = args.host or "localhost"
     cmd = args.cmd
@@ -253,23 +446,84 @@ def cmd_send(args):
 
 # --- Status ---
 
-def _ping(host: str, port: int, timeout: float = 3) -> str | None:
-    """Send _ping and return None on success, or an error string."""
+# The tmux status bar's colours (24-bit), for status on a terminal; a side, a main entry, takes
+# para-status's colour for its names (bold yellow, kept apart from gold)
+SAGE = (136, 192, 136)
+ROSE = (192, 112, 136)
+GREY = (160, 152, 128)
+YELLOW = (229, 192, 123)
+
+
+def wants_colour() -> bool:
+    """On a terminal, or when DEVBRIDGE_COLOR=1 asks (tests, | less -R); never with NO_COLOR."""
+    if os.environ.get("NO_COLOR"):
+        return False
+    return sys.stdout.isatty() or os.environ.get("DEVBRIDGE_COLOR") == "1"
+
+
+def paint(text: str, rgb: tuple[int, int, int], colour: bool) -> str:
+    """text in that colour when colour, else as is."""
+    if not colour or not text:
+        return text
+    r, g, b = rgb
+    return f"\033[38;2;{r};{g};{b}m{text}\033[0m"
+
+
+def heading(text: str, colour: bool) -> str:
+    """text bold yellow when colour (a main entry), else as is."""
+    r, g, b = YELLOW
+    return f"\033[1;38;2;{r};{g};{b}m{text}\033[0m" if colour else text
+
+
+def mark(ok: bool, colour: bool) -> str:
+    return paint("✓", SAGE, colour) if ok else paint("✗", ROSE, colour)
+
+
+def _side_line(name: str, where: str, err: str | None, colour: bool) -> str:
+    """A side's line: its mark, its name, its address, and why it failed if it did."""
+    line = f"  {mark(not err, colour)} {heading(name, colour)} {paint(f'({where})', GREY, colour)}"
+    return f"{line} — {paint(err, ROSE, colour)}" if err else line
+
+
+def _check_line(check: dict, colour: bool) -> str:
+    """A check's line: its mark and name; a passing one's value grey, a failing one's line rose."""
+    name, value = check["name"], check["line"]
+    head = f"    {mark(check['ok'], colour)}"
+    if not check["ok"]:
+        return f"{head} {paint(f'{name}: {value}' if value else name, ROSE, colour)}"
+    return f"{head} {name}: {paint(value, GREY, colour)}" if value else f"{head} {name}"
+
+
+def _ask(host: str, port: int, cmd: str, timeout: float, args: dict | None = None) -> tuple[dict | None, str | None]:
+    """Send cmd (with args, none by default) and return (response, None), or (None, an error string)."""
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     s.settimeout(timeout)
     try:
         s.connect((host, port))
-        send_msg(s, {"cmd": "_ping", "args": {}})
+        send_msg(s, {"cmd": cmd, "args": args or {}})
         resp = recv_msg(s)
         if resp is None:
-            return "connected but no response"
-        return None
+            return None, "connected but no response"
+        return resp, None
     except ConnectionRefusedError:
-        return "connection refused"
+        return None, "connection refused"
     except socket.timeout:
-        return "timed out"
+        return None, "timed out"
     finally:
         s.close()
+
+
+def _print_checks(port: int, colour: bool) -> bool:
+    """Have the server on port run its checks (_checks), print a line per check, and return
+    whether they all passed."""
+    resp, err = _ask("127.0.0.1", port, "_checks", timeout=30)
+    if err or not resp.get("ok"):
+        print(f"    {mark(False, colour)} checks — {paint(err or resp.get('error'), ROSE, colour)}")
+        return False
+
+    for check in resp["checks"]:
+        print(_check_line(check, colour))
+    return all(check["ok"] for check in resp["checks"])
 
 
 def cmd_status(args):
@@ -277,24 +531,94 @@ def cmd_status(args):
     send_port = DEFAULT_SEND_PORT
     side = "Mac" if IS_MAC else "devserver"
     remote = "devserver" if IS_MAC else "Mac"
+    colour = wants_colour()
     all_ok = True
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # `| head` ends it quietly, as logs
 
-    local_err = _ping("127.0.0.1", listen_port)
+    _, local_err = _ask("127.0.0.1", listen_port, "_ping", timeout=3)
+    print(_side_line("local", f"{side}, :{listen_port}", local_err, colour))
     if local_err:
-        print(f"  ✗ local ({side}, :{listen_port}) — {local_err}")
         all_ok = False
     else:
-        print(f"  ✓ local ({side}, :{listen_port})")
+        all_ok = _print_checks(listen_port, colour) and all_ok
 
-    remote_err = _ping("127.0.0.1", send_port, timeout=5)
+    _, remote_err = _ask("127.0.0.1", send_port, "_ping", timeout=5)
+    print(_side_line("remote", f"{remote}, :{send_port}", remote_err, colour))
     if remote_err:
-        print(f"  ✗ remote ({remote}, :{send_port}) — {remote_err}")
         all_ok = False
     else:
-        print(f"  ✓ remote ({remote}, :{send_port})")
+        all_ok = _print_checks(send_port, colour) and all_ok
 
     if not all_ok:
         sys.exit(1)
+
+
+# --- Logs ---
+
+def _fetch_logs(side: str, offsets: dict | None, n: int | None, since: float | None) -> tuple[str | None, dict]:
+    """(None, read_logs' result plus the side's host) for side ("local" or "remote"), or
+    (an error string, {})."""
+    if side == "local":
+        return None, {"host": HOST, **read_logs(offsets, n, since)}
+
+    resp, err = _ask("127.0.0.1", DEFAULT_SEND_PORT, "_logs", timeout=5,
+                     args={"offsets": offsets, "n": n, "since": since})
+    if err or not resp.get("ok"):
+        return err or resp.get("error"), {}
+    return None, resp
+
+
+def _duration(text: str) -> int:
+    """--since's type: 30s, 10m, 2h or 1d, in seconds."""
+    m = re.fullmatch(r"(\d+)([smhd])", text)
+    if not m:
+        raise argparse.ArgumentTypeError(f"{text!r}: a number then s, m, h or d, like 10m")
+    return int(m[1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m[2]]
+
+
+def _print_entry(entry: dict):
+    """A line: time (here), host, source and text; the text's next lines under it, indented."""
+    when = time.strftime("%m-%d %H:%M:%S", time.localtime(entry["ts"])) if entry["ts"] else ""
+    prefix = f"{when:<14}  {entry['host']:<10}  {entry['source']:<11}  "
+    first, *rest = entry["text"].split("\n")
+    print(prefix + first)
+    for line in rest:
+        print(" " * len(prefix) + line)
+
+
+def cmd_logs(args):
+    signal.signal(signal.SIGINT, signal.SIG_DFL)  # Ctrl-C ends -f quietly
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # so does `| head`
+    sides = ["local"] if args.local else ["remote"] if args.remote else ["local", "remote"]
+    remote = "devserver" if IS_MAC else "Mac"
+    n = args.n if args.n is not None else 0 if args.since else 50
+    since = time.time() - args.since if args.since else None
+    offsets = dict.fromkeys(sides)  # None until read: then its last n lines since `since`
+    down = False
+    first = True
+
+    while True:
+        entries = []
+        for side in sides:
+            unread = offsets[side] is None
+            err, logs = _fetch_logs(side, offsets[side], n if unread else None, since if unread else None)
+            if side == "remote":
+                if err and not down:  # once per outage
+                    print(f"✗ remote ({remote}, :{DEFAULT_SEND_PORT}) — {err}", file=sys.stderr)
+                down = bool(err)
+            if not err:
+                offsets[side] = logs["offsets"]
+                entries += [dict(entry, host=logs["host"]) for entry in logs["entries"]]
+
+        entries.sort(key=lambda e: e["ts"] or 0)
+        for entry in entries[-n:] if first and n else entries:
+            _print_entry(entry)
+        sys.stdout.flush()
+
+        if not args.follow:
+            sys.exit(1 if down else 0)
+        first = False
+        time.sleep(FOLLOW_INTERVAL)
 
 
 # --- CLI ---
@@ -318,7 +642,16 @@ def main():
     sp_send.add_argument("--no-wait", action="store_true", help="Don't wait for response")
 
     # status
-    sp_status = sub.add_parser("status", help="Check connectivity (local + remote)")
+    sp_status = sub.add_parser("status", help="Check both listeners and run each side's checks")
+
+    # logs
+    sp_logs = sub.add_parser("logs", help="Show both sides' logs, merged by time")
+    sp_logs.add_argument("-n", type=int, metavar="N", help="The last N lines (default: 50, all with --since; 0: all)")
+    sp_logs.add_argument("--since", type=_duration, metavar="DURATION", help="Only lines from the last DURATION: 30s, 10m, 2h, 1d")
+    sp_logs.add_argument("-f", "--follow", action="store_true", help="Then print new lines as they're written")
+    sp_logs_side = sp_logs.add_mutually_exclusive_group()
+    sp_logs_side.add_argument("--local", action="store_true", help="Only this side's logs")
+    sp_logs_side.add_argument("--remote", action="store_true", help="Only the other side's logs")
 
     args = parser.parse_args()
 
@@ -328,6 +661,8 @@ def main():
         cmd_send(args)
     elif args.command == "status":
         cmd_status(args)
+    elif args.command == "logs":
+        cmd_logs(args)
     else:
         parser.print_help()
         sys.exit(1)

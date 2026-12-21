@@ -1,12 +1,140 @@
-#!/usr/bin/env bash
-# devbridge handler: show a macOS notification via osascript
-# Args (JSON stdin): {"message": "...", "title": "..."}
+#!/usr/bin/env python3
+"""devbridge handler (Mac): show an agent session's ping as a macOS notification (agent-notify on
+a devserver sends it).
 
-set -euo pipefail
+Args (JSON stdin): {"title", "message"}, and for a session's ping {"jump": "<alias>:<pane>",
+"session": "<id>", "workspace": "<its tmux session>"}: the ping gets a group of its own,
+<id>/<alias>:<pane>/<ms>[/<workspace>] (no ping replaces another: Augustin, 2026-12-01; the
+workspace, whose tab the click brings forward at once, before the pane's host answers: left out
+when devs couldn't take it), and a click runs ~/.bin/agent-jump-click <alias>:<pane> <id>
+<group>, which brings that session forward and takes the ping away; -activate hands the keyboard
+to Ghostty (with terminal-notifier left in front, typing went nowhere). A jump or a session off
+its pattern only drops the click: both end up in -execute's shell command line.
+terminal-notifier shows it (its notifications can run a command on a click; osascript's can't):
+the title as an argument, the message on its stdin, as sent (an argument starting with [ would
+need escaping; osascript's AppleScript string broke on a quote). Prints what it showed, exit 0;
+terminal-notifier failing: its line on stderr, exit 1.
 
-read -r JSON
-MSG=$(python3 -c "import sys,json; print(json.load(sys.stdin).get('message',''))" <<< "$JSON")
-TITLE=$(python3 -c "import sys,json; print(json.load(sys.stdin).get('title','Notification'))" <<< "$JSON")
+The notifications still showing are the list of pings (terminal-notifier -list ALL), so nothing
+here keeps a record that could drift:
+- --remove (the notify-remove handler, which swarm-close sends for each worker it closes):
+  {"session": "<id>"}; each of that session's pings goes (groups <id>/…, or <id> from before
+  per-ping groups), so a click can't jump to a session that's gone.
+- --jump-ping (the jump-ping handler, a key instead of the mouse): the newest ping still showing
+  (its group's time): starts what its click runs, without waiting (agent-jump calls back into
+  this server); answers one JSON line like jump-back, {"result": "jumped" | "nothing", "line"},
+  exit 0. The click takes that ping away, so pressing again goes to the next older one. A request
+  with trace=<id> (the jump trace, for a while: the jump handler's Trace) hands the id to the
+  click (JUMP_TRACE).
+Env (tests): DEVBRIDGE_NOTIFIER (terminal-notifier), DEVBRIDGE_JUMP_CLICK (agent-jump-click).
+"""
 
-osascript -e "display notification \"$MSG\" with title \"$TITLE\""
-echo "Notification sent: $TITLE — $MSG"
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import NoReturn
+
+JUMP = re.compile(r"[A-Za-z0-9_-]+:%[0-9]+")
+SESSION = re.compile(r"[A-Za-z0-9._-]+")
+WORKSPACE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")   # a tmux session devs takes (the jump handler's NAME)
+GROUP = re.compile(rf"({SESSION.pattern})/({JUMP.pattern})/([0-9]+)(?:/{WORKSPACE.pattern})?")   # a ping's
+GHOSTTY = "com.mitchellh.ghostty"
+TRACE_ID = re.compile(r"[A-Za-z0-9_.-]+")
+JUMP_CLICK = os.environ.get("DEVBRIDGE_JUMP_CLICK") or str(Path.home() / ".bin/agent-jump-click")
+
+
+def fail(message: str) -> NoReturn:
+    print(message, file=sys.stderr)
+    sys.exit(1)
+
+
+def notifier() -> str:
+    """terminal-notifier: Homebrew's first on PATH (the server may come from a bare context)."""
+    path = os.pathsep.join(["/opt/homebrew/bin", "/usr/local/bin", os.environ.get("PATH", "")])
+    return os.environ.get("DEVBRIDGE_NOTIFIER") or shutil.which("terminal-notifier", path=path) or "terminal-notifier"
+
+
+def run_notifier(arguments: list[str], message: str | None = None) -> str:
+    """terminal-notifier with <arguments>, <message> on its stdin (None: nothing): its output; its
+    line on stderr and exit 1 when it fails."""
+    try:
+        p = subprocess.run([notifier(), *arguments], input=message, text=True,
+                           stdin=subprocess.DEVNULL if message is None else None,
+                           capture_output=True, timeout=10)
+    except subprocess.TimeoutExpired:
+        fail("terminal-notifier: no answer within 10 s")
+    if p.returncode != 0:
+        fail(p.stderr.strip() or f"terminal-notifier: exit {p.returncode}")
+    return p.stdout
+
+
+def showing() -> list[tuple[str, str]]:
+    """The notifications still showing: (group, title) each, as terminal-notifier lists them."""
+    rows = run_notifier(["-list", "ALL"]).splitlines()[1:]   # a header first
+    return [(fields[0], fields[1] if len(fields) > 1 else "") for fields in (row.split("\t") for row in rows)]
+
+
+def show(args: dict[str, str]) -> None:
+    title, message = args.get("title", "Notification"), args.get("message", "")
+    jump, session, workspace = args.get("jump", ""), args.get("session", ""), args.get("workspace", "")
+
+    arguments = ["-title", title]
+    clickable = bool(JUMP.fullmatch(jump) and SESSION.fullmatch(session))
+    if clickable:
+        group = f"{session}/{jump}/{time.time_ns() // 1_000_000}"
+        if WORKSPACE.fullmatch(workspace):
+            group += f"/{workspace}"
+        arguments += ["-group", group, "-activate", GHOSTTY,
+                      "-execute", shlex.join([str(Path.home() / ".bin/agent-jump-click"), jump, session, group])]
+
+    run_notifier(arguments, message)
+    print(f"Notification sent: {title}" + (f" (a click jumps to {jump})" if clickable else ""))
+
+
+def remove(args: dict[str, str]) -> None:
+    session = args.get("session", "")
+    if not SESSION.fullmatch(session):
+        fail("Missing or bad 'session' argument")
+
+    groups = [group for group, _ in showing() if group == session or group.startswith(f"{session}/")]
+    for group in groups:
+        run_notifier(["-remove", group])
+    print(f"Pings removed: {len(groups)} of {session}")
+
+
+def jump_ping(args: dict[str, str]) -> NoReturn:
+    pings = [(int(m[3]), m, title) for group, title in showing() if (m := GROUP.fullmatch(group))]
+    if not pings:
+        answer("nothing", "no ping showing")
+
+    _, newest, title = max(pings, key=lambda ping: ping[0])
+    trace = args.get("trace", "")
+    subprocess.Popen([JUMP_CLICK, newest[2], newest[1], newest[0]], stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+                     env={**os.environ, "JUMP_TRACE": trace} if TRACE_ID.fullmatch(trace) else None)
+    answer("jumped", title)
+
+
+def answer(result: str, line: str) -> NoReturn:
+    print(json.dumps({"result": result, "line": line}, ensure_ascii=False))
+    sys.exit(0)
+
+
+def main() -> None:
+    args = json.load(sys.stdin)
+    if sys.argv[1:] == ["--remove"]:
+        remove(args)
+    elif sys.argv[1:] == ["--jump-ping"]:
+        jump_ping(args)
+    else:
+        show(args)
+
+
+if __name__ == "__main__":
+    main()

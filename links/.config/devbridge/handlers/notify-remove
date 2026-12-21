@@ -1,0 +1,4 @@
+#!/bin/sh
+# devbridge handler (Mac): take a session's ping away (swarm-close, closing a worker): the notify
+# handler's --remove, which documents it
+exec "$(dirname "$0")/notify" --remove

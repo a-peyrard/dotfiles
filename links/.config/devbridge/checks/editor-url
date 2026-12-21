@@ -1,0 +1,6 @@
+#!/bin/sh
+# The app macOS opens editor:// URLs with (Phabricator's "Open in External Editor"): ok when
+# it's NvimRemote.app. Prints its path, or "nothing". lib/nvim-remote/install-test probes with it.
+app=$(osascript -l JavaScript -e 'ObjC.import("AppKit"); var u = $.NSWorkspace.sharedWorkspace.URLForApplicationToOpenURL($.NSURL.URLWithString("editor://open")); u.isNil() ? "nothing" : u.path.js')
+echo "$app"
+case "$app" in */NvimRemote.app) ;; *) exit 1 ;; esac

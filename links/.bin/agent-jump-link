@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""agent-jump-link — the Mac's listener for a Slack ping's jump link: Slack links http(s) only, so
+a click opens the browser here (Augustin, 2026-12-02). GET
+http://127.0.0.1:19997/jump?alias=<a>&pane=<%N>&session=<id>[&workspace=<ws>]&t=<token> (the line
+agent-notify ends a Slack ping with, from ~/.config/agent-sessions/jump-link) brings that session
+forward as a click on its native ping does.
+
+Checked first, nothing run when a check fails (any web page can send a GET to 127.0.0.1, and
+anyone can post such a link in Slack):
+- t: the token, the t= of the template's first line (dotfiles-private's, read on each request);
+  without a template, every request is refused: 403;
+- alias in the server registry (servers.toml), pane %N, session (may be empty) and workspace
+  (optional) on the jump handler's patterns: 400. Another path: 404.
+Then the Mac's jump handler, given what a click gives it ({"alias", "pane", "session", "read":
+"1", "workspace"}): the tab comes forward first, the session is marked read, the jump traced.
+Answer: a page whose script closes its tab, with a line for a browser that won't; a closed
+worker's note, the "Jumped elsewhere" notification a click shows. A failed jump: 502, a page
+saying what failed, left open. No CORS headers.
+GET /select?alias=<a>&pane=<%N>[&session=<id>][&read=1][&trace=<id>]&t=<token> (the jump
+handler's, for a click: 12-11, a click's select 376 → 120 ms median) runs agent-jump --tmux-only
+on a bash kept open on that devserver (class Warm): 200 {"rc", "line"} (its JSON line, or its last
+line and exit code); 503 {"error"} when that shell can't serve at once (the first ask for a host
+starts it; busy, stale, silent), and the caller selects the old way. Checked as /jump is (403,
+400: a devserver's alias, each field on its pattern); JSON answers.
+GET /visits?t=<token> (the cross-tab back key's, 12-12) reads the last visits of every devserver
+(VISITS_TAIL: the log tmux's hooks write) on its warm shell, in parallel: 200 {"visits": {<alias>:
+{"rc", "line"} (its lines, one string), or {"error"} when that shell can't serve now}}; a bad token:
+403.
+Each request logged to ~/.cache/devbridge/agent-jump-link.log (devbridge logs shows it), never its
+token. While the jump trace is on, the request (when it arrived) and the handler's answer go to
+jump-trace.log, under the id and host the handler answered.
+Started by ~/.env.d/macos/42_agent-jump-link.env when nothing listens on its port; runs until
+killed.
+Env (tests): AGENT_JUMP_LINK_PORT, DEVBRIDGE_JUMP_HANDLER, DEVBRIDGE_NOTIFIER.
+"""
+
+import argparse
+import hmac
+import html
+import json
+import os
+import re
+import select
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Callable
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+PORT = int(os.environ.get("AGENT_JUMP_LINK_PORT", 19997))
+TEMPLATE = Path.home() / ".config/agent-sessions/jump-link"
+JUMP_HANDLER = os.environ.get("DEVBRIDGE_JUMP_HANDLER", str(Path.home() / ".config/devbridge/handlers/jump"))
+NOTIFIER = os.environ.get("DEVBRIDGE_NOTIFIER", "terminal-notifier")
+LOG = Path.home() / ".cache/devbridge/agent-jump-link.log"
+TRACE_LOG = Path.home() / ".cache/devbridge/jump-trace.log"
+NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")   # the jump handler's: an alias or a workspace
+PANE = re.compile(r"%[0-9]+")
+SESSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")  # the jump handler's
+ELSEWHERE = re.compile(r".* (was closed|is gone): .*")  # agent-jump-click's: a closed worker's note
+JUMP_TIMEOUT = 30  # the handler waits up to 15 s for agent-jump --tmux-only
+TMUX_REMOTE = os.environ.get("DEVBRIDGE_TMUX_REMOTE", "tmux-remote")
+TRACE_ID = re.compile(r"[A-Za-z0-9_.-]+")  # the jump handler's
+END = "__agent_jump_link_end__"  # what the warm shell echoes, with the exit code, after each command
+KEEPALIVE = 15  # s between a warm shell's echoes; one older than twice that is stale
+ECHO_DEADLINE = 2  # s for a keepalive's echo
+START_DEADLINE = 10  # s for a new shell's first echo (ssh's channel, the remote bash)
+SELECT_DEADLINE = 1.5  # s for agent-jump --tmux-only's JSON line (~0.1 s); past it, the shell is dropped
+DRAIN_DEADLINE = 5  # s for what follows it (a --read's mark-read)
+# the back key's (100 lines: the hooks log every session's window changes, the key keeps the tab in
+# front's); the jump handler reads the Mac's log the same way (VISITS_LINES): a change goes in both
+VISITS_TAIL = "test -e ~/.cache/agent-sessions/visits.log && tail -n 100 ~/.cache/agent-sessions/visits.log"
+BUSY_WAIT = 0.3  # s a /select waits for another one on the same host, then 503
+
+
+class Refused(Exception):
+    """A request that fails a check: its status and why."""
+
+    def __init__(self, status: int, why: str) -> None:
+        super().__init__(why)
+        self.status = status
+
+
+def log(line: str) -> None:
+    LOG.parent.mkdir(parents=True, exist_ok=True)
+    with LOG.open("a") as f:
+        f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {line}\n")
+
+
+def token() -> str:
+    """The t= of the template's first line, "" without one."""
+    try:
+        line = TEMPLATE.read_text().splitlines()[0]
+    except (OSError, IndexError):
+        return ""
+    return parse_qs(urlsplit(line).query).get("t", [""])[0]
+
+
+def aliases() -> set[str]:
+    """Every alias servers.toml names, the laptop's too."""
+    sys.path.insert(0, str(Path.home() / ".local/bin"))
+    from agent_sessions_common import server_config
+    config, _ = server_config()
+    return set((config or {}).get("servers", {}))
+
+
+def checked(query: dict[str, str]) -> dict[str, str]:
+    """The jump handler's arguments for <query>, once every check passed."""
+    secret, given = token(), query.get("t", "")
+    if not secret or not hmac.compare_digest(given.encode(), secret.encode()):
+        raise Refused(403, "bad token")
+
+    alias, pane = query.get("alias", ""), query.get("pane", "")
+    session, workspace = query.get("session", ""), query.get("workspace", "")
+    if alias not in aliases():
+        raise Refused(400, "unknown alias (not in servers.toml)")
+    if not PANE.fullmatch(pane):
+        raise Refused(400, "bad pane (a tmux pane id, %N)")
+    if session and not SESSION.fullmatch(session):
+        raise Refused(400, "bad session (an agent session id)")
+    if workspace and not NAME.fullmatch(workspace):
+        raise Refused(400, "bad workspace (a tmux session name)")
+
+    return ({"alias": alias, "pane": pane, "read": "1"} | ({"session": session} if session else {})
+            | ({"workspace": workspace} if workspace else {}))
+
+
+def last_line(text: str) -> str:
+    lines = [line for line in text.splitlines() if line.strip()]
+    return lines[-1] if lines else ""
+
+
+def jumped(args: dict[str, str]) -> dict[str, str]:
+    """The jump handler's answer for <args>; a failure: {"result": "failed", "message"}."""
+    try:
+        p = subprocess.run([JUMP_HANDLER], input=json.dumps(args), capture_output=True, text=True, timeout=JUMP_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return {"result": "failed", "message": f"the jump handler took over {JUMP_TIMEOUT} s"}
+    except OSError as e:
+        return {"result": "failed", "message": f"the jump handler: {e}"}
+    try:
+        answer = json.loads(last_line(p.stdout))
+    except json.JSONDecodeError:
+        answer = None
+    if p.returncode != 0 or not isinstance(answer, dict):
+        return {"result": "failed", "message": last_line(p.stderr) or last_line(p.stdout) or f"the jump handler: exit {p.returncode}"}
+    return answer
+
+
+def trace(answer: dict[str, str], at: float, step: str) -> None:
+    """A line of the jump's trace under the id and host the jump handler answered; nothing when it
+    answered none."""
+    trace_id, host = answer.get("trace", ""), answer.get("host", "")
+    if trace_id and host:
+        with TRACE_LOG.open("a") as f:
+            f.write(f"[{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(at))}] {at:.3f} {host} {trace_id} agent-jump-link {step}\n")
+
+
+def show(title: str, line: str) -> None:
+    subprocess.run([NOTIFIER, "-title", title], input=line, capture_output=True, text=True)
+
+
+class Warm:
+    """A bash kept open on a devserver, through `tmux-remote exec <alias> 'exec bash'` (tmux-remote
+    stays the one that calls ssh), for /select: agent-jump --tmux-only written to it starts no
+    program on the Mac and opens no ssh session (12-11, bench: a click's select 376 → 120 ms median
+    at load 74; each program the Mac starts can stall under its security agents). Fresh while its
+    last answer is under 2 × KEEPALIVE old; one that misses a deadline or ends is dropped, and
+    the keepalive starts another. A click never waits on it: busy, stale or dropped, /select
+    answers 503 and the click selects the old way."""
+
+    def __init__(self, alias: str) -> None:
+        self.alias, self.lock = alias, threading.Lock()
+        self.proc: subprocess.Popen[bytes] | None = None
+        self.pending, self.ok_at = b"", 0.0
+
+    def fresh(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None and time.time() - self.ok_at < 2 * KEEPALIVE
+
+    def drop(self) -> None:
+        if self.proc is not None:
+            self.proc.kill()
+            self.proc.wait()
+        self.proc, self.pending, self.ok_at = None, b"", 0.0
+
+    def start(self) -> None:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("ab") as errors:  # tmux-remote's lines go to the log, never a terminal
+            self.proc = subprocess.Popen([TMUX_REMOTE, "--timeout", "86400", "exec", self.alias, "exec bash --noprofile --norc"],
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+        self.pending = b""
+
+    def send(self, command: str) -> None:
+        """<command> and the end echo; the shell dropped (OSError) when it's gone."""
+        self.proc.stdin.write(f"{command} 2>&1; echo \"{END} $?\"\n".encode())
+        self.proc.stdin.flush()
+
+    def line(self, deadline: float) -> str | None:
+        """The shell's next line, None past <deadline> or at its end."""
+        while b"\n" not in self.pending:
+            left = deadline - time.time()
+            if left <= 0 or not select.select([self.proc.stdout], [], [], left)[0]:
+                return None
+            chunk = os.read(self.proc.stdout.fileno(), 65536)
+            if not chunk:
+                return None
+            self.pending += chunk
+        line, self.pending = self.pending.split(b"\n", 1)
+        return line.decode(errors="replace")
+
+    def until_end(self, deadline: float, on_json: Callable[[str], None] | None = None) -> tuple[int, list[str]] | None:
+        """Lines up to the end echo: (the exit code, the lines before it); <on_json> called with the
+        first JSON line as soon as it comes, the rest then given DRAIN_DEADLINE; None (the shell
+        dropped) past the deadline."""
+        lines: list[str] = []
+        while (line := self.line(deadline)) is not None:
+            if line.startswith(END):
+                self.ok_at = time.time()
+                return int(line.split()[1]), lines
+            if on_json and line.startswith("{"):
+                on_json(line)
+                on_json, deadline = None, time.time() + DRAIN_DEADLINE
+            lines.append(line)
+        self.drop()
+        return None
+
+    def keepalive(self) -> None:
+        """Started when none runs, else an echo under ECHO_DEADLINE; skipped while a select runs
+        (its answer counts)."""
+        if not self.lock.acquire(blocking=False):
+            return
+        try:
+            starting = self.proc is None or self.proc.poll() is not None
+            if starting:
+                self.drop()
+                self.start()
+            self.send("true")
+            if self.until_end(time.time() + (START_DEADLINE if starting else ECHO_DEADLINE)) is None:
+                log(f"warm shell on {self.alias}: no echo, dropped")
+        except OSError:
+            self.drop()
+        finally:
+            self.lock.release()
+
+
+WARM: dict[str, Warm] = {}
+WARM_LOCK = threading.Lock()
+
+
+def warm_shell(alias: str) -> Warm:
+    """<alias>'s warm shell, its keepalive started at the first ask."""
+    with WARM_LOCK:
+        if alias not in WARM:
+            WARM[alias] = Warm(alias)
+            threading.Thread(target=keep_warm, args=(WARM[alias],), daemon=True).start()
+        return WARM[alias]
+
+
+def warm_run(alias: str, command: str, on_json: Callable[[str], None] | None = None) -> tuple[int, list[str]] | str:
+    """<command> on <alias>'s warm shell (Warm.until_end's <on_json>): (its exit code, its lines),
+    else why that shell can't serve now: "busy" (another command past BUSY_WAIT), "warming",
+    "gone", "silent" (no end within SELECT_DEADLINE: dropped)."""
+    warm = warm_shell(alias)
+    if not warm.lock.acquire(timeout=BUSY_WAIT):
+        return "busy"
+    try:
+        if not warm.fresh():
+            return "warming"
+        try:
+            warm.send(command)
+        except OSError:
+            warm.drop()
+            return "gone"
+        answered: list[str] = []
+        done = warm.until_end(time.time() + SELECT_DEADLINE, on_json and (lambda line: (on_json(line), answered.append(line))))
+        if done is None:
+            if not answered:
+                log(f"warm shell on {alias}: no answer within {SELECT_DEADLINE} s, dropped")
+            return "silent"
+        return done
+    finally:
+        warm.lock.release()
+
+
+def keep_warm(warm: Warm) -> None:
+    while True:
+        warm.keepalive()
+        time.sleep(KEEPALIVE)
+
+
+def check_token(query: dict[str, str]) -> None:
+    """Refused (403) unless the request's t= is the template's token."""
+    secret, given = token(), query.get("t", "")
+    if not secret or not hmac.compare_digest(given.encode(), secret.encode()):
+        raise Refused(403, "bad token")
+
+
+def select_command(query: dict[str, str]) -> tuple[str, str]:
+    """The alias and the agent-jump --tmux-only command line for a /select, once every check
+    passed: each field on a strict pattern, nothing else from the request reaches the shell."""
+    check_token(query)
+
+    alias, pane, session = query.get("alias", ""), query.get("pane", ""), query.get("session", "")
+    read, trace_id = query.get("read", ""), query.get("trace", "")
+    known = aliases()   # puts ~/.local/bin on sys.path, for the import below
+    from agent_sessions_common import laptop_alias
+    if alias not in known or alias == laptop_alias():
+        raise Refused(400, "unknown alias (a devserver in servers.toml)")
+    if not PANE.fullmatch(pane):
+        raise Refused(400, "bad pane (a tmux pane id, %N)")
+    if session and not SESSION.fullmatch(session):
+        raise Refused(400, "bad session (an agent session id)")
+    if read not in ("", "1"):
+        raise Refused(400, "bad read (1 or nothing)")
+    if trace_id and not TRACE_ID.fullmatch(trace_id):
+        raise Refused(400, "bad trace (letters, digits, . _ -)")
+
+    # the jump handler's start_remote_select builds the same line: a flag changes in both
+    words = [*([f"JUMP_TRACE={trace_id}"] if trace_id else []), "agent-jump", "--tmux-only",
+             *(["--read"] if read else []), *(["--session", session] if session else []), pane]
+    return alias, " ".join(words)
+
+
+class Link(BaseHTTPRequestHandler):
+    timeout = 10  # a connection opened ahead (a browser's preconnect) that sends nothing
+
+    def do_GET(self) -> None:
+        arrived = time.time()
+        url = urlsplit(self.path)
+        query = {k: v[0] for k, v in parse_qs(url.query, keep_blank_values=True).items()}
+        if url.path == "/select":
+            self.select(query)
+            return
+        if url.path == "/visits":
+            self.visits(query)
+            return
+        if url.path != "/jump":
+            self.page(404, "Not found", "agent-jump-link answers /jump, /select and /visits only.")
+            return
+
+        try:
+            args = checked(query)
+        except Refused as e:
+            log(f"refused ({e.status}): {e}")
+            self.page(e.status, "Jump refused", f"Jump refused: {e}.")
+            return
+
+        target = f"{args['alias']}:{args['pane']}"
+        answer = jumped(args)
+        result = answer.get("result", "")
+        trace(answer, arrived, f"start target={target}" + (f" workspace={args['workspace']}" if "workspace" in args else ""))
+        trace(answer, time.time(), f"answered result={result}")
+
+        if result != "focused":
+            why = answer.get("message") or (f"no pane {args['pane']} on {args['alias']}" if result == "no-pane" else f"jump: {result}")
+            log(f"{target}: {why}")
+            self.page(502, "Jump failed", f"Jump to {target} failed: {why}")
+            return
+
+        note = answer.get("note", "")
+        if note and ELSEWHERE.fullmatch(note):
+            log(f"{target}: jumped elsewhere: {note}")
+            show("Jumped elsewhere", note)
+        else:
+            log(f"{target}: jumped")
+        self.page(200, "Jumped", f"Jumped to {target}, you can close this tab.", close=True)
+
+    def select(self, query: dict[str, str]) -> None:
+        """GET /select: agent-jump --tmux-only on the alias's warm shell. 200 {"rc", "line"}: its
+        JSON line (sent as soon as it comes: a --read's mark-read runs after), else its last line;
+        503 {"error"} when the warm shell can't serve now (busy, warming, gone, silent)."""
+        try:
+            alias, command = select_command(query)
+        except Refused as e:
+            log(f"select refused ({e.status}): {e}")
+            self.reply(e.status, {"error": str(e)})
+            return
+
+        answered: list[str] = []
+        done = warm_run(alias, command, lambda line: (self.reply(200, {"rc": 0, "line": line}), answered.append(line)))
+        if answered:
+            return
+        if isinstance(done, str):
+            self.reply(503, {"error": done})
+            return
+        rc, lines = done
+        self.reply(200, {"rc": rc, "line": lines[-1] if lines else ""})
+
+    def visits(self, query: dict[str, str]) -> None:
+        """GET /visits: VISITS_TAIL on every devserver's warm shell, in parallel; one answer."""
+        try:
+            check_token(query)
+        except Refused as e:
+            log(f"visits refused ({e.status}): {e}")
+            self.reply(e.status, {"error": str(e)})
+            return
+        known = aliases()
+        from agent_sessions_common import laptop_alias
+        found: dict[str, dict[str, object]] = {}
+
+        def read(alias: str) -> None:
+            done = warm_run(alias, VISITS_TAIL)
+            found[alias] = {"error": done} if isinstance(done, str) else {"rc": done[0], "line": "\n".join(done[1])}
+
+        readers = [threading.Thread(target=read, args=(alias,)) for alias in sorted(known - {laptop_alias()})]
+        for reader in readers:
+            reader.start()
+        for reader in readers:
+            reader.join()
+        self.reply(200, {"visits": found})
+
+    def reply(self, status: int, body: dict[str, object]) -> None:
+        data = (json.dumps(body, ensure_ascii=False) + "\n").encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+        self.wfile.flush()
+
+    def page(self, status: int, title: str, line: str, close: bool = False) -> None:
+        script = "<script>window.close()</script>" if close else ""
+        body = (f"<!doctype html><title>{html.escape(title)}</title>"
+                f"<p>{html.escape(line)}</p>{script}\n").encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")  # the same link clicked again jumps again
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args: object) -> None:
+        """Nothing: http.server's lines carry the request's line, and so its token."""
+
+
+def main() -> None:
+    argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter).parse_args()
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", PORT), Link)
+    except OSError as e:
+        sys.exit(f"agent-jump-link: 127.0.0.1:{PORT}: {e.strerror}")
+    server.serve_forever()
+
+
+if __name__ == "__main__":
+    main()

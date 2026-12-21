@@ -1,0 +1,21 @@
+#!/bin/bash
+# agent-switch-key — the agent switcher from any Mac app (AeroSpace's ctrl-alt-j; 12-12, item 1):
+# the jump handler brings the 👻 tab (the Mac's own tmux) forward and records where you were, so
+# the jump-back key (alt-shift-backspace) returns there; then agent-switch opens in a tmux popup
+# on the Mac tmux's most recently active client. Its Enter jumps through agent-jump-click.
+# AeroSpace runs it with launchd's PATH; what fails is shown as a notification.
+export PATH="$HOME/.local/bin:$HOME/.bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+. "$HOME/.local/bin/agent-servers-lib"
+
+fail() { printf '%s\n' "$1" | terminal-notifier -title "Agent switcher" > /dev/null 2>&1; exit 1; }   # the jump handler's show()
+
+laptop=$(agent_servers --laptop) && [ -n "$laptop" ] || fail "no laptop entry in servers.toml"
+answer=$(printf '{"alias": "%s"}' "$laptop" | "$HOME/.config/devbridge/handlers/jump" 2>&1) || fail "$answer"
+case $answer in
+    *'"result": "focused"'*) ;;
+    *) fail "$answer" ;;
+esac
+
+client=$(tmux list-clients -F '#{client_activity} #{client_tty}' | sort -rn | head -1 | cut -d' ' -f2)
+[ -n "$client" ] || fail "the Mac's tmux has no client"
+exec tmux display-popup -c "$client" -E -w 90% -h 80% agent-switch

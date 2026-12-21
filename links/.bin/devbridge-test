@@ -1,0 +1,3178 @@
+#!/usr/bin/env bash
+# devbridge-test — devbridge status (both listeners, the checks each side runs), the server's
+# own log, and devbridge logs (both sides' logs merged by time)
+#
+# Usage: devbridge-test              Run all scenarios
+#        devbridge-test <name>       Run a specific scenario
+#        devbridge-test --list       List available scenarios
+#
+# Runs on the Mac or a devserver, never against the real listeners: each scenario starts both
+# sides here, two `devbridge server`s on free ports, each with its own sandbox HOME (devbridge
+# reads handlers and checks from ~/.config/devbridge, and logs to ~/.cache/devbridge).
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$HOME/.local/bin/agent-test-lib"
+
+T="" S="" PIDS=()
+
+suite_setup() { T="$(mktemp -d)"; }
+
+suite_teardown() {
+    local p
+    for p in "${PIDS[@]}"; do kill "$p" 2>/dev/null || true; done
+    if [ -n "$T" ]; then
+        pkill -f -- "$T/" 2>/dev/null || true   # the warm jump handlers clicks started
+        rm -rf "$T"
+    fi
+}
+
+# given_sides — sandbox HOMEs $S/local and $S/remote, and the ports devbridge status uses: it
+# listens on LOCAL_PORT and sends to REMOTE_PORT (the Mac port on a Mac, else the server port)
+given_sides() {
+    S="$(mktemp -d "$T/sides.XXXXXX")"
+    mkdir -p "$S/local/.config/devbridge/checks" "$S/remote/.config/devbridge/checks"
+
+    read -r DEVBRIDGE_MAC_PORT DEVBRIDGE_SERVER_PORT < <(python3 -c 'import socket
+a, b = socket.socket(), socket.socket()
+a.bind(("127.0.0.1", 0)); b.bind(("127.0.0.1", 0))
+print(a.getsockname()[1], b.getsockname()[1])')
+    export DEVBRIDGE_MAC_PORT DEVBRIDGE_SERVER_PORT
+    if [ "$(uname)" = Darwin ]; then
+        LOCAL_PORT=$DEVBRIDGE_MAC_PORT REMOTE_PORT=$DEVBRIDGE_SERVER_PORT
+    else
+        LOCAL_PORT=$DEVBRIDGE_SERVER_PORT REMOTE_PORT=$DEVBRIDGE_MAC_PORT
+    fi
+}
+
+# start_server <side> <port> — that side's devbridge server, back once it answers (AGENT_JUMP_WARM_PORT:
+# 0, no warm jump handler, unless a scenario names its port)
+start_server() {
+    HOME="$S/$1" AGENT_JUMP_WARM_PORT="${AGENT_JUMP_WARM_PORT:-0}" "$BIN_DIR/devbridge" server --port "$2" &
+    PIDS+=($!)
+    wait_for "'$BIN_DIR/devbridge' send _ping --port $2" || fail "the $1 server answers on :$2"
+}
+
+# add_check <side> <name> <body> — an executable check on that side
+add_check() {
+    local f="$S/$1/.config/devbridge/checks/$2"
+    printf '#!/bin/sh\n%s\n' "$3" > "$f"
+    chmod +x "$f"
+}
+
+# run_status — devbridge status from the local side: its output in OUT, its exit code in RC
+run_status() {
+    RC=0
+    OUT=$(HOME="$S/local" "$BIN_DIR/devbridge" status 2>&1) || RC=$?
+}
+
+# under <side> — OUT's lines between that side's header and the next one
+under() { awk -v h="$1 (" 'index($0, h) { on = 1; next } /(local|remote) \(/ { on = 0 } on' <<< "$OUT"; }
+
+# add_log <side> <source> <line>... — lines appended to that side's ~/.cache/devbridge/<source>.log
+add_log() {
+    local dir="$S/$1/.cache/devbridge"
+    mkdir -p "$dir"
+    local f="$dir/$2.log"; shift 2
+    printf '%s\n' "$@" >> "$f"
+}
+
+# given_lines — four lines alternating sides, a second apart: l-1 and l-3 in the local a.log,
+# r-2 and r-4 in the remote b.log (in 2099: later than anything the servers log)
+given_lines() {
+    add_log local a "[2099-01-01 10:00:01] l-1" "[2099-01-01 10:00:03] l-3"
+    add_log remote b "[2099-01-01 10:00:02] r-2" "[2099-01-01 10:00:04] r-4"
+}
+
+# run_logs [args] — devbridge logs from the local side: its output in OUT, its exit code in RC
+run_logs() {
+    RC=0
+    OUT=$(HOME="$S/local" "$BIN_DIR/devbridge" logs "$@" 2>&1) || RC=$?
+}
+
+# ago <seconds> — a log timestamp (local time) that many seconds ago
+ago() { python3 -c 'import sys, time; print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(time.time() - int(sys.argv[1]))))' "$1"; }
+
+# order <regex> — the matches of regex in OUT, space-separated, in order
+order() { grep -oE "$1" <<< "$OUT" | paste -sd ' ' -; }
+
+# The host column: what devbridge calls this host (both sides, as they run here)
+if [ "$(uname)" = Darwin ]; then HOST_LABEL=mac; else HOST_LABEL=$(hostname -s); fi
+
+scenario_status_is_ok_when_both_sides_answer() {
+    echo "Scenario: both listeners answer and nothing to check: ✓ local, ✓ remote, exit 0"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    run_status
+
+    # then
+    check "✓ local (got: $OUT)" 'grep -q "✓ local (.*:$LOCAL_PORT)" <<< "$OUT"'
+    check "✓ remote" 'grep -q "✓ remote (.*:$REMOTE_PORT)" <<< "$OUT"'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_status_fails_when_the_remote_is_down() {
+    echo "Scenario: no remote listener: ✗ remote — connection refused, exit 1"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+
+    # when
+    run_status
+
+    # then
+    check "✗ remote — connection refused (got: $OUT)" 'grep -q "✗ remote (.*:$REMOTE_PORT) — connection refused" <<< "$OUT"'
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+}
+
+scenario_status_runs_the_local_checks() {
+    echo "Scenario: the local checks show under local, one line each, ✓ on exit 0, ✗ otherwise; a failed one fails status"
+
+    # given: a passing check printing two lines, a failing one printing on stderr, a file that isn't executable
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    add_check local good 'printf "all fine\nmore detail\n"'
+    add_check local bad 'echo "it broke" >&2; exit 3'
+    echo "notes" > "$S/local/.config/devbridge/checks/README"
+
+    # when
+    run_status
+
+    # then
+    check "✓ good: all fine, under local (got: $OUT)" 'under local | grep -q "✓ good: all fine$"'
+    check "only a check's first line" '! grep -q "more detail" <<< "$OUT"'
+    check "✗ bad: it broke (stderr, as stdout is empty)" 'under local | grep -q "✗ bad: it broke$"'
+    check "a file that isn't executable is not a check" '! grep -q README <<< "$OUT"'
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+}
+
+scenario_status_shows_the_remote_checks() {
+    echo "Scenario: the remote runs its own checks, in its own environment; they show under remote; all passing, exit 0"
+
+    # given: a check only the remote has, reporting the HOME it runs with
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    add_check remote where 'echo "ran in $HOME"'
+
+    # when
+    run_status
+
+    # then
+    check "✓ where: ran in the remote's HOME, under remote (got: $OUT)" 'under remote | grep -qF "✓ where: ran in $S/remote"'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+# The status bar's colours (24-bit), as status paints them
+SAGE=$'\033[38;2;136;192;136m' ROSE=$'\033[38;2;192;112;136m' GREY=$'\033[38;2;160;152;128m'
+HEAD=$'\033[1;38;2;229;192;123m' RESET=$'\033[0m'
+
+# strip_colour — stdin without its colour codes
+strip_colour() { sed $'s/\033\\[[0-9;]*m//g'; }
+
+scenario_status_colours_its_lines_when_asked() {
+    echo "Scenario: with DEVBRIDGE_COLOR=1 (as on a terminal) status takes the status bar's colours: ✓ sage; ✗, a failed check and a reason rose; the side (a main entry) bold yellow; its address and a check's value grey. Without the codes, the text is the plain output's; piped or with NO_COLOR (even asked), plain (Augustin, 2026-11-15)"
+
+    # given: a passing and a failing local check, no remote listener; the plain output
+    given_sides
+    start_server local "$LOCAL_PORT"
+    add_check local good 'echo "all fine"'
+    add_check local bad 'echo "it broke" >&2; exit 3'
+    run_status
+    local plain="$OUT" coloured no_color
+
+    # when
+    RC=0
+    coloured=$(DEVBRIDGE_COLOR=1 HOME="$S/local" "$BIN_DIR/devbridge" status 2>&1) || RC=$?
+    no_color=$(NO_COLOR=1 DEVBRIDGE_COLOR=1 HOME="$S/local" "$BIN_DIR/devbridge" status 2>&1) || true
+
+    # then
+    check "the side: a sage ✓, its name a bold yellow (a main entry, as para-status's names), its address grey (got: $(cat -v <<< "$coloured" | head -1))" \
+        'grep -qF "${SAGE}✓${RESET} ${HEAD}local${RESET} ${GREY}(" <<< "$coloured"'
+    check "a passing check: a sage ✓, its value grey" 'grep -qF "${SAGE}✓${RESET} good: ${GREY}all fine${RESET}" <<< "$coloured"'
+    check "a failing check: a rose ✗, its line rose" 'grep -qF "${ROSE}✗${RESET} ${ROSE}bad: it broke${RESET}" <<< "$coloured"'
+    check "a side down: a rose ✗, the reason rose" \
+        'grep -qF "${ROSE}✗${RESET} ${HEAD}remote${RESET} ${GREY}(" <<< "$coloured" && grep -qF " — ${ROSE}connection refused${RESET}" <<< "$coloured"'
+    check "without the codes, the plain output" '[ "$(strip_colour <<< "$coloured")" = "$plain" ]'
+    check "piped, not asked: plain" '! grep -q $'"'"'\033'"'"' <<< "$plain"'
+    check "NO_COLOR wins over the ask" '[ "$no_color" = "$plain" ]'
+    check "the exit code unchanged: 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+}
+
+scenario_status_into_head_ends_quietly() {
+    echo "Scenario: status piped into head -1 ends quietly when head is gone: no BrokenPipeError traceback on stderr (Augustin, 2026-11-16; logs already did)"
+
+    # given: both sides, a local check slow enough that head is gone before the next lines
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    add_check local slow 'sleep 1; echo done'
+
+    # when
+    local first
+    first=$(HOME="$S/local" "$BIN_DIR/devbridge" status 2>"$S/err" | head -1) || true
+
+    # then
+    check "head got the first line (got: $first)" 'grep -q "local (" <<< "$first"'
+    check "no traceback (got: $(tail -1 "$S/err"))" '! grep -q Traceback "$S/err"'
+}
+
+scenario_a_check_that_cannot_start_does_not_hide_the_others() {
+    echo "Scenario: a check whose interpreter is missing (a Mac shebang on Linux) shows ✗; the other checks still show"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    printf '#!/nonexistent/sh\n' > "$S/local/.config/devbridge/checks/broken"
+    chmod +x "$S/local/.config/devbridge/checks/broken"
+    add_check local good 'echo all fine'
+
+    # when
+    run_status
+
+    # then
+    check "✗ broken, under local (got: $OUT)" 'under local | grep -q "✗ broken: "'
+    check "✓ good: all fine still shows" 'under local | grep -q "✓ good: all fine$"'
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+}
+
+scenario_a_hanging_check_is_cut_off() {
+    echo "Scenario: a check still running after 5 s shows ✗ timed out; status returns and the server keeps serving"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    add_check remote slow 'exec sleep 60'  # exec: no child left behind once it's killed
+
+    # when
+    local t0; t0=$(date +%s)
+    run_status
+    local took=$(( $(date +%s) - t0 ))
+
+    # then
+    check "✗ slow: timed out, under remote (got: $OUT)" 'under remote | grep -q "✗ slow: timed out"'
+    check "status returned long before the check would end (took ${took}s)" '[ "$took" -lt 20 ]'
+    check "the remote server still answers" '"$BIN_DIR/devbridge" send _ping --port "$REMOTE_PORT"'
+}
+
+scenario_the_server_logs_to_its_cache_dir() {
+    echo "Scenario: the server logs each command to ~/.cache/devbridge/bridge.log"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+
+    # when
+    "$BIN_DIR/devbridge" send _ping --port "$LOCAL_PORT" > /dev/null
+
+    # then
+    local log="$S/local/.cache/devbridge/bridge.log"
+    check "Received: _ping in its bridge.log" 'grep -q "Received: _ping" "$log"'
+}
+
+scenario_a_connection_that_sends_nothing_is_not_logged() {
+    echo "Scenario: a connection closed without a message (the devserver shells' startup check) leaves no log line"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+
+    # when: connect and close, then a command (served after it: the server handles one connection at a time)
+    (exec 3<> "/dev/tcp/127.0.0.1/$LOCAL_PORT")
+    "$BIN_DIR/devbridge" send _ping --port "$LOCAL_PORT" > /dev/null
+
+    # then
+    local log="$S/local/.cache/devbridge/bridge.log"
+    check "the command after it is logged" 'grep -q "Received: _ping" "$log"'
+    check "no line for the empty connection (got: $(cat "$log"))" '! grep -q "Empty message" "$log"'
+}
+
+scenario_a_log_over_1mb_is_rotated_before_the_next_command() {
+    echo "Scenario: a log over 1 MB becomes <name>.log.1 at the next command; the server then logs to a new bridge.log"
+
+    # given: a handler's log and the server's own, both just over 1 MB
+    given_sides
+    start_server local "$LOCAL_PORT"
+    local dir="$S/local/.cache/devbridge"
+    head -c 1048577 /dev/zero > "$dir/app.log"
+    head -c 1048577 /dev/zero >> "$dir/bridge.log"
+
+    # when
+    "$BIN_DIR/devbridge" send _ping --port "$LOCAL_PORT" > /dev/null
+
+    # then
+    check "app.log is now app.log.1" '[ ! -e "$dir/app.log" ] && [ "$(wc -c < "$dir/app.log.1")" -gt 1048576 ]'
+    check "the old bridge.log is bridge.log.1" '[ "$(wc -c < "$dir/bridge.log.1")" -gt 1048576 ]'
+    check "the command is logged in a new bridge.log" '[ "$(wc -c < "$dir/bridge.log")" -lt 1048576 ] && grep -q "Received: _ping" "$dir/bridge.log"'
+}
+
+scenario_logs_merges_both_sides_by_time() {
+    echo "Scenario: logs shows both sides' logs merged by time, each line with its time, host and source"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    given_lines
+
+    # when
+    run_logs
+
+    # then
+    check "l-1 r-2 l-3 r-4 (got: $OUT)" '[ "$(order "[lr]-[0-9]")" = "l-1 r-2 l-3 r-4" ]'
+    check "a local line: time, host, source a" 'grep -qE "^01-01 10:00:01  $HOST_LABEL +a +l-1$" <<< "$OUT"'
+    check "a remote line: source b" 'grep -qE "^01-01 10:00:02  $HOST_LABEL +b +r-2$" <<< "$OUT"'
+    check "the servers own log shows as bridge" 'grep -qE " bridge +devbridge server listening" <<< "$OUT"'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_logs_n_shows_the_last_n_lines() {
+    echo "Scenario: logs -n 3 shows the last 3 lines of both sides merged"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    given_lines
+
+    # when
+    run_logs -n 3
+
+    # then
+    check "r-2 l-3 r-4 (got: $OUT)" '[ "$(order "[lr]-[0-9]")" = "r-2 l-3 r-4" ]'
+    check "3 lines" '[ "$(wc -l <<< "$OUT")" -eq 3 ]'
+}
+
+scenario_logs_since_shows_the_lines_of_the_last_10_minutes() {
+    echo "Scenario: logs --since 10m shows both sides' lines of the last 10 minutes, not the older ones"
+
+    # given: on each side, a line 20 minutes old and one 4-5 minutes old
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    add_log local a "[$(ago 1200)] l-old" "[$(ago 300)] l-new"
+    add_log remote b "[$(ago 1200)] r-old" "[$(ago 240)] r-new"
+
+    # when
+    run_logs --since 10m
+
+    # then
+    check "l-new r-new (got: $OUT)" '[ "$(order "[lr]-(old|new)")" = "l-new r-new" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_logs_since_shows_all_the_lines_unless_n_is_given() {
+    echo "Scenario: logs --since shows every line of the window, past the default 50; with -n 3, the last 3"
+
+    # given: 60 lines a minute ago
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    local i lines=()
+    for i in $(seq 1 60); do lines+=("[$(ago 60)] l-$i"); done
+    add_log local a "${lines[@]}"
+
+    # when
+    run_logs --since 10m; local all; all=$(grep -c " l-[0-9]*$" <<< "$OUT" || true)
+    run_logs --since 10m -n 3; local three; three=$(wc -l <<< "$OUT")
+
+    # then
+    check "--since 10m: all 60 (got: $all)" '[ "$all" -eq 60 ]'
+    check "--since 10m -n 3: 3 lines (got: $three)" '[ "$three" -eq 3 ]'
+}
+
+scenario_logs_since_rejects_a_duration_without_a_unit() {
+    echo "Scenario: logs --since 10 (no s, m, h or d) is an error: exit 2, the expected form"
+
+    # given
+    given_sides
+
+    # when
+    run_logs --since 10
+
+    # then
+    check "exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    check "the expected form, like 10m (got: $OUT)" 'grep -q "like 10m" <<< "$OUT"'
+}
+
+scenario_logs_local_or_remote_shows_one_side() {
+    echo "Scenario: logs --local shows only this side's logs, --remote only the other side's"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    given_lines
+
+    # when
+    run_logs --local; local local_lines; local_lines=$(order "[lr]-[0-9]")
+    run_logs --remote; local remote_lines; remote_lines=$(order "[lr]-[0-9]")
+
+    # then
+    check "--local: l-1 l-3 (got: $local_lines)" '[ "$local_lines" = "l-1 l-3" ]'
+    check "--remote: r-2 r-4 (got: $remote_lines)" '[ "$remote_lines" = "r-2 r-4" ]'
+}
+
+scenario_logs_keeps_lines_without_a_time_under_the_line_above() {
+    echo "Scenario: lines without a timestamp (a traceback) stay under the line above, indented, even across sides"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    add_log local a "[2099-01-01 10:00:01] l-1" "Traceback (most recent call last):" "  l-detail"
+    add_log remote b "[2099-01-01 10:00:02] r-2"
+
+    # when
+    run_logs
+
+    # then
+    check "l-1 Traceback l-detail r-2 (got: $OUT)" '[ "$(order "l-1|Traceback|l-detail|r-2")" = "l-1 Traceback l-detail r-2" ]'
+    check "indented, with no time" 'grep -qE "^ +  l-detail$" <<< "$OUT"'
+}
+
+scenario_logs_merges_sides_in_different_time_zones() {
+    echo "Scenario: each side reads its own timestamps in its time zone; logs shows them in this side's"
+
+    # given: the remote in UTC, this side in Los Angeles (UTC-8 in January)
+    given_sides
+    start_server local "$LOCAL_PORT"
+    TZ=UTC start_server remote "$REMOTE_PORT"
+    add_log local a "[2099-01-01 10:00:01] l-1" "[2099-01-01 10:00:03] l-3"
+    add_log remote b "[2099-01-01 18:00:02] r-2"
+
+    # when
+    TZ=America/Los_Angeles run_logs
+
+    # then
+    check "l-1 r-2 l-3 (got: $OUT)" '[ "$(order "[lr]-[0-9]")" = "l-1 r-2 l-3" ]'
+    check "r-2 at 10:00:02 here" 'grep -qE "^01-01 10:00:02 .* r-2$" <<< "$OUT"'
+}
+
+scenario_logs_follow_prints_new_lines() {
+    echo "Scenario: logs -f prints each side's new lines as they're written, each line once; its polling isn't logged"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    add_log remote b "[2099-01-01 10:00:01] r-before"
+    HOME="$S/local" "$BIN_DIR/devbridge" logs -f > "$S/follow.out" 2>&1 &
+    local follower=$!; PIDS+=($follower)
+    wait_for 'grep -q r-before "$S/follow.out"' || fail "logs -f shows the lines already there"
+
+    # when
+    add_log remote b "[2099-01-01 10:00:02] r-after"
+    add_log local a "[2099-01-01 10:00:03] l-after"
+
+    # then
+    check "the remote's new line" 'wait_for "grep -q r-after \"$S/follow.out\""'
+    check "the local's new line" 'wait_for "grep -q l-after \"$S/follow.out\""'
+    check "a line shows once (got: $(cat "$S/follow.out"))" '[ "$(grep -c r-before "$S/follow.out")" -eq 1 ]'
+    check "the remote didn't log the polling" '! grep -q _logs "$S/remote/.cache/devbridge/bridge.log"'
+    kill "$follower"
+}
+
+scenario_logs_follow_carries_on_after_a_rotation() {
+    echo "Scenario: logs -f keeps up when a log is rotated: the new, shorter file is read from its start"
+
+    # given
+    given_sides
+    start_server local "$LOCAL_PORT"
+    start_server remote "$REMOTE_PORT"
+    add_log remote b "[2099-01-01 10:00:01] r-before, a line longer than the one after the rotation"
+    HOME="$S/local" "$BIN_DIR/devbridge" logs -f > "$S/follow.out" 2>&1 &
+    local follower=$!; PIDS+=($follower)
+    wait_for 'grep -q r-before "$S/follow.out"' || fail "logs -f shows the lines already there"
+
+    # when
+    mv "$S/remote/.cache/devbridge/b.log" "$S/remote/.cache/devbridge/b.log.1"
+    add_log remote b "[2099-01-01 10:00:02] r-rotated"
+
+    # then
+    check "the new file's line (got: $(cat "$S/follow.out"))" 'wait_for "grep -q r-rotated \"$S/follow.out\""'
+    kill "$follower"
+}
+
+scenario_logs_shows_this_side_when_the_remote_is_down() {
+    echo "Scenario: no remote listener (nor a local one): logs shows this side's logs, ✗ remote — connection refused, exit 1"
+
+    # given
+    given_sides
+    add_log local a "[2099-01-01 10:00:01] l-1"
+
+    # when
+    run_logs
+
+    # then
+    check "l-1 (got: $OUT)" 'grep -q "l-1$" <<< "$OUT"'
+    check "✗ remote — connection refused" 'grep -q "✗ remote (.*:$REMOTE_PORT) — connection refused" <<< "$OUT"'
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+}
+
+# given_open_url [open's exit code] — the open-url handler on the remote side, and a fake open
+# that appends each URL it gets to $S/opened; fails on a host without the handler (Mac only)
+given_open_url() {
+    local handler="$BIN_DIR/../.config/devbridge/handlers/open-url"
+    if [ ! -x "$handler" ]; then
+        echo "  (no open-url handler on this host, Mac only: not checked)"
+        return 1
+    fi
+    mkdir -p "$S/remote/.config/devbridge/handlers"
+    cp "$handler" "$S/remote/.config/devbridge/handlers/open-url"
+
+    printf '#!/bin/sh\necho "$@" >> "%s/opened"\nexit %s\n' "$S" "${1:-0}" > "$S/fake-open"
+    chmod +x "$S/fake-open"
+    export DEVBRIDGE_OPEN="$S/fake-open"
+}
+
+# send_open_url [url] — devbridge send open-url to the remote side (no url= without an argument):
+# its output in OUT, its exit code in RC
+send_open_url() {
+    RC=0
+    OUT=$("$BIN_DIR/devbridge" send open-url ${1:+"url=$1"} --port "$REMOTE_PORT" 2>&1) || RC=$?
+}
+
+scenario_open_url_opens_an_http_url() {
+    echo "Scenario: open-url hands an https URL to open and answers with it: exit 0"
+
+    # given
+    given_sides
+    given_open_url || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_open_url "https://example.com/a?b=1&c=2"
+
+    # then
+    check "open got the URL (got: $(cat "$S/opened" 2>/dev/null))" 'grep -qxF "https://example.com/a?b=1&c=2" "$S/opened"'
+    check "the answer is the URL (got: $OUT)" 'grep -qxF "https://example.com/a?b=1&c=2" <<< "$OUT"'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_open_url_refuses_what_is_not_an_http_url() {
+    echo "Scenario: open-url refuses a file: URL, a javascript: one, a URL without a host and no URL: exit 1, open never runs"
+
+    # given
+    given_sides
+    given_open_url || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when / then
+    local url
+    for url in "file:///etc/passwd" "javascript:alert(1)" "https://"; do
+        send_open_url "$url"
+        check "$url: exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+        check "$url: says only http(s) (got: $OUT)" 'grep -qF "only http(s) URLs" <<< "$OUT"'
+    done
+    send_open_url
+    check "no url: exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    check "no url: says so (got: $OUT)" 'grep -qF "Missing '"'"'url'"'"' argument" <<< "$OUT"'
+    check "open never ran (got: $(cat "$S/opened" 2>/dev/null))" '[ ! -e "$S/opened" ]'
+}
+
+scenario_open_url_reports_a_failing_open() {
+    echo "Scenario: open fails (exit 1): open-url fails with it, and devbridge send says so: exit 1"
+
+    # given
+    given_sides
+    given_open_url 1 || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_open_url "https://example.com/"
+
+    # then
+    check "open got the URL (got: $(cat "$S/opened" 2>/dev/null))" 'grep -qxF "https://example.com/" "$S/opened"'
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+}
+
+# given_jump [selected|none|fail <line>] — the jump handler on the remote side, with a fake
+# osascript (Ghostty's AppleScript) that appends the tab it's asked for (the argument after the
+# script) to $S/osascript, the marks after it to $S/osascript-marks, the script to
+# $S/osascript-script, its PATH to $S/osascript-path, and answers selected (the default), none
+# (no such tab), or fails with the line on stderr, exit 1; a fake tmux that appends its arguments to
+# $S/tmux, its TMUX and TMUX_PANE to $S/tmux-env, and prints window 3, or the active pane %7 when
+# asked for a pane id (with $S/tmux.err: that on stderr, exit 1); a fake aerospace that appends
+# its arguments to $S/aerospace, lists $S/front as the focused window (given_front; none without
+# it), $S/listed as Ghostty's windows (given_listed; none without it, as for the tabs AeroSpace
+# drops: the handler then takes the AppleScript) and fails a focus with $S/aerospace.err; a fake
+# tmux-remote (given_tmux_remote); the
+# servers (given_servers). The jump-back handler beside jump. Fails on a host without the
+# handlers (Mac only)
+given_jump() {
+    local handlers="$BIN_DIR/../.config/devbridge/handlers"
+    if [ ! -x "$handlers/jump" ] || [ ! -x "$handlers/jump-back" ] || [ ! -f "$HOME/.local/bin/agent_sessions_common.py" ]; then
+        echo "  (no jump handlers or agent_sessions_common.py on this host, Mac only: not checked)"
+        return 1
+    fi
+    mkdir -p "$S/remote/.config/devbridge/handlers"
+    cp "$handlers/jump" "$handlers/jump-back" "$S/remote/.config/devbridge/handlers/"
+    given_servers
+
+    printf '%s\n' "${2:-}" > "$S/osascript.err"
+    printf '#!/bin/sh\necho "$3" >> "%s/osascript"\nprintf "%%s\\n" "$2" > "%s/osascript-script"\nshift 3\necho "$*" > "%s/osascript-marks"\necho "$PATH" > "%s/osascript-path"\nif [ %s = fail ]; then cat "%s/osascript.err" >&2; exit 1; fi\necho %s\n' \
+        "$S" "$S" "$S" "$S" "${1:-selected}" "$S" "${1:-selected}" > "$S/fake-osascript"
+    printf '#!/bin/sh\necho "$@" >> "%s/tmux"\necho "${TMUX:-unset} ${TMUX_PANE:-unset}" > "%s/tmux-env"\nif [ -f "%s/tmux.err" ]; then cat "%s/tmux.err" >&2; exit 1; fi\ncase "$*" in *pane_id*) echo %%7 ;; *) echo 3 ;; esac\n' \
+        "$S" "$S" "$S" "$S" > "$S/fake-tmux"
+    printf '#!/bin/sh\necho "$@" >> "%s/aerospace"\ncase "$1 $2" in\n  "list-windows --focused") cat "%s/front" 2>/dev/null ;;\n  list-windows*) cat "%s/listed" 2>/dev/null ;;\n  focus*) if [ -f "%s/aerospace.err" ]; then cat "%s/aerospace.err" >&2; exit 1; fi ;;\nesac\n' \
+        "$S" "$S" "$S" "$S" "$S" > "$S/fake-aerospace"
+    chmod +x "$S/fake-osascript" "$S/fake-tmux" "$S/fake-aerospace"
+    export DEVBRIDGE_OSASCRIPT="$S/fake-osascript" DEVBRIDGE_TMUX="$S/fake-tmux" DEVBRIDGE_AEROSPACE="$S/fake-aerospace"
+    given_tmux_remote 0
+}
+
+# given_servers — a servers.toml in the sandbox HOME ($S/remote) with dev_b and the laptop's
+# entry, mac, and agent_sessions_common.py beside it, where the jump handler and agent-jump-click
+# find the laptop's alias
+given_servers() {
+    mkdir -p "$S/remote/.local/bin" "$S/remote/.config/agent-sessions"
+    ln -sf "$HOME/.local/bin/agent_sessions_common.py" "$S/remote/.local/bin/agent_sessions_common.py"
+    printf 'default = "dev_b"\n\n[servers.dev_b]\nhost = "dev-b.example"\n\n[servers.mac]\nhost = "laptop.example"\nlaptop = true\n' \
+        > "$S/remote/.config/agent-sessions/servers.toml"
+}
+
+# given_tmux_remote <exit code> [lines] — a fake tmux-remote that appends its arguments to
+# $S/tmux-remote and its PATH to $S/tmux-remote-path, and prints the lines (on stderr when it
+# fails); with $S/tmux-remote.waits, it first waits (up to 5 s) for the AppleScript to run, and
+# touches $S/tmux-remote.saw-tab when it did: a select still running when the tab comes forward
+given_tmux_remote() {
+    printf '%s\n' "${2:-}" > "$S/tmux-remote.out"
+    printf '#!/bin/sh\necho "$@" >> "%s/tmux-remote"\necho "$PATH" > "%s/tmux-remote-path"\nif [ -f "%s/tmux-remote.waits" ]; then i=0; while [ ! -e "%s/osascript" ] && [ $i -lt 50 ]; do sleep 0.1; i=$((i + 1)); done; [ ! -e "%s/osascript" ] || touch "%s/tmux-remote.saw-tab"; fi\nif [ %s -eq 0 ]; then cat "%s/tmux-remote.out"; else cat "%s/tmux-remote.out" >&2; fi\nexit %s\n' \
+        "$S" "$S" "$S" "$S" "$S" "$S" "$1" "$S" "$S" "$1" > "$S/fake-tmux-remote"
+    chmod +x "$S/fake-tmux-remote"
+    export DEVBRIDGE_TMUX_REMOTE="$S/fake-tmux-remote"
+}
+
+# What agent-jump --tmux-only prints once it selected dev_b's %12 in its workspace oncall, where
+# %9 was the active pane
+SELECTED='{"workspace": "oncall", "window": "3", "pane": "%12", "from": "%9", "note": null}'
+
+# send_jump [key=value]… — devbridge send jump to the remote side: its output in OUT, its exit
+# code in RC
+send_jump() {
+    RC=0
+    OUT=$("$BIN_DIR/devbridge" send jump "$@" --port "$REMOTE_PORT" 2>&1) || RC=$?
+}
+
+scenario_jump_focuses_a_workspace_s_tab() {
+    echo "Scenario: jump for a devserver's workspace (its tab not listed by AeroSpace) has Ghostty's AppleScript select the tab titled \"🏢 <alias> · <ws>\" and answers its title as JSON: exit 0, the Mac's tmux untouched"
+
+    # given
+    given_sides
+    given_jump || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b workspace=oncall
+
+    # then
+    check "the AppleScript asked for oncall's tab (got: $(cat "$S/osascript" 2>/dev/null))" 'grep -qxF "🏢 dev_b · oncall" "$S/osascript"'
+    check "osascript ran with ~/.local/bin and Homebrew first on PATH (got: $(cut -c1-80 "$S/osascript-path" 2>/dev/null))" \
+        'grep -q "^$S/remote/.local/bin:/opt/homebrew/bin:/usr/local/bin:" "$S/osascript-path"'
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\"}" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+    check "the Mac's tmux not called" '[ ! -e "$S/tmux" ]'
+}
+
+scenario_jump_names_no_workspace_for_main() {
+    echo "Scenario: the workspace main is the server's main tab, \"🏢 <alias>\""
+
+    # given
+    given_sides
+    given_jump || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b workspace=main
+
+    # then
+    check "the AppleScript asked for main's tab (got: $(cat "$S/osascript" 2>/dev/null))" 'grep -qxF "🏢 dev_b" "$S/osascript"'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_jump_reports_a_workspace_without_a_tab() {
+    echo "Scenario: Ghostty has no such tab either: jump answers no-tab with a line naming what opens one (devs's command, as devs says it, without its devs: prefix: agent-jump adds its own), exit 0 (agent-jump tells it from a failure by the answer); no tab is opened"
+
+    # given
+    given_sides
+    given_jump none || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b workspace=oncall
+
+    # then
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"no-tab\", \"message\": \"no tab \\\"🏢 dev_b · oncall\\\" on the laptop: devs dev_b --workspace oncall\"}" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_jump_selects_a_mac_pane_then_focuses_its_tab() {
+    echo "Scenario: a Mac pane: its tmux selects the pane's window and the pane (one call, without the server's stale TMUX and TMUX_PANE), then the laptop's tab (👻); the answer has the window"
+
+    # given: the server started from a pane of an earlier tmux server (the Mac's, 2026-11-29)
+    given_sides
+    given_jump || return 0
+    TMUX=/private/tmp/tmux-501/default,1772,0 TMUX_PANE=%0 start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=mac pane=%12
+
+    # then
+    check "tmux selected window and pane (got: $(cat "$S/tmux" 2>/dev/null))" \
+        'grep -qxF "select-window -t %12 ; select-pane -t %12 ; display-message -p -t %12 #{window_index}" "$S/tmux"'
+    check "tmux ran without TMUX and TMUX_PANE (got: $(cat "$S/tmux-env" 2>/dev/null))" 'grep -qxF "unset unset" "$S/tmux-env"'
+    check "the AppleScript asked for the laptop's tab (got: $(cat "$S/osascript" 2>/dev/null))" 'grep -qxF "👻" "$S/osascript"'
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"👻\", \"window\": \"3\"}" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_jump_answers_no_pane_for_a_gone_mac_pane() {
+    echo "Scenario: a Mac pane that's gone: jump answers no-pane, exit 0; no tab is asked for"
+
+    # given
+    given_sides
+    given_jump || return 0
+    echo "can't find pane: %12" > "$S/tmux.err"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=mac pane=%12
+
+    # then
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"no-pane\"}" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+    check "the AppleScript never ran" '[ ! -e "$S/osascript" ]'
+}
+
+# given_unread <unread.json> <unread-protected.json> <unread-dwell.json> — the status bar's unread
+# state in the sandbox HOME
+given_unread() {
+    mkdir -p "$S/remote/.cache/agent-sessions"
+    printf '%s\n' "$1" > "$S/remote/.cache/agent-sessions/unread.json"
+    printf '%s\n' "$2" > "$S/remote/.cache/agent-sessions/unread-protected.json"
+    printf '%s\n' "$3" > "$S/remote/.cache/agent-sessions/unread-dwell.json"
+}
+
+# unread <file> — that unread file, compact JSON with sorted keys and items
+unread() {
+    python3 -c 'import json, sys
+v = json.load(open(sys.argv[1]))
+print(json.dumps(sorted(v) if isinstance(v, list) else v, sort_keys=True))' "$S/remote/.cache/agent-sessions/$1" 2>/dev/null
+}
+
+scenario_jump_marks_a_mac_pane_read_on_a_click() {
+    echo "Scenario: a jump to a Mac pane with read=1 (a click's: Augustin, 2026-12-02) marks it read once its tab is in front: its unread mark, its prefix-u protection and its dwell entry go, the other panes' stay; without read=1, or a pane that's gone, nothing changes"
+
+    # given
+    given_sides
+    given_jump || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when / then: read=1
+    given_unread '["%12", "%3"]' '["%12"]' '{"%12": 1764655200.0, "%3": 1764655200.0}'
+    send_jump alias=mac pane=%12 read=1
+    check "read: the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"👻\", \"window\": \"3\"}" ]'
+    check "read: %12 no longer unread (got: $(unread unread.json))" '[ "$(unread unread.json)" = "[\"%3\"]" ]'
+    check "read: nor protected (got: $(unread unread-protected.json))" '[ "$(unread unread-protected.json)" = "[]" ]'
+    check "read: its dwell entry gone (got: $(unread unread-dwell.json))" '[ "$(unread unread-dwell.json)" = "{\"%3\": 1764655200.0}" ]'
+
+    # when / then: no read
+    given_unread '["%12", "%3"]' '["%12"]' '{"%12": 1764655200.0}'
+    send_jump alias=mac pane=%12
+    check "no read: still unread (got: $(unread unread.json))" '[ "$(unread unread.json)" = "[\"%12\", \"%3\"]" ]'
+
+    # when / then: gone
+    echo "can't find pane: %12" > "$S/tmux.err"
+    send_jump alias=mac pane=%12 read=1
+    check "gone: no-pane (got: $OUT)" '[ "$OUT" = "{\"result\": \"no-pane\"}" ]'
+    check "gone: still unread (got: $(unread unread.json))" '[ "$(unread unread.json)" = "[\"%12\", \"%3\"]" ]'
+}
+
+scenario_jump_refuses_bad_arguments() {
+    echo "Scenario: jump refuses no alias, an alias or workspace that would read as a flag, a pane that isn't %N, a session with other characters than letters, digits, . _ -: exit 1 each, the AppleScript and tmux-remote never run"
+
+    # given
+    given_sides
+    given_jump || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when / then
+    local args
+    for args in "workspace=oncall" "alias=-x" "alias=dev_b workspace=--help" "alias=mac pane=12" "alias=dev_b pane=%12 session=x;id"; do
+        # shellcheck disable=SC2086
+        send_jump $args
+        check "$args: exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    done
+    check "the AppleScript never ran" '[ ! -e "$S/osascript" ]'
+    check "tmux-remote never ran" '[ ! -e "$S/tmux-remote" ]'
+}
+
+scenario_jump_fails_when_ghostty_s_applescript_fails() {
+    echo "Scenario: Ghostty's AppleScript fails (osascript exit 1): jump fails with its line, and devbridge send says so: exit 1; so does a workspace of the laptop's (its one tab is its own tmux's), without asking"
+
+    # given
+    given_sides
+    given_jump fail "execution error: Ghostty got an error: Connection is invalid. (-609)" || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when / then: the AppleScript fails
+    send_jump alias=dev_b workspace=oncall
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    check "says the AppleScript failed, and why (got: $OUT)" 'grep -qF "osascript: execution error: Ghostty got an error: Connection is invalid. (-609)" <<< "$OUT"'
+
+    # when / then: a workspace of the laptop's
+    rm -f "$S/osascript"
+    send_jump alias=mac workspace=oncall
+    check "laptop workspace: exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    check "laptop workspace: says why (got: $OUT)" 'grep -qF "mac is the laptop: its one tab is its own tmux" <<< "$OUT"'
+    check "laptop workspace: the AppleScript never ran" '[ ! -e "$S/osascript" ]'
+}
+
+# given_listed "<window id>|<title>"… — the Ghostty windows (its tabs) AeroSpace lists
+given_listed() { printf '%s\n' "$@" > "$S/listed"; }
+
+# The handler's ask for Ghostty's windows, devs focus's
+LISTED_ASK="list-windows --monitor all --app-bundle-id com.mitchellh.ghostty --format %{window-id}|%{window-title}"
+
+scenario_jump_focuses_a_tab_aerospace_lists_without_devs() {
+    echo "Scenario: a tab AeroSpace lists: jump focuses it itself (aerospace focus --window-id), devs never runs (12-12: a devs launch was the tab-moving jump's long pole); the window titled exactly as the tab (main's tab, not oncall's that starts with its title), the laptop's tab for a Mac pane (👻), a click's tab too; traced how=aerospace"
+
+    # given: oncall's tab listed before main's, whose title starts it
+    given_sides
+    given_jump || return 0
+    given_tmux_remote 0 "$SELECTED"
+    given_listed "40|🏢 dev_b · oncall" "41|🏢 dev_b" "42|👻" "43|🏢 dev_a"
+    start_server remote "$REMOTE_PORT"
+
+    # when / then: a workspace's tab
+    send_jump alias=dev_b workspace=oncall trace=dev_b-1764655200001
+    check "oncall: Ghostty's windows listed (got: $(grep list-windows "$S/aerospace" 2>/dev/null))" 'grep -qxF "$LISTED_ASK" "$S/aerospace"'
+    check "oncall: window 40 focused (got: $(grep "^focus" "$S/aerospace" 2>/dev/null))" '[ "$(grep "^focus" "$S/aerospace")" = "focus --window-id 40" ]'
+    check "oncall: the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\", \"trace\": \"dev_b-1764655200001\", \"host\": \"mac\"}" ]'
+    check "oncall: traced how=aerospace (got: $(traced | grep " focus "))" 'traced | grep -qxF "mac dev_b-1764655200001 jump focus how=aerospace workspace=oncall window=40 rc=0"'
+
+    # when / then: main's tab
+    rm -f "$S/aerospace"
+    send_jump alias=dev_b workspace=main
+    check "main: window 41 focused (got: $(grep "^focus" "$S/aerospace" 2>/dev/null))" '[ "$(grep "^focus" "$S/aerospace")" = "focus --window-id 41" ]'
+    check "main: the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b\"}" ]'
+
+    # when / then: a Mac pane
+    rm -f "$S/aerospace"
+    send_jump alias=mac pane=%12
+    check "mac: window 42 focused (got: $(grep "^focus" "$S/aerospace" 2>/dev/null))" '[ "$(grep "^focus" "$S/aerospace")" = "focus --window-id 42" ]'
+    check "mac: the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"👻\", \"window\": \"3\"}" ]'
+
+    # when / then: a click on a devserver pane's ping
+    rm -f "$S/aerospace"
+    send_jump alias=dev_b pane=%12 "session=$SESSION_ID" read=1 workspace=oncall
+    check "click: window 40 focused (got: $(grep "^focus" "$S/aerospace" 2>/dev/null))" '[ "$(grep "^focus" "$S/aerospace")" = "focus --window-id 40" ]'
+    check "click: the pane selected (got: $(cat "$S/tmux-remote" 2>/dev/null))" 'grep -qF -- "agent-jump --tmux-only --read --session $SESSION_ID %12" "$S/tmux-remote"'
+    check "click: the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\"}" ]'
+
+    check "the AppleScript never ran (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ ! -e "$S/osascript" ]'
+}
+
+scenario_jump_selects_a_tab_aerospace_does_not_list_through_applescript() {
+    echo "Scenario: a tab AeroSpace doesn't list (it drops Ghostty's background tabs), or lists but can't focus (closed since): Ghostty's AppleScript selects it, in any window, with no devs started (12-12: its launch was most of that path), traced how=applescript"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_listed "41|🏢 dev_b" "43|🏢 dev_a"
+    start_server remote "$REMOTE_PORT"
+
+    # when / then: not listed
+    send_jump alias=dev_b workspace=oncall trace=dev_b-1764655200002
+    check "not listed: no aerospace focus (got: $(grep "^focus" "$S/aerospace" 2>/dev/null))" '! grep -q "^focus" "$S/aerospace"'
+    check "not listed: the AppleScript (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "not listed: the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\", \"trace\": \"dev_b-1764655200002\", \"host\": \"mac\"}" ]'
+    check "not listed: traced how=applescript (got: $(traced | grep " focus "))" '[ "$(traced | grep " focus ")" = "mac dev_b-1764655200002 jump focus how=applescript workspace=oncall rc=0" ]'
+
+    # when / then: listed, its focus fails
+    rm -f "$S/aerospace" "$S/osascript"
+    given_listed "40|🏢 dev_b · oncall"
+    echo "Can't find window with ID 40" > "$S/aerospace.err"
+    send_jump alias=dev_b workspace=oncall
+    check "can't focus: window 40 tried (got: $(grep "^focus" "$S/aerospace" 2>/dev/null))" 'grep -qxF "focus --window-id 40" "$S/aerospace"'
+    check "can't focus: the AppleScript (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "can't focus: the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\"}" ]'
+}
+
+# given_front <window id> <bundle id> <title> — the window AeroSpace has focused
+given_front() { printf '%s|%s|%s\n' "$1" "$2" "$3" > "$S/front"; }
+
+# given_place <json> — where the last jump left, as the jump handler records it
+given_place() {
+    mkdir -p "$S/remote/.cache/devbridge"
+    printf '%s\n' "$1" > "$S/remote/.cache/devbridge/jump-from.json"
+}
+
+# place — the place recorded, as compact JSON with sorted keys (empty without one)
+place() {
+    python3 -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1])), sort_keys=True, ensure_ascii=False))' \
+        "$S/remote/.cache/devbridge/jump-from.json" 2>/dev/null
+}
+
+GHOSTTY=com.mitchellh.ghostty
+
+scenario_jump_records_the_tab_it_leaves() {
+    echo "Scenario: before a jump to another tab, jump records the tab in front (its window, title, alias and workspace), for jump-back; no remote call"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_front 41 "$GHOSTTY" "🏢 dev_b · oncall"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_a workspace=main
+
+    # then
+    check "the place (got: $(place))" '[ "$(place)" = "{\"alias\": \"dev_b\", \"title\": \"🏢 dev_b · oncall\", \"window\": \"41\", \"workspace\": \"oncall\"}" ]'
+    check "no tmux-remote" '[ ! -e "$S/tmux-remote" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_jump_within_the_front_tab_records_the_pane_it_came_from() {
+    echo "Scenario: a jump to the workspace the front tab shows (agent-jump has already moved it): jump records from=<pane>, agent-jump's pane before its select; without from=, the last place stays"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_front 41 "$GHOSTTY" "🏢 dev_b · oncall"
+    given_place '{"window": "40", "title": "🏢 dev_a"}'
+    start_server remote "$REMOTE_PORT"
+
+    # when / then
+    send_jump alias=dev_b workspace=oncall
+    check "no from=: the last place stays (got: $(place))" '[ "$(place)" = "{\"title\": \"🏢 dev_a\", \"window\": \"40\"}" ]'
+    send_jump alias=dev_b workspace=oncall from=%5
+    check "from=%5: recorded (got: $(place))" '[ "$(place)" = "{\"alias\": \"dev_b\", \"pane\": \"%5\", \"title\": \"🏢 dev_b · oncall\", \"window\": \"41\", \"workspace\": \"oncall\"}" ]'
+}
+
+scenario_jump_from_the_laptop_tab_records_its_pane() {
+    echo "Scenario: a jump from the laptop's own tab (👻) records the laptop's alias and its tmux's active pane, read before any select"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_front 12 "$GHOSTTY" "👻"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b workspace=main
+
+    # then
+    check "the place (got: $(place))" '[ "$(place)" = "{\"alias\": \"mac\", \"pane\": \"%7\", \"title\": \"👻\", \"window\": \"12\"}" ]'
+}
+
+scenario_jump_finds_and_records_tabs_whose_titles_carry_marks() {
+    echo "Scenario: tab titles carrying the status bar's marks (needs input 🔴, unread 🟡, snoozed 💤, each with its count, 12-12 item 6): a listed tab is its title, or its title, a space and a mark (oncall's marks don't make it main's tab, nor does another suffix); the tab in front is read the same way for jump-back (a devserver's, the laptop's)"
+
+    # given: oncall's tab, with a mark, listed before main's; another suffix
+    given_sides
+    given_jump || return 0
+    given_listed "40|🏢 dev_b · oncall 🔴 2" "44|🏢 dev_b extra" "41|🏢 dev_b 🟡1 💤 1" "42|👻 🔴 1"
+    given_front 43 "$GHOSTTY" "🏢 dev_a · triage 🔸 3"
+    start_server remote "$REMOTE_PORT"
+
+    # when / then: main's tab
+    send_jump alias=dev_b workspace=main
+    check "main: window 41 focused (got: $(grep "^focus" "$S/aerospace" 2>/dev/null))" '[ "$(grep "^focus" "$S/aerospace")" = "focus --window-id 41" ]'
+    check "main: the answer, the tab's title (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b\"}" ]'
+    check "main: the tab in front, recorded as its tab (got: $(place))" \
+        '[ "$(place)" = "{\"alias\": \"dev_a\", \"title\": \"🏢 dev_a · triage 🔸 3\", \"window\": \"43\", \"workspace\": \"triage\"}" ]'
+
+    # when / then: oncall's tab
+    rm -f "$S/aerospace"
+    send_jump alias=dev_b workspace=oncall
+    check "oncall: window 40 focused (got: $(grep "^focus" "$S/aerospace" 2>/dev/null))" '[ "$(grep "^focus" "$S/aerospace")" = "focus --window-id 40" ]'
+
+    # when / then: from the laptop's tab, with a mark
+    rm -f "$S/aerospace"
+    given_front 42 "$GHOSTTY" "👻 🔴 1"
+    send_jump alias=dev_b workspace=oncall
+    check "from 👻: recorded as the laptop's tab, its pane (got: $(place))" \
+        '[ "$(place)" = "{\"alias\": \"mac\", \"pane\": \"%7\", \"title\": \"👻 🔴 1\", \"window\": \"42\"}" ]'
+
+    # when / then: only another suffix listed
+    rm -f "$S/aerospace" "$S/osascript"
+    given_listed "44|🏢 dev_b extra"
+    send_jump alias=dev_b workspace=main
+    check "another suffix isn't the tab: no aerospace focus, the AppleScript (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" \
+        '! grep -q "^focus" "$S/aerospace" && [ "$(cat "$S/osascript")" = "🏢 dev_b" ]'
+    check "the AppleScript takes the marks after the title (got: $(cat "$S/osascript-marks" 2>/dev/null))" \
+        '[ "$(cat "$S/osascript-marks")" = "🔴 🟡 🔸 💤" ]'
+    check "the AppleScript is devs's GHOSTTY_SELECT_TAB, the marks rule with it" \
+        'diff -q "$S/osascript-script" <(sed -n "/^GHOSTTY_SELECT_TAB = \"\"\"/,/^end run\"\"\"/p" "$BIN_DIR/../.local/bin/devs" | sed "1s/^GHOSTTY_SELECT_TAB = \"\"\"//; \$s/\"\"\"\$//") >/dev/null'
+}
+
+scenario_jump_from_another_app_records_its_window() {
+    echo "Scenario: a jump from another app's window (a browser) records the window, so jump-back returns to it"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_front 77 com.google.Chrome "Inbox"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b workspace=main
+
+    # then
+    check "the place (got: $(place))" '[ "$(place)" = "{\"title\": \"Inbox\", \"window\": \"77\"}" ]'
+}
+
+scenario_a_jump_that_fails_records_nothing() {
+    echo "Scenario: a jump that doesn't move (no tab for that workspace) leaves the last place as it was"
+
+    # given
+    given_sides
+    given_jump none || return 0
+    given_front 77 com.google.Chrome "Inbox"
+    given_place '{"window": "40", "title": "🏢 dev_a"}'
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b workspace=oncall
+
+    # then
+    check "the last place stays (got: $(place))" '[ "$(place)" = "{\"title\": \"🏢 dev_a\", \"window\": \"40\"}" ]'
+}
+
+scenario_jump_to_a_devserver_pane_focuses_its_tab_while_agent_jump_selects_it() {
+    echo "Scenario: a click's jump to a devserver's pane (alias=dev_b pane=%12 session=<id> read=1 workspace=oncall) starts tmux-remote --timeout 10 exec dev_b \"agent-jump --tmux-only --read --session <id> %12\" and, while it runs, brings the tab of oncall forward (Augustin: one round trip); answers focused with the title: exit 0, the Mac's tmux untouched"
+
+    # given: the select answers only once the tab has come forward
+    given_sides
+    given_jump || return 0
+    given_tmux_remote 0 "$SELECTED"
+    touch "$S/tmux-remote.waits"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b pane=%12 "session=$SESSION_ID" read=1 workspace=oncall
+
+    # then
+    check "tmux-remote ran agent-jump --tmux-only on dev_b (got: $(cat "$S/tmux-remote" 2>/dev/null))" \
+        'grep -qxF -- "--timeout 10 exec dev_b agent-jump --tmux-only --read --session $SESSION_ID %12" "$S/tmux-remote"'
+    check "the tab came forward while the select ran" '[ -e "$S/tmux-remote.saw-tab" ]'
+    check "the AppleScript, once (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "tmux-remote ran with ~/.local/bin and Homebrew first on PATH (got: $(cut -c1-80 "$S/tmux-remote-path" 2>/dev/null))" \
+        'grep -q "^$S/remote/.local/bin:/opt/homebrew/bin:/usr/local/bin:" "$S/tmux-remote-path"'
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\"}" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+    check "the Mac's tmux not called" '[ ! -e "$S/tmux" ]'
+}
+
+scenario_jump_to_a_devserver_pane_follows_a_session_that_moved() {
+    echo "Scenario: agent-jump --tmux-only answers another workspace than the ping's (the session moved): the tab of that one comes forward too, after the ping's, and the answer carries agent-jump's note; no workspace given (an older ping): only the tab of the one it answers; no --read nor --session when not given"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_tmux_remote 0 '{"workspace": "oncall", "window": "3", "pane": "%93", "from": null, "note": "the session moved from %12"}'
+    start_server remote "$REMOTE_PORT"
+
+    # when / then
+    send_jump alias=dev_b pane=%12 "session=$SESSION_ID" workspace=main
+    check "main's tab, then oncall's (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(paste -sd ";" "$S/osascript")" = "🏢 dev_b;🏢 dev_b · oncall" ]'
+    check "the answer, with the note (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\", \"note\": \"the session moved from %12\"}" ]'
+    rm -f "$S/osascript" "$S/tmux-remote"
+    send_jump alias=dev_b pane=%12
+    check "no workspace: oncall's tab alone (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "no session nor read (got: $(cat "$S/tmux-remote" 2>/dev/null))" 'grep -qxF -- "--timeout 10 exec dev_b agent-jump --tmux-only %12" "$S/tmux-remote"'
+}
+
+scenario_jump_to_a_devserver_pane_records_the_pane_agent_jump_left() {
+    echo "Scenario: a click's jump within the tab in front (the pane's workspace): the place is that tab with agent-jump --tmux-only's from, the pane before its select, for jump-back"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_tmux_remote 0 "$SELECTED"
+    given_front 41 "$GHOSTTY" "🏢 dev_b · oncall"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b pane=%12 "session=$SESSION_ID" workspace=oncall
+
+    # then
+    check "the place (got: $(place))" '[ "$(place)" = "{\"alias\": \"dev_b\", \"pane\": \"%9\", \"title\": \"🏢 dev_b · oncall\", \"window\": \"41\", \"workspace\": \"oncall\"}" ]'
+}
+
+scenario_jump_to_a_gone_devserver_pane_answers_no_pane() {
+    echo "Scenario: agent-jump --tmux-only finds no such pane, or the session gone (exit 2): jump answers no-pane with its line, exit 0; another failure (its host down, exit 5): jump fails with its line, exit 1"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_tmux_remote 2 "agent-jump: session $SESSION_ID is gone"
+    start_server remote "$REMOTE_PORT"
+
+    # when / then
+    send_jump alias=dev_b pane=%12 "session=$SESSION_ID" workspace=oncall
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"no-pane\", \"message\": \"agent-jump: session $SESSION_ID is gone\"}" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+    given_tmux_remote 5 "agent-jump: dev_b is down: prefix C reconnects"
+    send_jump alias=dev_b pane=%12 "session=$SESSION_ID" workspace=oncall
+    check "host down: exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    check "host down: its line (got: $OUT)" 'grep -qF "agent-jump: dev_b is down: prefix C reconnects" <<< "$OUT"'
+}
+
+# given_trace_switch <epoch> — the jump trace's switch in the sandbox HOME, on until then
+given_trace_switch() {
+    mkdir -p "$S/remote/.cache/agent-sessions"
+    echo "$1" > "$S/remote/.cache/agent-sessions/jump-trace-until"
+}
+
+# traced — the jump trace's lines, each without its date and epoch ("<host> <trace id> <tool>
+# <step> [k=v …]"); a line off the format: "BAD: <line>"
+traced() {
+    LC_ALL=C awk '{ if (match($0, /^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\] [0-9]+\.[0-9][0-9][0-9] /)) print substr($0, RLENGTH + 1); else print "BAD: " $0 }' \
+        "$S/remote/.cache/devbridge/jump-trace.log" 2>/dev/null
+}
+
+# steps [tool] — the traced steps (of that tool), in the order written, ; between them
+steps() { traced | awk -v tool="${1:-}" 'tool == "" || $3 == tool { print $4 }' | paste -sd ';' -; }
+
+scenario_jump_traces_each_step_under_the_request_s_trace() {
+    echo "Scenario: a jump with trace=<id> (the chain's first tool made it; Augustin, 2026-12-02: where a jump's time goes) writes each step to ~/.cache/devbridge/jump-trace.log as \"[<date> <time>] <epoch.ms> mac <id> jump <step> [k=v …]\", hands the id to agent-jump --tmux-only (JUMP_TRACE) and answers it, with its host"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_tmux_remote 0 "$SELECTED"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b pane=%12 "session=$SESSION_ID" workspace=oncall trace=dev_b-1764655200000
+
+    # then
+    check "the steps, in order (got: $(steps))" '[ "$(steps)" = "start;registry;select-start;front;focus;select;record;end" ]'
+    check "each line: its date, its epoch with ms, mac, the trace, jump (got: $(traced | grep -v " dev_b-1764655200000 jump " | head -1))" \
+        '! traced | grep -qv "^mac dev_b-1764655200000 jump "'
+    check "start names the jump (got: $(traced | head -1))" 'traced | grep -qxF "mac dev_b-1764655200000 jump start alias=dev_b pane=%12 workspace=oncall"'
+    check "select: the time waited, its exit code, how (no listener here: tmux-remote) (got: $(traced | grep " select " ))" 'traced | grep -qE "^mac dev_b-1764655200000 jump select waited=[0-9]+ rc=0 how=tmux-remote$"'
+    check "end: the result (got: $(traced | tail -1))" 'traced | tail -1 | grep -qxF "mac dev_b-1764655200000 jump end result=focused"'
+    check "agent-jump --tmux-only got the trace (got: $(cat "$S/tmux-remote" 2>/dev/null))" \
+        'grep -qxF -- "--timeout 10 exec dev_b JUMP_TRACE=dev_b-1764655200000 agent-jump --tmux-only --session $SESSION_ID %12" "$S/tmux-remote"'
+    check "the answer: the trace and its host (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\", \"trace\": \"dev_b-1764655200000\", \"host\": \"mac\"}" ]'
+}
+
+scenario_jump_traces_while_the_switch_is_on() {
+    echo "Scenario: no trace=: jump traces while ~/.cache/agent-sessions/jump-trace-until holds an epoch to come (agent-jump-trace on), under its own id, mac-<epoch ms>; no switch, or one gone by: nothing written"
+
+    # given
+    given_sides
+    given_jump || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when / then: no switch
+    send_jump alias=dev_b workspace=main
+    check "no switch: nothing traced" '[ ! -e "$S/remote/.cache/devbridge/jump-trace.log" ]'
+    check "no switch: a plain answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b\"}" ]'
+
+    # when / then: on
+    given_trace_switch $(( $(date +%s) + 3600 ))
+    send_jump alias=dev_b workspace=main
+    check "on: its own id (got: $(traced | head -1))" 'traced | head -1 | grep -qE "^mac mac-[0-9]{13} jump start alias=dev_b workspace=main$"'
+    check "on: the steps (got: $(steps))" '[ "$(steps)" = "start;front;focus;record;end" ]'
+    check "on: the answer carries it (got: $OUT)" 'grep -qE "\"trace\": \"mac-[0-9]{13}\", \"host\": \"mac\"}$" <<< "$OUT"'
+
+    # when / then: gone by
+    rm -f "$S/remote/.cache/devbridge/jump-trace.log"
+    given_trace_switch $(( $(date +%s) - 60 ))
+    send_jump alias=dev_b workspace=main
+    check "gone by: nothing traced" '[ ! -e "$S/remote/.cache/devbridge/jump-trace.log" ]'
+}
+
+scenario_jump_trace_sets_the_switch() {
+    echo "Scenario: the jump-trace handler (agent-jump-trace on/off) writes until=<epoch> to the switch and says until when; until=0 turns it off; an until that isn't a whole epoch: exit 1"
+
+    # given
+    given_sides
+    given_jump || return 0
+    cp "$BIN_DIR/../.config/devbridge/handlers/jump-trace" "$S/remote/.config/devbridge/handlers/"
+    start_server remote "$REMOTE_PORT"
+    local switch="$S/remote/.cache/agent-sessions/jump-trace-until"
+
+    # when / then
+    RC=0; OUT=$("$BIN_DIR/devbridge" send jump-trace until=2000000000 --port "$REMOTE_PORT" 2>&1) || RC=$?
+    check "on: the switch holds it (got: $(cat "$switch" 2>/dev/null))" '[ "$(cat "$switch")" = 2000000000 ]'
+    check "on: says until when (got: $OUT)" 'grep -qF "jump trace on until 2033-05-" <<< "$OUT"'
+    RC=0; OUT=$("$BIN_DIR/devbridge" send jump-trace until=0 --port "$REMOTE_PORT" 2>&1) || RC=$?
+    check "off (got: $OUT; $(cat "$switch" 2>/dev/null))" '[ "$(cat "$switch")" = 0 ] && grep -qF "jump trace off" <<< "$OUT"'
+    RC=0; OUT=$("$BIN_DIR/devbridge" send jump-trace until=soon --port "$REMOTE_PORT" 2>&1) || RC=$?
+    check "a bad until: exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    check "a bad until: the switch kept (got: $(cat "$switch" 2>/dev/null))" '[ "$(cat "$switch")" = 0 ]'
+}
+
+# send_jump_back [key=value]… — devbridge send jump-back to the remote side: its output in OUT, its
+# exit code in RC
+send_jump_back() {
+    RC=0
+    OUT=$("$BIN_DIR/devbridge" send jump-back "$@" --port "$REMOTE_PORT" 2>&1) || RC=$?
+}
+
+scenario_jump_back_with_no_jump_yet_answers_nothing() {
+    echo "Scenario: jump-back with no place recorded answers nothing, exit 0; nothing moves"
+
+    # given
+    given_sides
+    given_jump || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump_back
+
+    # then
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"nothing\", \"line\": \"no jump to go back from yet\"}" ]'
+    check "the AppleScript never ran" '[ ! -e "$S/osascript" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_jump_back_returns_to_a_tab_and_records_where_it_leaves() {
+    echo "Scenario: jump-back to a recorded tab: aerospace focus --window-id <its window> (no devs to start), answers jumped with its title; the tab it left becomes the place (a second press comes back)"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall", "alias": "dev_b", "workspace": "oncall"}'
+    given_front 40 "$GHOSTTY" "🏢 dev_a"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump_back
+
+    # then
+    check "aerospace focused window 41 (got: $(grep focus "$S/aerospace" 2>/dev/null))" 'grep -qxF "focus --window-id 41" "$S/aerospace"'
+    check "the AppleScript never ran" '[ ! -e "$S/osascript" ]'
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"jumped\", \"line\": \"🏢 dev_b · oncall\"}" ]'
+    check "the place: the tab it left (got: $(place))" '[ "$(place)" = "{\"alias\": \"dev_a\", \"title\": \"🏢 dev_a\", \"window\": \"40\", \"workspace\": \"main\"}" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_jump_back_to_a_tab_whose_window_is_gone_finds_it_by_its_title() {
+    echo "Scenario: jump-back to a recorded tab whose window is gone (the tab reopened since): found by its title"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall", "alias": "dev_b", "workspace": "oncall"}'
+    echo "Can't find window with ID 41" > "$S/aerospace.err"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump_back
+
+    # then
+    check "the AppleScript (got: $(cat "$S/osascript" 2>/dev/null))" 'grep -qxF "🏢 dev_b · oncall" "$S/osascript"'
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"jumped\", \"line\": \"🏢 dev_b · oncall\"}" ]'
+}
+
+scenario_jump_back_to_a_devserver_pane_answers_select() {
+    echo "Scenario: jump-back to a recorded devserver pane, from=dev_b:%9 (the pane the key leaves, agent-mac-jump's): its tab comes forward by its window, and the answer names the pane for the caller to select (one round trip: Augustin); no tmux-remote, no devs; the place: that tab with the pane the key left"
+
+    # given: back from %9 to %5, both in dev_b's oncall
+    given_sides
+    given_jump || return 0
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall", "alias": "dev_b", "workspace": "oncall", "pane": "%5"}'
+    given_front 41 "$GHOSTTY" "🏢 dev_b · oncall"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump_back from=dev_b:%9
+
+    # then
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"select\", \"alias\": \"dev_b\", \"pane\": \"%5\", \"line\": \"🏢 dev_b · oncall\"}" ]'
+    check "aerospace focused window 41 (got: $(grep focus "$S/aerospace" 2>/dev/null))" 'grep -qxF "focus --window-id 41" "$S/aerospace"'
+    check "no tmux-remote, no AppleScript" '[ ! -e "$S/tmux-remote" ] && [ ! -e "$S/osascript" ]'
+    check "the place: the pane it left (got: $(place))" '[ "$(place)" = "{\"alias\": \"dev_b\", \"pane\": \"%9\", \"title\": \"🏢 dev_b · oncall\", \"window\": \"41\", \"workspace\": \"oncall\"}" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_jump_back_traces_under_the_request_s_trace() {
+    echo "Scenario: jump-back with trace=<id> (agent-mac-jump's) traces its steps as jump-back, the from it got in start, the result in end"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall", "alias": "dev_b", "workspace": "oncall", "pane": "%5"}'
+    given_front 41 "$GHOSTTY" "🏢 dev_b · oncall"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump_back from=dev_b:%9 trace=dev_b-1764655200000
+
+    # then
+    check "the steps (got: $(steps jump-back))" '[ "$(steps jump-back)" = "start;registry;front;focus;record;end" ]'
+    check "start: the from (got: $(traced | head -1))" 'traced | head -1 | grep -qxF "mac dev_b-1764655200000 jump-back start from=dev_b:%9"'
+    check "focus: by the window (got: $(traced | grep " focus "))" 'traced | grep -qxF "mac dev_b-1764655200000 jump-back focus how=window window=41 rc=0"'
+    check "end: select (got: $(traced | tail -1))" 'traced | tail -1 | grep -qxF "mac dev_b-1764655200000 jump-back end result=select"'
+}
+
+scenario_jump_back_to_a_devserver_pane_from_another_tab_records_that_tab() {
+    echo "Scenario: jump-back to a devserver pane from another tab (dev_a's, from=dev_a:%3): the place is that tab alone (its active pane stays %3); the answer still names the pane; a from that isn't <alias>:%N: failed"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall", "alias": "dev_b", "workspace": "oncall", "pane": "%5"}'
+    given_front 40 "$GHOSTTY" "🏢 dev_a"
+    start_server remote "$REMOTE_PORT"
+
+    # when / then
+    send_jump_back from=dev_a:%3
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"select\", \"alias\": \"dev_b\", \"pane\": \"%5\", \"line\": \"🏢 dev_b · oncall\"}" ]'
+    check "the place: the tab it left (got: $(place))" '[ "$(place)" = "{\"alias\": \"dev_a\", \"title\": \"🏢 dev_a\", \"window\": \"40\", \"workspace\": \"main\"}" ]'
+    send_jump_back from=dev_a:3
+    check "a bad from: failed (got: $OUT)" '[ "$OUT" = "{\"result\": \"failed\", \"line\": \"bad '"'"'from'"'"' argument (<alias>:<pane>)\"}" ]'
+}
+
+scenario_jump_back_returns_to_a_mac_pane() {
+    echo "Scenario: jump-back to a recorded Mac pane: the Mac's tmux selects it, then its tab comes forward by its window"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_place '{"window": "12", "title": "👻", "alias": "mac", "pane": "%12"}'
+    given_front 40 "$GHOSTTY" "🏢 dev_a"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump_back
+
+    # then
+    check "tmux selected %12 (got: $(cat "$S/tmux" 2>/dev/null))" 'grep -qF "select-window -t %12 ; select-pane -t %12" "$S/tmux"'
+    check "aerospace focused window 12 (got: $(grep focus "$S/aerospace" 2>/dev/null))" 'grep -qxF "focus --window-id 12" "$S/aerospace"'
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"jumped\", \"line\": \"👻\"}" ]'
+}
+
+scenario_jump_back_returns_to_another_app_s_window() {
+    echo "Scenario: jump-back to a recorded window of another app: aerospace focus --window-id; a window that's gone: failed, the place kept"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_place '{"window": "77", "title": "Inbox"}'
+    given_front 40 "$GHOSTTY" "🏢 dev_a"
+    start_server remote "$REMOTE_PORT"
+
+    # when / then
+    send_jump_back
+    check "aerospace focused window 77 (got: $(grep focus "$S/aerospace" 2>/dev/null))" 'grep -qxF "focus --window-id 77" "$S/aerospace"'
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"jumped\", \"line\": \"Inbox\"}" ]'
+    given_place '{"window": "77", "title": "Inbox"}'
+    echo "Can't find window with ID 77" > "$S/aerospace.err"
+    send_jump_back
+    check "gone: the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"failed\", \"line\": \"Inbox: that window is gone\"}" ]'
+    check "gone: the place kept (got: $(place))" '[ "$(place)" = "{\"title\": \"Inbox\", \"window\": \"77\"}" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_jump_keeps_the_laptop_alias_until_servers_toml_changes() {
+    echo "Scenario: the laptop's alias (servers.toml's, through agent_sessions_common: an import, a jump's first step) is kept in ~/.cache/devbridge/laptop-alias under the file's stamp: the next jump doesn't import it; once servers.toml changes, it does again"
+
+    # given
+    given_sides
+    given_jump || return 0
+    start_server remote "$REMOTE_PORT"
+    send_jump alias=mac pane=%12
+    check "a first jump to a Mac pane (got: $OUT)" 'grep -qF "\"result\": \"focused\"" <<< "$OUT"'
+    check "the alias kept (got: $(cat "$S/remote/.cache/devbridge/laptop-alias" 2>/dev/null))" 'grep -q "	mac$" "$S/remote/.cache/devbridge/laptop-alias"'
+
+    # when: agent_sessions_common would fail its import
+    rm "$S/remote/.local/bin/agent_sessions_common.py" "$S/tmux"
+    echo 'raise SystemExit("agent_sessions_common imported")' > "$S/remote/.local/bin/agent_sessions_common.py"
+    send_jump alias=mac pane=%12
+
+    # then
+    check "kept: the Mac's pane selected all the same (got: $OUT)" 'grep -qF "select-pane -t %12" "$S/tmux" && grep -qF "\"result\": \"focused\"" <<< "$OUT"'
+
+    # when: servers.toml names another laptop
+    ln -sf "$HOME/.local/bin/agent_sessions_common.py" "$S/remote/.local/bin/agent_sessions_common.py"
+    perl -pi -e 's/servers\.mac/servers.lap/' "$S/remote/.config/agent-sessions/servers.toml"
+    rm "$S/tmux"
+    send_jump alias=lap pane=%12
+
+    # then
+    check "changed: lap is the laptop now (got: $OUT)" 'grep -qF "select-pane -t %12" "$S/tmux" && [ ! -e "$S/tmux-remote" ]'
+    check "changed: lap kept (got: $(cat "$S/remote/.cache/devbridge/laptop-alias" 2>/dev/null))" 'grep -q "	lap$" "$S/remote/.cache/devbridge/laptop-alias"'
+}
+
+# press_key — the jump back's Mac key as AeroSpace runs it (alt-shift-backspace: jump --back --key,
+# nothing on stdin, launchd's PATH, from /), with the jump handler's fakes and the fake
+# terminal-notifier (given_notifier first), and AGENT_JUMP_LINK_PORT when set: its output in OUT,
+# its exit code in RC
+press_key() {
+    local python
+    python=$(command -v python3)
+    rm -f "$S/notifier.args" "$S/notifier.msg"
+    RC=0
+    OUT=$(cd / && env -i HOME="$S/remote" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+        DEVBRIDGE_OSASCRIPT="$DEVBRIDGE_OSASCRIPT" DEVBRIDGE_TMUX="$DEVBRIDGE_TMUX" DEVBRIDGE_AEROSPACE="$DEVBRIDGE_AEROSPACE" \
+        DEVBRIDGE_TMUX_REMOTE="$DEVBRIDGE_TMUX_REMOTE" DEVBRIDGE_NOTIFIER="$S/fake-notifier" \
+        ${AGENT_JUMP_LINK_PORT:+AGENT_JUMP_LINK_PORT="$AGENT_JUMP_LINK_PORT"} \
+        "$python" "$S/remote/.config/devbridge/handlers/jump" --back --key < /dev/null 2>&1) || RC=$?
+}
+
+scenario_jump_back_key_returns_to_a_tab_and_records_where_it_leaves() {
+    echo "Scenario: the Mac's jump-back key (AeroSpace's alt-shift-backspace, Augustin 2026-12-03: no devserver hop) goes back to the recorded tab by its window and records the tab it leaves, the same history as prefix BSpace's; nothing shown: exit 0"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_notifier
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall", "alias": "dev_b", "workspace": "oncall"}'
+    given_front 40 "$GHOSTTY" "🏢 dev_a"
+
+    # when
+    press_key
+
+    # then
+    check "aerospace focused window 41 (got: $(grep focus "$S/aerospace" 2>/dev/null))" 'grep -qxF "focus --window-id 41" "$S/aerospace"'
+    check "the place: the tab it left (got: $(place))" '[ "$(place)" = "{\"alias\": \"dev_a\", \"title\": \"🏢 dev_a\", \"window\": \"40\", \"workspace\": \"main\"}" ]'
+    check "nothing shown" '[ ! -e "$S/notifier.args" ]'
+    check "exit 0 (got: $RC; $OUT)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_jump_back_key_selects_a_recorded_devserver_pane() {
+    echo "Scenario: the key, back to a recorded devserver pane: tmux-remote --server dev_b selects its window and the pane (agent-mac-jump's select, nobody to answer to) while the tab comes forward by its window"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_notifier
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall", "alias": "dev_b", "workspace": "oncall", "pane": "%5"}'
+    given_front 40 "$GHOSTTY" "🏢 dev_a"
+
+    # when
+    press_key
+
+    # then
+    check "tmux-remote's arguments (got: $(cat "$S/tmux-remote" 2>/dev/null))" 'grep -qxF -- "--server dev_b select-window -t %5 ; select-pane -t %5" "$S/tmux-remote"'
+    check "aerospace focused window 41 (got: $(grep focus "$S/aerospace" 2>/dev/null))" 'grep -qxF "focus --window-id 41" "$S/aerospace"'
+    check "the place: the tab it left (got: $(place))" '[ "$(place)" = "{\"alias\": \"dev_a\", \"title\": \"🏢 dev_a\", \"window\": \"40\", \"workspace\": \"main\"}" ]'
+    check "nothing shown" '[ ! -e "$S/notifier.args" ]'
+    check "exit 0 (got: $RC; $OUT)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_jump_back_key_says_why_it_did_not_go_back() {
+    echo "Scenario: the key has no tmux client to tell: nothing recorded yet, or the recorded devserver pane gone, shows a \"Jump back\" notification saying so"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_notifier
+    expect_args -title "Jump back"
+
+    # when / then: nothing recorded
+    press_key
+    check "nothing yet: a notification titled Jump back (got: $(paste -sd ' ' "$S/notifier.args" 2>/dev/null))" 'cmp -s "$S/expected.args" "$S/notifier.args"'
+    check "nothing yet: its message (got: $(cat "$S/notifier.msg" 2>/dev/null))" '[ "$(cat "$S/notifier.msg")" = "no jump to go back from yet" ]'
+
+    # when / then: the pane gone
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall", "alias": "dev_b", "workspace": "oncall", "pane": "%5"}'
+    given_tmux_remote 1 "can't find pane: %5"
+    press_key
+    check "gone: its message (got: $(cat "$S/notifier.msg" 2>/dev/null))" '[ "$(cat "$S/notifier.msg")" = "no pane %5 on dev_b" ]'
+}
+
+scenario_jump_back_key_traces_as_its_own_tool() {
+    echo "Scenario: while the switch is on, the key traces its steps as jump-back-key (to compare with prefix BSpace's jump-back): the select started before the front is read, waited for after the focus"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_notifier
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall", "alias": "dev_b", "workspace": "oncall", "pane": "%5"}'
+    given_front 40 "$GHOSTTY" "🏢 dev_a"
+    given_trace_switch $(( $(date +%s) + 3600 ))
+
+    # when
+    press_key
+
+    # then
+    check "the steps (got: $(steps jump-back-key))" '[ "$(steps jump-back-key)" = "start;registry;select-start;front;focus;select;record;end" ]'
+    check "its own id (got: $(traced | head -1))" 'traced | head -1 | grep -qE "^mac mac-[0-9]{13} jump-back-key start$"'
+    check "every line on the format" '! traced | grep -q "^BAD: "'
+}
+
+# The session in the notify and click scenarios: a UUID, as claude, muse and codex name theirs
+SESSION_ID=0b6f2c1e-5d4a-4c3b-9a21-7e8f90a1b2c3
+
+# given_notifier — a fake terminal-notifier: its last call's arguments, one per line, in
+# $S/notifier.args, every call's on a line of $S/notifier.calls; -list prints $S/notifier.list
+# (given_showing); else its stdin goes to $S/notifier.msg, and with $S/notifier.err: that on
+# stderr, exit 1
+given_notifier() {
+    printf '#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/notifier.args"\necho "$*" >> "%s/notifier.calls"\nif [ "$1" = -list ]; then cat "%s/notifier.list" 2>/dev/null; exit 0; fi\ncat > "%s/notifier.msg"\nif [ -f "%s/notifier.err" ]; then cat "%s/notifier.err" >&2; exit 1; fi\n' \
+        "$S" "$S" "$S" "$S" "$S" "$S" > "$S/fake-notifier"
+    chmod +x "$S/fake-notifier"
+    export DEVBRIDGE_NOTIFIER="$S/fake-notifier"
+}
+
+# given_showing <group>|<title>… — the notifications still showing, as terminal-notifier -list ALL
+# prints them (a header, then group, title, subtitle, message, delivery time, tab-separated)
+given_showing() {
+    local row
+    printf 'GroupID\tTitle\tSubtitle\tMessage\tDelivered At\n' > "$S/notifier.list"
+    for row in "$@"; do
+        printf '%s\t%s\t\tmessage\t2026-12-02 06:00:00 +0000\n' "${row%%|*}" "${row#*|}" >> "$S/notifier.list"
+    done
+}
+
+# expect_args <arg>… — the arguments terminal-notifier should get, one per line, in $S/expected.args
+expect_args() { printf '%s\n' "$@" > "$S/expected.args"; }
+
+# shell_words <word>… — the words as one shell command line, quoted where needed (shlex, as the handler)
+shell_words() { python3 -c 'import shlex, sys; print(shlex.join(sys.argv[1:]))' "$@"; }
+
+# given_notify — the notify, notify-remove and jump-ping handlers on the remote side, and the fake
+# terminal-notifier; fails on a host without them (Mac only)
+given_notify() {
+    local handlers="$BIN_DIR/../.config/devbridge/handlers"
+    if [ ! -x "$handlers/notify" ] || [ ! -x "$handlers/notify-remove" ] || [ ! -x "$handlers/jump-ping" ]; then
+        echo "  (no notify handlers on this host, Mac only: not checked)"
+        return 1
+    fi
+    mkdir -p "$S/remote/.config/devbridge/handlers"
+    cp "$handlers/notify" "$handlers/notify-remove" "$handlers/jump-ping" "$S/remote/.config/devbridge/handlers/"
+    given_notifier
+}
+
+# send_notify [key=value]… — devbridge send notify to the remote side, the last notification's
+# files removed first: its output in OUT, its exit code in RC
+send_notify() {
+    rm -f "$S/notifier.args" "$S/notifier.msg"
+    RC=0
+    OUT=$("$BIN_DIR/devbridge" send notify "$@" --port "$REMOTE_PORT" 2>&1) || RC=$?
+}
+
+scenario_notify_hands_the_text_to_terminal_notifier_as_it_is() {
+    echo "Scenario: notify gives terminal-notifier the title as an argument and the message on its stdin, as sent (quotes, a backslash, a leading - or [: no AppleScript string to break), no click without jump and session: exit 0"
+
+    # given
+    given_sides
+    given_notify || return 0
+    start_server remote "$REMOTE_PORT"
+    local message='- said "hi" [x] \ done'
+
+    # when
+    send_notify "title=🟢 dev_b 3.1 · notes" "message=$message"
+
+    # then
+    expect_args -title "🟢 dev_b 3.1 · notes"
+    check "the arguments: the title alone (got: $(paste -sd ' ' "$S/notifier.args" 2>/dev/null))" 'cmp -s "$S/expected.args" "$S/notifier.args"'
+    check "the message, as sent (got: $(cat "$S/notifier.msg" 2>/dev/null))" '[ "$(cat "$S/notifier.msg")" = "$message" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_notify_makes_a_session_s_ping_clickable() {
+    echo "Scenario: with jump=<alias>:<pane>, session=<id> and workspace=<its tmux session>, notify gives the ping a group of its own, <id>/<alias>:<pane>/<ms>/<workspace> (no ping replaces another: Augustin; the workspace's tab comes forward on a click, before the pane's host answers), -activate Ghostty (the keyboard goes to it, not to terminal-notifier) and -execute running ~/.bin/agent-jump-click with the jump, the session and the group: exit 0"
+
+    # given
+    given_sides
+    given_notify || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_notify title=t message=m jump=dev_b:%12 "session=$SESSION_ID" workspace=oncall
+
+    # then
+    local group
+    group=$(sed -n '/^-group$/{n;p;}' "$S/notifier.args" 2>/dev/null)
+    check "the group: <session>/<jump>/<ms>/<workspace> (got: $group)" 'grep -qE "^$SESSION_ID/dev_b:%12/[0-9]{13}/oncall$" <<< "$group"'
+    expect_args -title t -group "$group" -activate com.mitchellh.ghostty \
+        -execute "$(shell_words "$S/remote/.bin/agent-jump-click" dev_b:%12 "$SESSION_ID" "$group")"
+    check "the arguments (got: $(paste -sd ' ' "$S/notifier.args" 2>/dev/null))" 'cmp -s "$S/expected.args" "$S/notifier.args"'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_notify_leaves_out_a_workspace_devs_cannot_take() {
+    echo "Scenario: a workspace that would read as a flag, or with a space (devs's titles can't hold it), or none (an older agent-notify): the group without it, the click kept"
+
+    # given
+    given_sides
+    given_notify || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when / then
+    local workspace group
+    for workspace in "workspace=-x" "workspace=my ws" "title=t"; do
+        send_notify title=t message=m jump=dev_b:%12 "session=$SESSION_ID" "$workspace"
+        group=$(sed -n '/^-group$/{n;p;}' "$S/notifier.args" 2>/dev/null)
+        check "$workspace: <session>/<jump>/<ms> (got: $group)" 'grep -qE "^$SESSION_ID/dev_b:%12/[0-9]{13}$" <<< "$group"'
+    done
+}
+
+scenario_notify_drops_the_click_for_a_bad_jump_or_session() {
+    echo "Scenario: a jump that isn't <alias>:%N, a session with other characters than letters, digits, . _ -, or no session: the ping shows without a click (both would reach a shell command line): exit 0 each"
+
+    # given
+    given_sides
+    given_notify || return 0
+    start_server remote "$REMOTE_PORT"
+    expect_args -title t
+
+    # when / then
+    send_notify title=t message=m 'jump=dev_b:%12; id' "session=$SESSION_ID"
+    check "a command after the jump: shown, no click (got: $(paste -sd ' ' "$S/notifier.args" 2>/dev/null))" 'cmp -s "$S/expected.args" "$S/notifier.args"'
+    check "a command after the jump: exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+    send_notify title=t message=m jump=dev_b:12 "session=$SESSION_ID"
+    check "a pane without %: shown, no click (got: $(paste -sd ' ' "$S/notifier.args" 2>/dev/null))" 'cmp -s "$S/expected.args" "$S/notifier.args"'
+    send_notify title=t message=m jump=dev_b:%12 'session=x$(id)'
+    check "a session with a command in it: shown, no click (got: $(paste -sd ' ' "$S/notifier.args" 2>/dev/null))" 'cmp -s "$S/expected.args" "$S/notifier.args"'
+    send_notify title=t message=m jump=dev_b:%12
+    check "no session: shown, no click (got: $(paste -sd ' ' "$S/notifier.args" 2>/dev/null))" 'cmp -s "$S/expected.args" "$S/notifier.args"'
+    check "no session: exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_notify_fails_when_terminal_notifier_fails() {
+    echo "Scenario: terminal-notifier fails (notifications refused): notify fails with its line, and devbridge send says so: exit 1"
+
+    # given
+    given_sides
+    given_notify || return 0
+    echo "Could not request notification permission: Notifications are not allowed for this application" > "$S/notifier.err"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_notify title=t message=m
+
+    # then
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    check "says why (got: $OUT)" 'grep -qF "Notifications are not allowed for this application" <<< "$OUT"'
+}
+
+# send_notify_remove [key=value]… — devbridge send notify-remove to the remote side, the last
+# notification's files removed first: its output in OUT, its exit code in RC
+send_notify_remove() {
+    rm -f "$S/notifier.args" "$S/notifier.msg"
+    RC=0
+    OUT=$("$BIN_DIR/devbridge" send notify-remove "$@" --port "$REMOTE_PORT" 2>&1) || RC=$?
+}
+
+scenario_notify_remove_takes_a_session_s_pings_away() {
+    echo "Scenario: notify-remove session=<id> (swarm-close, closing a worker) lists the notifications showing and removes each of that session's (groups <id>/…, or <id> alone from before), not another session's, with nothing on terminal-notifier's stdin: exit 0"
+
+    # given: two of its pings, one from before per-ping groups, and another session's
+    given_sides
+    given_notify || return 0
+    given_showing "$SESSION_ID/dev_b:%12/1764655200000|a" "$SESSION_ID|before" \
+        "ffffffff-0000-4000-8000-000000000000/dev_b:%13/1764655200100|other" "$SESSION_ID/dev_b:%12/1764655200200|b"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_notify_remove "session=$SESSION_ID"
+
+    # then
+    printf '%s\n' "-list ALL" "-remove $SESSION_ID/dev_b:%12/1764655200000" "-remove $SESSION_ID" \
+        "-remove $SESSION_ID/dev_b:%12/1764655200200" > "$S/expected.calls"
+    check "listed, then removed its three (got: $(paste -sd ';' "$S/notifier.calls" 2>/dev/null))" 'cmp -s "$S/expected.calls" "$S/notifier.calls"'
+    check "nothing on its stdin (got: $(cat "$S/notifier.msg" 2>/dev/null))" '[ ! -s "$S/notifier.msg" ]'
+    check "exit 0 (got: $RC; $OUT)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_notify_remove_of_a_session_without_pings_does_nothing() {
+    echo "Scenario: notify-remove for a session with nothing showing (a quiet worker's close) removes nothing: exit 0"
+
+    # given
+    given_sides
+    given_notify || return 0
+    given_showing "ffffffff-0000-4000-8000-000000000000/dev_b:%13/1764655200100|other"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_notify_remove "session=$SESSION_ID"
+
+    # then
+    check "listed only (got: $(paste -sd ';' "$S/notifier.calls" 2>/dev/null))" '[ "$(cat "$S/notifier.calls")" = "-list ALL" ]'
+    check "exit 0 (got: $RC; $OUT)" '[ "$RC" -eq 0 ]'
+}
+
+# given_jump_click — a fake agent-jump-click for jump-ping: its arguments in $S/jump-click, its
+# JUMP_TRACE in $S/jump-click.trace
+given_jump_click() {
+    printf '#!/bin/sh\necho "${JUMP_TRACE:-}" > "%s/jump-click.trace"\necho "$@" > "%s/jump-click"\n' "$S" "$S" > "$S/fake-jump-click"
+    chmod +x "$S/fake-jump-click"
+    export DEVBRIDGE_JUMP_CLICK="$S/fake-jump-click"
+}
+
+# send_jump_ping — devbridge send jump-ping to the remote side: its output in OUT, its exit code in RC
+send_jump_ping() {
+    RC=0
+    OUT=$("$BIN_DIR/devbridge" send jump-ping --port "$REMOTE_PORT" 2>&1) || RC=$?
+}
+
+scenario_jump_ping_clicks_the_newest_ping_still_showing() {
+    echo "Scenario: jump-ping (a key, no mouse) takes the newest ping still showing (its group's time) and starts what its click runs, agent-jump-click <jump> <session> <group>, without waiting (agent-jump calls back into this server); answers jumped with its title: exit 0"
+
+    # given: an older ping, the newest, one from before per-ping groups and another app's
+    given_sides
+    given_notify || return 0
+    given_jump_click
+    given_showing "$SESSION_ID/dev_b:%12/1764655200000|older" \
+        "ffffffff-0000-4000-8000-000000000000/dev_a:%4/1764655200200/main|dev_a main:2.0 · nvim" \
+        "$SESSION_ID|before" "|Remove test"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump_ping
+
+    # then
+    wait_for '[ -s "$S/jump-click" ]' || true
+    check "agent-jump-click got the newest's jump, session and group (got: $(cat "$S/jump-click" 2>/dev/null))" \
+        'grep -qxF "dev_a:%4 ffffffff-0000-4000-8000-000000000000 ffffffff-0000-4000-8000-000000000000/dev_a:%4/1764655200200/main" "$S/jump-click"'
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"jumped\", \"line\": \"dev_a main:2.0 · nvim\"}" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_jump_ping_hands_its_trace_to_the_click() {
+    echo "Scenario: jump-ping with trace=<id> (agent-mac-jump's) starts the click with JUMP_TRACE=<id>, so the click and the jump handler trace under it; without one, none"
+
+    # given
+    given_sides
+    given_notify || return 0
+    given_jump_click
+    given_showing "$SESSION_ID/dev_b:%12/1764655200000/oncall|newest"
+    start_server remote "$REMOTE_PORT"
+
+    # when / then
+    "$BIN_DIR/devbridge" send jump-ping trace=dev_b-1764655200000 --port "$REMOTE_PORT" >/dev/null 2>&1 || true
+    wait_for '[ -s "$S/jump-click" ]' || true
+    check "the click got the trace (got: $(cat "$S/jump-click.trace" 2>/dev/null))" '[ "$(cat "$S/jump-click.trace")" = dev_b-1764655200000 ]'
+    rm -f "$S/jump-click" "$S/jump-click.trace"
+    send_jump_ping
+    wait_for '[ -s "$S/jump-click" ]' || true
+    check "no trace: none (got: $(cat "$S/jump-click.trace" 2>/dev/null))" '[ -e "$S/jump-click.trace" ] && [ -z "$(cat "$S/jump-click.trace")" ]'
+}
+
+scenario_jump_ping_with_no_ping_showing_answers_nothing() {
+    echo "Scenario: jump-ping with no clickable ping showing (none, or only older ones without a jump in their group) answers nothing, exit 0; agent-jump-click never runs"
+
+    # given
+    given_sides
+    given_notify || return 0
+    given_jump_click
+    given_showing "$SESSION_ID|before" "|Remove test"
+    start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump_ping
+
+    # then
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"nothing\", \"line\": \"no ping showing\"}" ]'
+    check "agent-jump-click never ran" '[ ! -e "$S/jump-click" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_notify_remove_refuses_a_bad_session() {
+    echo "Scenario: notify-remove with a session off the pattern, or none: exit 1, terminal-notifier never runs"
+
+    # given
+    given_sides
+    given_notify || return 0
+    start_server remote "$REMOTE_PORT"
+
+    # when / then
+    send_notify_remove 'session=x$(id)'
+    check "a command in the session: exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    send_notify_remove
+    check "no session: exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    check "says so (got: $OUT)" 'grep -qF "Missing or bad '"'"'session'"'"' argument" <<< "$OUT"'
+    check "terminal-notifier never ran" '[ ! -e "$S/notifier.args" ]'
+}
+
+# given_click [tmux-remote's exit code] [its lines] — agent-jump-click with the servers
+# (given_servers), a fake tmux-remote (given_tmux_remote) and the fake terminal-notifier; the jump
+# handler's fakes come from given_jump, first. Fails on a host without agent-jump-click or
+# agent_sessions_common.py (Mac only)
+given_click() {
+    if [ ! -x "$BIN_DIR/agent-jump-click" ] || [ ! -f "$HOME/.local/bin/agent_sessions_common.py" ]; then
+        echo "  (no agent-jump-click or agent_sessions_common.py on this host, Mac only: not checked)"
+        return 1
+    fi
+    given_servers
+    given_tmux_remote "${1:-0}" "${2:-}"
+    given_notifier
+}
+
+# run_click <arg>… — agent-jump-click as a click runs it (launchd's PATH, from /, nothing else in
+# its environment but HOME, the fakes, AGENT_JUMP_LINK_PORT when set and AGENT_JUMP_WARM_PORT: 0,
+# no warm jump handler, unless a scenario names its port), the last notification's files removed
+# first: its output in OUT, its exit code in RC
+run_click() {
+    rm -f "$S/notifier.args" "$S/notifier.msg"
+    RC=0
+    OUT=$(cd / && env -i HOME="$S/remote" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+        DEVBRIDGE_TMUX_REMOTE="$S/fake-tmux-remote" DEVBRIDGE_NOTIFIER="$S/fake-notifier" \
+        DEVBRIDGE_JUMP_HANDLER="$S/remote/.config/devbridge/handlers/jump" \
+        ${DEVBRIDGE_OSASCRIPT:+DEVBRIDGE_OSASCRIPT="$DEVBRIDGE_OSASCRIPT"} ${DEVBRIDGE_TMUX:+DEVBRIDGE_TMUX="$DEVBRIDGE_TMUX"} \
+        ${DEVBRIDGE_AEROSPACE:+DEVBRIDGE_AEROSPACE="$DEVBRIDGE_AEROSPACE"} ${JUMP_TRACE:+JUMP_TRACE="$JUMP_TRACE"} \
+        ${AGENT_JUMP_LINK_PORT:+AGENT_JUMP_LINK_PORT="$AGENT_JUMP_LINK_PORT"} AGENT_JUMP_WARM_PORT="${AGENT_JUMP_WARM_PORT:-0}" \
+        "$BIN_DIR/agent-jump-click" "$@" 2>&1) || RC=$?
+}
+
+scenario_click_jumps_to_a_devserver_session_through_the_jump_handler() {
+    echo "Scenario: a click on a dev_b session's ping (its group ending in the workspace, oncall) gives the jump handler the pane, the session, read and the workspace: the tab of oncall comes forward while tmux-remote exec dev_b \"agent-jump --tmux-only --read --session <id> %12\" selects the pane (--read: marked read there once it lands, Augustin 2026-12-02); nothing shown, the click logged: exit 0"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_click 0 "$SELECTED" || return 0
+    local group="$SESSION_ID/dev_b:%12/1764655200000/oncall"
+
+    # when
+    run_click dev_b:%12 "$SESSION_ID" "$group"
+
+    # then
+    check "tmux-remote's arguments (got: $(cat "$S/tmux-remote" 2>/dev/null))" 'grep -qxF -- "--timeout 10 exec dev_b agent-jump --tmux-only --read --session $SESSION_ID %12" "$S/tmux-remote"'
+    check "the tab of the ping's workspace (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "~/.local/bin and Homebrew first on PATH (got: $(cut -c1-80 "$S/tmux-remote-path" 2>/dev/null))" \
+        'grep -q "^$S/remote/.local/bin:/opt/homebrew/bin:/usr/local/bin:" "$S/tmux-remote-path"'
+    check "nothing shown, the ping removed (got: $(paste -sd ';' "$S/notifier.calls" 2>/dev/null))" '[ "$(cat "$S/notifier.calls")" = "-remove $group" ]'
+    check "the click logged (got: $(cat "$S/remote/.cache/devbridge/agent-jump-click.log" 2>/dev/null))" 'grep -qF "dev_b:%12: jumped" "$S/remote/.cache/devbridge/agent-jump-click.log"'
+    check "exit 0 (got: $RC; $OUT)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_click_shows_why_a_devserver_jump_failed() {
+    echo "Scenario: agent-jump --tmux-only fails there (its session gone, exit 2): a \"Jump failed\" notification with the last line it printed, logged too: exit 1"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_click 2 "$(printf 'a warning first\nagent-jump: session %s is gone' "$SESSION_ID")" || return 0
+
+    # when
+    run_click dev_b:%12 "$SESSION_ID"
+
+    # then
+    expect_args -title "Jump failed"
+    check "a notification titled Jump failed (got: $(paste -sd ' ' "$S/notifier.args" 2>/dev/null))" 'cmp -s "$S/expected.args" "$S/notifier.args"'
+    check "its message: the last line (got: $(cat "$S/notifier.msg" 2>/dev/null))" '[ "$(cat "$S/notifier.msg")" = "agent-jump: session $SESSION_ID is gone" ]'
+    check "logged (got: $(cat "$S/remote/.cache/devbridge/agent-jump-click.log" 2>/dev/null))" 'grep -qF "dev_b:%12: agent-jump: session $SESSION_ID is gone" "$S/remote/.cache/devbridge/agent-jump-click.log"'
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+}
+
+scenario_click_takes_its_ping_away_once_it_has_jumped() {
+    echo "Scenario: a click with the ping's group removes that notification once the jump is done (Augustin: the ping should close on click; first, it held the jump ~90 ms), a failed jump's too; an older ping's click, without a group, removes nothing"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_click 0 "$SELECTED" || return 0
+    local group="$SESSION_ID/dev_b:%12/1764655200000"
+
+    # when
+    run_click dev_b:%12 "$SESSION_ID" "$group"
+
+    # then
+    check "terminal-notifier -remove <group> (got: $(cat "$S/notifier.calls" 2>/dev/null))" '[ "$(cat "$S/notifier.calls")" = "-remove $group" ]'
+    check "after the tab came forward" '[ -e "$S/osascript" ] && [ "$S/osascript" -ot "$S/notifier.calls" ]'
+    check "exit 0 (got: $RC; $OUT)" '[ "$RC" -eq 0 ]'
+
+    # when / then: a failed jump
+    rm -f "$S/notifier.calls"
+    given_tmux_remote 2 "agent-jump: no pane %12 on dev_b"
+    run_click dev_b:%12 "$SESSION_ID" "$group"
+    check "failed: its ping removed too (got: $(paste -sd ';' "$S/notifier.calls" 2>/dev/null))" 'grep -qxF -- "-remove $group" "$S/notifier.calls"'
+
+    # when / then: no group
+    rm -f "$S/notifier.calls"
+    given_tmux_remote 0 "$SELECTED"
+    run_click dev_b:%12 "$SESSION_ID"
+    check "no group: nothing removed" '[ ! -e "$S/notifier.calls" ]'
+}
+
+scenario_click_says_why_it_landed_elsewhere() {
+    echo "Scenario: agent-jump --tmux-only lands on a closed worker's window (its note: \"<name> was closed: its window\"): a \"Jumped elsewhere\" notification says why; a session that only moved needs none: exit 0"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_click 0 '{"workspace": "triage", "window": "4", "pane": "%470", "from": null, "note": "parser-fix1 was closed: its window"}' || return 0
+
+    # when
+    run_click dev_a:%523 "$SESSION_ID"
+
+    # then
+    expect_args -title "Jumped elsewhere"
+    check "a notification titled Jumped elsewhere (got: $(paste -sd ' ' "$S/notifier.args" 2>/dev/null))" 'cmp -s "$S/expected.args" "$S/notifier.args"'
+    check "its message: why (got: $(cat "$S/notifier.msg" 2>/dev/null))" '[ "$(cat "$S/notifier.msg")" = "parser-fix1 was closed: its window" ]'
+    check "exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+
+    # when / then: a session that moved is still the one clicked
+    given_tmux_remote 0 '{"workspace": "oncall", "window": "3", "pane": "%93", "from": "%90", "note": "the session moved from %90"}'
+    run_click dev_b:%90 "$SESSION_ID"
+    check "moved: nothing shown" '[ ! -e "$S/notifier.args" ]'
+}
+
+scenario_click_traces_under_the_jump_handler_s_id() {
+    echo "Scenario: while the switch is on, a click traces its start, the jump handler's answer, the ping's removal and its end under the id and host the handler answered (one id for both); with a chain's id (JUMP_TRACE, from jump-ping), under that one, the switch off"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_click 0 "$SELECTED" || return 0
+    given_trace_switch $(( $(date +%s) + 3600 ))
+
+    # when
+    run_click dev_b:%12 "$SESSION_ID" "$SESSION_ID/dev_b:%12/1764655200000/oncall"
+
+    # then
+    check "the click's steps (got: $(steps agent-jump-click))" '[ "$(steps agent-jump-click)" = "start;answered;notifier-remove;end" ]'
+    check "one id for the click and the handler (got: $(traced | cut -d" " -f2 | sort -u | paste -sd " " -))" '[ "$(traced | cut -d" " -f2 | sort -u | wc -l | tr -d " ")" = 1 ]'
+    check "start names the target (got: $(traced | grep " agent-jump-click start"))" 'traced | grep -qE "^mac mac-[0-9]{13} agent-jump-click start target=dev_b:%12 workspace=oncall$"'
+    check "end: exit 0 (got: $(traced | tail -1))" 'traced | tail -1 | grep -qE "^mac mac-[0-9]{13} agent-jump-click end rc=0$"'
+    check "every line on the format" '! traced | grep -q "^BAD: "'
+
+    # when / then: a chain's id, the switch off
+    rm -f "$S/remote/.cache/devbridge/jump-trace.log" "$S/tmux-remote"
+    given_trace_switch 0
+    JUMP_TRACE=dev_a-1764655200000 run_click dev_b:%12 "$SESSION_ID"
+    check "a chain's id: both under it (got: $(traced | cut -d" " -f2 | sort -u | paste -sd " " -))" '[ "$(traced | cut -d" " -f2 | sort -u)" = dev_a-1764655200000 ]'
+    check "a chain's id: handed to agent-jump --tmux-only (got: $(cat "$S/tmux-remote" 2>/dev/null))" 'grep -qF "JUMP_TRACE=dev_a-1764655200000 agent-jump --tmux-only" "$S/tmux-remote"'
+}
+
+# given_recording_tools — first on the click's PATH ($S/remote/.local/bin): a python3 that logs its
+# arguments to $S/python3.calls, then runs Homebrew's, and an lsappinfo that logs to
+# $S/lsappinfo.saw whether the ping was already removed (removed / not yet), then runs macOS's
+given_recording_tools() {
+    printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/python3.calls"\nexec /opt/homebrew/bin/python3 "$@"\n' "$S" > "$S/remote/.local/bin/python3"
+    printf '#!/bin/sh\nif grep -q -- "^-remove " "%s/notifier.calls" 2>/dev/null; then echo removed; else echo "not yet"; fi >> "%s/lsappinfo.saw"\nexec /usr/bin/lsappinfo "$@"\n' "$S" "$S" > "$S/remote/.local/bin/lsappinfo"
+    chmod +x "$S/remote/.local/bin/python3" "$S/remote/.local/bin/lsappinfo"
+}
+
+scenario_click_reads_the_jump_handler_s_answer_without_python() {
+    echo "Scenario: a click whose jump landed (focused, no note) reads the jump handler's answer in bash: no python started after the jump (12-12: 2 of them, 5 traced, held the ping's removal ~1.1 s median after the jump), the trace's lines as before; a failure's message and a closed worker's note still shown (scenario_click_says_why_it_landed_elsewhere, scenario_click_shows_why_a_devserver_jump_failed)"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_click 0 "$SELECTED" || return 0
+    given_recording_tools
+    local group="$SESSION_ID/dev_b:%12/1764655200000/oncall"
+
+    # when
+    JUMP_TRACE=click-1 run_click dev_b:%12 "$SESSION_ID" "$group"
+
+    # then
+    check "jumped, the ping removed, exit 0 (got: $RC; $(cat "$S/notifier.calls" 2>/dev/null))" '[ "$RC" -eq 0 ] && [ "$(cat "$S/notifier.calls")" = "-remove $group" ]'
+    check "no python after the jump (got: $(grep -c "^-c " "$S/python3.calls" 2>/dev/null))" '! grep -q "^-c " "$S/python3.calls"'
+    check "the click's trace as before (got: $(steps agent-jump-click))" '[ "$(steps agent-jump-click)" = "start;answered;notifier-remove;end" ]'
+    check "under the handler's id and host (got: $(traced | grep " answered "))" 'traced | grep -qxF "mac click-1 agent-jump-click answered result=focused"'
+}
+
+scenario_click_removes_its_ping_before_it_logs_the_app_in_front() {
+    echo "Scenario: a click whose jump landed removes its ping first, then logs the app in front (lsappinfo, the 12-02 focus check: two programs that held the removal)"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_click 0 "$SELECTED" || return 0
+    given_recording_tools
+    local group="$SESSION_ID/dev_b:%12/1764655200000/oncall"
+
+    # when
+    run_click dev_b:%12 "$SESSION_ID" "$group"
+
+    # then
+    check "the ping removed before the first lsappinfo (got: $(head -1 "$S/lsappinfo.saw" 2>/dev/null))" '[ "$(head -1 "$S/lsappinfo.saw")" = removed ]'
+    check "the app in front still logged (got: $(grep jumped "$S/remote/.cache/devbridge/agent-jump-click.log"))" 'grep -qF "dev_b:%12: jumped (front: " "$S/remote/.cache/devbridge/agent-jump-click.log"'
+}
+
+scenario_click_jumps_to_a_mac_session_through_the_jump_handler() {
+    echo "Scenario: a click on one of the Mac's own sessions (the laptop's alias: mac:%12) gives {alias, pane} to the Mac's jump handler: its tmux selects the pane, the laptop's tab comes forward; no tmux-remote, nothing shown: exit 0"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_click 0 || return 0
+
+    # when
+    run_click mac:%12 "$SESSION_ID"
+
+    # then
+    check "the Mac's tmux selected the pane (got: $(cat "$S/tmux" 2>/dev/null))" \
+        'grep -qxF "select-window -t %12 ; select-pane -t %12 ; display-message -p -t %12 #{window_index}" "$S/tmux"'
+    check "the AppleScript asked for the laptop's tab (got: $(cat "$S/osascript" 2>/dev/null))" 'grep -qxF "👻" "$S/osascript"'
+    check "no tmux-remote" '[ ! -e "$S/tmux-remote" ]'
+    check "nothing shown" '[ ! -e "$S/notifier.args" ]'
+    check "exit 0 (got: $RC; $OUT)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_click_takes_no_session_for_the_switcher() {
+    echo "Scenario: a click with no session (agent-switch's Enter, 12-12 item 1: the Mac's panes have none): a Mac pane jumps as with one; a devserver pane is selected by its pane alone (agent-jump --tmux-only without --session): exit 0 each"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_click 0 || return 0
+
+    # when / then: a Mac pane
+    run_click mac:%12
+    check "mac: the Mac's tmux selected the pane (got: $(cat "$S/tmux" 2>/dev/null))" \
+        'grep -qxF "select-window -t %12 ; select-pane -t %12 ; display-message -p -t %12 #{window_index}" "$S/tmux"'
+    check "mac: exit 0, nothing shown (got: $RC; $OUT)" '[ "$RC" -eq 0 ] && [ ! -e "$S/notifier.args" ]'
+
+    # when / then: a devserver pane
+    given_tmux_remote 0 "$SELECTED"
+    run_click dev_b:%12
+    check "dev_b: agent-jump --tmux-only by the pane alone (got: $(cat "$S/tmux-remote" 2>/dev/null))" \
+        'grep -qxF -- "--timeout 10 exec dev_b agent-jump --tmux-only --read %12" "$S/tmux-remote"'
+    check "dev_b: exit 0 (got: $RC; $OUT)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_click_says_a_mac_pane_is_gone() {
+    echo "Scenario: the Mac's pane is gone (the jump handler answers no-pane): a \"Jump failed\" notification, no pane %12 on mac: exit 1"
+
+    # given
+    given_sides
+    given_jump || return 0
+    echo "can't find pane: %12" > "$S/tmux.err"
+    given_click 0 || return 0
+
+    # when
+    run_click mac:%12 "$SESSION_ID"
+
+    # then
+    check "the message (got: $(cat "$S/notifier.msg" 2>/dev/null))" '[ "$(cat "$S/notifier.msg")" = "no pane %12 on mac" ]'
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+}
+
+scenario_click_says_the_mac_has_no_tab_for_it() {
+    echo "Scenario: no 👻 tab (the jump handler answers no-tab): a \"Jump failed\" notification with the handler's message: exit 1"
+
+    # given
+    given_sides
+    given_jump none || return 0
+    given_click 0 || return 0
+
+    # when
+    run_click mac:%12 "$SESSION_ID"
+
+    # then
+    check "the message (got: $(cat "$S/notifier.msg" 2>/dev/null))" '[ "$(cat "$S/notifier.msg")" = "no tab \"👻\" on the laptop: a new Ghostty window opens it" ]'
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+}
+
+scenario_click_shows_why_the_jump_handler_failed() {
+    echo "Scenario: the jump handler fails (Ghostty's AppleScript does): a \"Jump failed\" notification with its line: exit 1"
+
+    # given
+    given_sides
+    given_jump fail "execution error: Ghostty got an error: Connection is invalid. (-609)" || return 0
+    given_click 0 || return 0
+
+    # when
+    run_click mac:%12 "$SESSION_ID"
+
+    # then
+    check "the message (got: $(cat "$S/notifier.msg" 2>/dev/null))" '[ "$(cat "$S/notifier.msg")" = "osascript: execution error: Ghostty got an error: Connection is invalid. (-609)" ]'
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+}
+
+scenario_click_refuses_bad_arguments() {
+    echo "Scenario: a target that isn't <alias>:%N, a session with other characters, or no target: a \"Jump failed\" notification says so, exit 2 each; nothing runs"
+
+    # given
+    given_sides
+    given_click 0 || return 0
+    expect_args -title "Jump failed"
+
+    # when / then
+    run_click 'dev_b:%12;id' "$SESSION_ID"
+    check "a command after the target: exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    check "a command after the target: shown (got: $(cat "$S/notifier.msg" 2>/dev/null))" 'cmp -s "$S/expected.args" "$S/notifier.args" && grep -qF "bad arguments" "$S/notifier.msg"'
+    run_click dev_b:%12 'x$(id)'
+    check "a command in the session: exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    run_click
+    check "no target: exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    check "no target: shown (got: $(cat "$S/notifier.msg" 2>/dev/null))" 'grep -qF "bad arguments" "$S/notifier.msg"'
+    run_click dev_b:%12 "$SESSION_ID" 'x;id'
+    check "a command in the group: exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    run_click dev_b:%12 "$SESSION_ID" "$SESSION_ID/dev_b:%12/1764655200000/-x"
+    check "a flag for a workspace: exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    check "tmux-remote never ran" '[ ! -e "$S/tmux-remote" ]'
+}
+
+LINK_TOKEN=s3cret-Token_1
+
+# given_link [tmux-remote's exit code] [its lines] — agent-jump-link on a free port (LINK_PORT)
+# with the sandbox HOME ($S/remote): the servers (given_servers), a jump-link template whose t= is
+# LINK_TOKEN, a fake tmux-remote (given_tmux_remote) and the fake terminal-notifier; the jump
+# handler's fakes come from given_jump, first. Fails on a host without agent-jump-link or
+# agent_sessions_common.py (Mac only)
+given_link() {
+    if [ ! -x "$BIN_DIR/agent-jump-link" ] || [ ! -f "$HOME/.local/bin/agent_sessions_common.py" ]; then
+        echo "  (no agent-jump-link or agent_sessions_common.py on this host, Mac only: not checked)"
+        return 1
+    fi
+    given_servers
+    given_tmux_remote "${1:-0}" "${2:-}"
+    given_notifier
+    echo "http://127.0.0.1:19997/jump?alias={alias}&pane={pane}&session={session}&t=$LINK_TOKEN" \
+        > "$S/remote/.config/agent-sessions/jump-link"
+
+    LINK_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    HOME="$S/remote" AGENT_JUMP_LINK_PORT=$LINK_PORT DEVBRIDGE_JUMP_HANDLER="$S/remote/.config/devbridge/handlers/jump" \
+        "$BIN_DIR/agent-jump-link" >> "$S/link.out" 2>&1 &
+    PIDS+=($!)
+    wait_for "curl -s -o /dev/null http://127.0.0.1:$LINK_PORT/" || fail "agent-jump-link answers on :$LINK_PORT"
+}
+
+# get_link <path and query> — a GET to agent-jump-link: the status in RC, the page in OUT
+get_link() {
+    rm -f "$S/notifier.args" "$S/notifier.msg"
+    RC=$(curl -s -o "$S/page" -w '%{http_code}' "http://127.0.0.1:$LINK_PORT$1")
+    OUT=$(cat "$S/page")
+}
+
+# link_log — agent-jump-link's log in the sandbox HOME
+link_log() { cat "$S/remote/.cache/devbridge/agent-jump-link.log" 2>/dev/null; }
+
+# given_warm_shell [agent-jump's exit code] [its lines] — after given_link: a fake tmux-remote
+# whose exec is a warm shell: each line it reads is logged (warm-lines); a line running agent-jump
+# gets its lines, then the end echo with its exit code (both read at each line: a shell already
+# running takes a new given_warm_shell; nothing at all while warm.silent exists; while warm.waits
+# exists, it first waits (up to 1 s by the clock, under the listener's 1.5 s) for the AppleScript to
+# run, and touches warm.saw-tab if it did); a line reading visits.log (/visits'), warm.visits and
+# the end echo with 0, or 1 without that file; any other (the keepalive's), the end echo with 0
+given_warm_shell() {
+    printf '%s\n' "${2:-}" > "$S/warm.out"
+    echo "${1:-0}" > "$S/warm.rc"
+    cat > "$S/fake-tmux-remote" <<EOF
+#!/bin/bash
+echo "\$@" >> "$S/tmux-remote"
+while IFS= read -r line; do
+    echo "\$line" >> "$S/warm-lines"
+    if [[ \$line == *agent-jump* ]]; then
+        [ -e "$S/warm.silent" ] && continue
+        if [ -e "$S/warm.waits" ]; then
+            perl -MTime::HiRes=time,sleep -e '\$end = time + 1; sleep 0.05 until -e \$ARGV[0] or time > \$end' "$S/osascript"
+            [ ! -e "$S/osascript" ] || touch "$S/warm.saw-tab"
+        fi
+        cat "$S/warm.out"; echo "__agent_jump_link_end__ \$(cat "$S/warm.rc")"
+    elif [[ \$line == *visits.log* ]]; then
+        if [ -e "$S/warm.visits" ]; then cat "$S/warm.visits"; echo "__agent_jump_link_end__ 0"; else echo "__agent_jump_link_end__ 1"; fi
+    else
+        echo "__agent_jump_link_end__ 0"
+    fi
+done
+EOF
+    chmod +x "$S/fake-tmux-remote"
+}
+
+# select_until_warm <path and query> — get_link until the warm shell serves (not 503), 5 s at most
+select_until_warm() {
+    local i=0
+    get_link "$1"
+    while [ "$RC" = 503 ] && [ $i -lt 50 ]; do sleep 0.1; get_link "$1"; i=$((i + 1)); done
+}
+
+scenario_link_selects_on_a_warm_shell() {
+    echo "Scenario: GET /select (the jump handler's, for a click; 12-11) writes agent-jump --tmux-only to a bash kept open on that devserver (tmux-remote --timeout 86400 exec <alias> 'exec bash', started at the first ask, which may answer 503 while it starts): 200 {\"rc\", \"line\"} with its JSON line, the shell reused"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link || return 0
+    given_warm_shell 0 "$SELECTED"
+    local q="/select?alias=dev_b&pane=%2512&session=$SESSION_ID&read=1&trace=mac-17&t=$LINK_TOKEN"
+
+    # when
+    select_until_warm "$q"
+
+    # then
+    check "200 once the shell is warm (got: $RC $OUT)" '[ "$RC" = 200 ]'
+    check "agent-jump's JSON line, exit 0 (got: $OUT)" \
+        '[ "$(jq -c . <<< "$OUT")" = "$(jq -c --arg l "$SELECTED" "{rc: 0, line: \$l}" <<< null)" ]'
+    check "the shell: tmux-remote exec on dev_b, a bash (got: $(cat "$S/tmux-remote" 2>/dev/null))" \
+        '[ "$(cat "$S/tmux-remote")" = "--timeout 86400 exec dev_b exec bash --noprofile --norc" ]'
+    check "the line written: agent-jump --tmux-only, the trace, the end echo (got: $(grep agent-jump "$S/warm-lines" | head -1))" \
+        'grep -qxF "JUMP_TRACE=mac-17 agent-jump --tmux-only --read --session $SESSION_ID %12 2>&1; echo \"__agent_jump_link_end__ \$?\"" "$S/warm-lines"'
+
+    # when / then: a second select, no session nor read: the same shell
+    get_link "/select?alias=dev_b&pane=%2512&t=$LINK_TOKEN"
+    check "the second: 200 (got: $RC)" '[ "$RC" = 200 ]'
+    check "the second: agent-jump --tmux-only alone (got: $(grep agent-jump "$S/warm-lines" | tail -1))" \
+        '[ "$(grep agent-jump "$S/warm-lines" | tail -1)" = "agent-jump --tmux-only %12 2>&1; echo \"__agent_jump_link_end__ \$?\"" ]'
+    check "one shell for both (got: $(wc -l < "$S/tmux-remote"))" '[ "$(wc -l < "$S/tmux-remote")" -eq 1 ]'
+    check "never the token in the log (got: $(link_log))" '! link_log | grep -qF "$LINK_TOKEN"'
+
+    # given / when / then: agent-jump fails (the pane gone: exit 2, its line)
+    given_warm_shell 2 "agent-jump: no pane %12 on dev_b"
+    get_link "/select?alias=dev_b&pane=%2512&t=$LINK_TOKEN"
+    check "a failed select: 200, its exit code and last line (got: $RC $OUT)" \
+        '[ "$RC" = 200 ] && [ "$(jq -c . <<< "$OUT")" = "{\"rc\":2,\"line\":\"agent-jump: no pane %12 on dev_b\"}" ]'
+}
+
+scenario_link_refuses_a_bad_select() {
+    echo "Scenario: /select is checked as /jump is: the token (403), a devserver's alias (not the laptop's), the pane, the session, read and trace on strict patterns (400): nothing reaches a shell, the refusal logged without the token"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link || return 0
+    given_warm_shell 0 "$SELECTED"
+    local bad
+
+    # when / then
+    get_link "/select?alias=dev_b&pane=%2512&t=wrong"
+    check "a bad token: 403 (got: $RC $OUT)" '[ "$RC" = 403 ] && [ "$(jq -r .error <<< "$OUT")" = "bad token" ]'
+    for bad in "alias=mac&pane=%2512" "alias=dev_z&pane=%2512" "alias=dev_b&pane=12" "alias=dev_b&pane=%2512%3Bid" \
+            "alias=dev_b&pane=%2512&session=x%3Brm" "alias=dev_b&pane=%2512&read=2" "alias=dev_b&pane=%2512&trace=a%20b"; do
+        get_link "/select?$bad&t=$LINK_TOKEN"
+        check "$bad: 400 (got: $RC $OUT)" '[ "$RC" = 400 ]'
+    done
+    check "no shell started" '[ ! -e "$S/tmux-remote" ] && [ ! -e "$S/warm-lines" ]'
+    check "refusals logged (got: $(link_log | tail -1))" 'link_log | grep -q "select refused (400)"'
+    check "never the token (got: $(link_log))" '! link_log | grep -qF "$LINK_TOKEN"'
+}
+
+scenario_jump_to_a_devserver_pane_selects_through_agent_jump_link_s_warm_shell() {
+    echo "Scenario: a click's jump to a devserver's pane asks agent-jump-link's /select first (its token from the jump-link template, its port AGENT_JUMP_LINK_PORT): the warm shell runs agent-jump --tmux-only, no tmux-remote exec of its own; the tab comes forward as before; focused"
+
+    # given: the listener's warm shell, already warm
+    given_sides
+    given_jump || return 0
+    given_link || return 0
+    given_warm_shell 0 "$SELECTED"
+    select_until_warm "/select?alias=dev_b&pane=%2599&t=$LINK_TOKEN"
+    AGENT_JUMP_LINK_PORT=$LINK_PORT start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b pane=%12 "session=$SESSION_ID" read=1 workspace=oncall
+
+    # then
+    check "the warm shell ran the select (got: $(grep -F %12 "$S/warm-lines" 2>/dev/null))" \
+        'grep -qxF "agent-jump --tmux-only --read --session $SESSION_ID %12 2>&1; echo \"__agent_jump_link_end__ \$?\"" "$S/warm-lines"'
+    check "no tmux-remote exec of agent-jump (got: $(cat "$S/tmux-remote"))" '! grep -q " agent-jump " "$S/tmux-remote"'
+    check "the AppleScript, once (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\"}" ]'
+}
+
+scenario_jump_to_a_devserver_pane_selects_through_tmux_remote_when_agent_jump_link_cannot() {
+    echo "Scenario: agent-jump-link running but its warm shell can't serve (503: here tmux-remote's exec ends at once), or no jump-link template (no token): the jump starts tmux-remote --timeout 10 exec as before; focused"
+
+    # given: a listener whose warm shell never starts
+    given_sides
+    given_jump || return 0
+    given_link 0 "$SELECTED" || return 0
+    AGENT_JUMP_LINK_PORT=$LINK_PORT start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b pane=%12 "session=$SESSION_ID" read=1 workspace=oncall
+
+    # then
+    check "tmux-remote ran agent-jump --tmux-only (got: $(cat "$S/tmux-remote" 2>/dev/null))" \
+        'grep -qxF -- "--timeout 10 exec dev_b agent-jump --tmux-only --read --session $SESSION_ID %12" "$S/tmux-remote"'
+    check "the answer (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\"}" ]'
+
+    # given / when / then: no template, no token
+    rm "$S/remote/.config/agent-sessions/jump-link" "$S/tmux-remote"
+    send_jump alias=dev_b pane=%12 workspace=oncall
+    check "no token: tmux-remote at once, once (got: $(cat "$S/tmux-remote" 2>/dev/null))" \
+        '[ "$(grep -c " agent-jump " "$S/tmux-remote")" -eq 1 ] && grep -qxF -- "--timeout 10 exec dev_b agent-jump --tmux-only %12" "$S/tmux-remote"'
+    check "no token: focused (got: $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\"}" ]'
+}
+
+scenario_jump_back_key_selects_a_devserver_pane_through_agent_jump_link_s_warm_shell() {
+    echo "Scenario: the key, back to a recorded devserver pane, asks agent-jump-link's /select first (12-07: tmux-remote --server took 3-4 s under load; its 5 s timeout failed 3 quick presses on 12-04): the warm shell runs agent-jump --tmux-only on the pane, no tmux-remote of its own; a pane gone there (agent-jump's exit 2): a \"Jump back\" notification, no pane"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link || return 0
+    given_warm_shell 0 '{"workspace": "oncall", "window": "2", "pane": "%5", "from": null, "note": null}'
+    select_until_warm "/select?alias=dev_b&pane=%2599&t=$LINK_TOKEN"
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall", "alias": "dev_b", "workspace": "oncall", "pane": "%5"}'
+    given_front 40 "$GHOSTTY" "🏢 dev_a"
+
+    # when
+    AGENT_JUMP_LINK_PORT=$LINK_PORT press_key
+
+    # then
+    check "the warm shell selected %5 (got: $(grep -F %5 "$S/warm-lines" 2>/dev/null))" \
+        'grep -qxF "agent-jump --tmux-only %5 2>&1; echo \"__agent_jump_link_end__ \$?\"" "$S/warm-lines"'
+    check "no tmux-remote --server (got: $(cat "$S/tmux-remote"))" '! grep -q -- "--server" "$S/tmux-remote"'
+    check "aerospace focused window 41 (got: $(grep focus "$S/aerospace" 2>/dev/null))" 'grep -qxF "focus --window-id 41" "$S/aerospace"'
+    check "nothing shown, exit 0 (got: $RC; $OUT)" '[ ! -e "$S/notifier.args" ] && [ "$RC" -eq 0 ]'
+
+    # given / when / then: the pane gone there
+    given_warm_shell 2 "agent-jump: no pane %5 on dev_b"
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall", "alias": "dev_b", "workspace": "oncall", "pane": "%5"}'
+    AGENT_JUMP_LINK_PORT=$LINK_PORT press_key
+    check "a gone pane: Jump back says no pane (got: $(cat "$S/notifier.msg" 2>/dev/null))" '[ "$(cat "$S/notifier.msg")" = "no pane %5 on dev_b" ]'
+}
+
+# given_visits <line>… — the Mac's own visits log (back-key-visits.tmux's lines)
+given_visits() {
+    mkdir -p "$S/remote/.cache/agent-sessions"
+    printf '%s\n' "$@" > "$S/remote/.cache/agent-sessions/visits.log"
+}
+
+# given_visits_answer <visits json> — a fake agent-jump-link on VISITS_PORT whose every GET answers
+# {"visits": <visits json>} (per alias: {"rc", "line"}, or {"error"} for a shell that can't serve)
+given_visits_answer() {
+    VISITS_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    python3 -c 'import http.server, json, sys
+body = json.dumps({"visits": json.loads(sys.argv[2])}).encode()
+class Visits(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200); self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+    def log_message(self, *args):
+        pass
+http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), Visits).serve_forever()' "$VISITS_PORT" "$1" &
+    PIDS+=($!)
+    wait_for "curl -s -o /dev/null http://127.0.0.1:$VISITS_PORT/" || fail "the fake /visits answers on :$VISITS_PORT"
+}
+
+# given_visit_link [dev_b's visits log line]… — given_jump's fakes, agent-jump-link and dev_b's warm
+# shell, warm, answering a select of %5 and dev_b's visits log
+given_visit_link() {
+    given_sides
+    given_jump || return 1
+    given_link || return 1
+    given_warm_shell 0 '{"workspace": "oncall", "window": "2", "pane": "%5", "from": null, "note": null}'
+    select_until_warm "/select?alias=dev_b&pane=%2599&t=$LINK_TOKEN"
+    printf '%s\n' "$@" > "$S/warm.visits"
+}
+
+WARM_SELECTED_5='agent-jump --tmux-only %5 2>&1; echo "__agent_jump_link_end__ $?"'
+
+scenario_back_key_goes_to_the_previous_tab() {
+    echo "Scenario: the key (Ghostty in front) brings the tab before this one forward, across every host (try/back-key-b, 12-12: tabs only, C-a C-a stays the key within a tab), from tmux's visits logs (the Mac's file, the devservers' through agent-jump-link's /visits): dev_b's oncall tab, whatever window it shows, nothing selected; another app in front: the last jump's place, as before"
+
+    # given: dev_b's oncall tab (%5, then %7), then the Mac's own tab on %3, where he is
+    given_visit_link '1797000001.000 fin oncall %5' '1797000002.000 swc oncall %7' || return 0
+    given_visits '1797000005.000 fin main %3'
+    given_front 40 "$GHOSTTY" "👻"
+
+    # when
+    AGENT_JUMP_LINK_PORT=$LINK_PORT press_key
+
+    # then
+    check "dev_b's oncall tab came forward (got: $(paste -sd ";" "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "no pane selected there (got: $(grep -E " %[57] " "$S/warm-lines" 2>/dev/null))" '! grep -qE " %[57] " "$S/warm-lines"'
+    check "nothing shown, exit 0 (got: $RC; $OUT)" '[ ! -e "$S/notifier.args" ] && [ "$RC" -eq 0 ]'
+
+    # given / when / then: another app in front: the last jump's place
+    rm -f "$S/osascript"
+    given_front 50 "com.google.Chrome" "Inbox"
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall"}'
+    AGENT_JUMP_LINK_PORT=$LINK_PORT press_key
+    check "another app: the recorded window (got: $(grep "^focus" "$S/aerospace" | tail -1))" '[ "$(grep "^focus" "$S/aerospace" | tail -1)" = "focus --window-id 41" ]'
+
+    # given / when / then: back to the Mac's own tab, another tmux session there: its one tab, 👻
+    rm -f "$S/osascript"
+    printf '1797000006.000 fin oncall %%5\n' > "$S/warm.visits"
+    given_visits '1797000001.000 fin scratch %3'
+    given_front 40 "$GHOSTTY" "🏢 dev_b · oncall"
+    AGENT_JUMP_LINK_PORT=$LINK_PORT press_key
+    check "the Mac's other session: its tab, no workspace (got: $(paste -sd ";" "$S/osascript" 2>/dev/null); $RC $OUT)" '[ "$(cat "$S/osascript")" = "👻" ] && [ "$RC" -eq 0 ]'
+}
+
+scenario_back_key_skips_window_changes_and_passing_tabs() {
+    echo "Scenario: window changes don't make a tab (the Mac's %3 then %4: one tab), a tab left within 0.5 s was passed through (dev_b's build), a window change in a background session is no visit: back to dev_b's oncall tab; one tab only in the visits: the last jump's place, as before"
+
+    # given
+    given_visit_link '1797000001.000 fin oncall %5' '1797000002.000 swc build %9' '1797000004.000 fin build %9' || return 0
+    given_visits '1797000004.200 fin main %3' '1797000006.000 swc main %4'
+    given_front 40 "$GHOSTTY" "👻"
+
+    # when
+    AGENT_JUMP_LINK_PORT=$LINK_PORT press_key
+
+    # then
+    check "dev_b's oncall tab came forward, not build (got: $(paste -sd ";" "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "the Mac's tmux not asked for %3 (got: $(cat "$S/tmux" 2>/dev/null))" '! grep -q "%3" "$S/tmux" 2>/dev/null'
+
+    # given / when / then: one tab only (the Mac's)
+    rm -f "$S/osascript" "$S/warm.visits"
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall"}'
+    AGENT_JUMP_LINK_PORT=$LINK_PORT press_key
+    check "one tab: the recorded window (got: $(grep "^focus" "$S/aerospace" | tail -1))" '[ "$(grep "^focus" "$S/aerospace" | tail -1)" = "focus --window-id 41" ]'
+}
+
+scenario_back_key_decides_only_when_the_last_visit_is_the_tab_in_front() {
+    echo "Scenario: the visits decide only when their last one is the tab in front (its title through TAB, marks and all; 👻 by the laptop's alias): dev_b's oncall tab in front with no visit logged there (its hooks not on yet, or the key pressed before its hook wrote) goes to the last jump's place, not the tab before the last visit; once its visit is logged, the tab before it comes forward"
+
+    # given: the Mac's visit; the last jump's place
+    given_sides
+    given_jump || return 0
+    given_jump_link_template
+    given_visits '1797000005.000 fin main %3'
+    given_place '{"window": "41", "title": "🏢 dev_a · triage"}'
+
+    # when: dev_b's oncall tab in front, nothing logged on dev_b
+    given_front 40 "$GHOSTTY" "🏢 dev_b · oncall"
+    given_visits_answer '{"dev_a": {"rc": 0, "line": "1797000001.000 fin oncall %5"}, "dev_b": {"rc": 0, "line": ""}}'
+    AGENT_JUMP_LINK_PORT=$VISITS_PORT press_key
+
+    # then
+    check "no visit of the tab in front: the recorded window (got: $(grep "^focus" "$S/aerospace" | tail -1); $(paste -sd ";" "$S/osascript" 2>/dev/null))" \
+        '[ "$(grep "^focus" "$S/aerospace" | tail -1)" = "focus --window-id 41" ] && [ ! -e "$S/osascript" ]'
+
+    # when: its visit logged, its title carrying marks (the place again: the press recorded where it left)
+    rm -f "$S/aerospace" "$S/osascript"
+    given_place '{"window": "41", "title": "🏢 dev_a · triage"}'
+    given_front 40 "$GHOSTTY" "🏢 dev_b · oncall 🔴 2"
+    given_visits_answer '{"dev_a": {"rc": 0, "line": "1797000001.000 fin oncall %5"}, "dev_b": {"rc": 0, "line": "1797000007.000 fin oncall %9"}}'
+    AGENT_JUMP_LINK_PORT=$VISITS_PORT press_key
+
+    # then
+    check "its visit logged: the tab before it, 👻 (got: $(paste -sd ";" "$S/osascript" 2>/dev/null); $(grep "^focus" "$S/aerospace" | tail -1))" \
+        '[ "$(cat "$S/osascript")" = "👻" ]'
+    check "nothing shown, exit 0 (got: $RC; $OUT)" '[ ! -e "$S/notifier.args" ] && [ "$RC" -eq 0 ]'
+}
+
+scenario_back_key_takes_the_mac_s_sessions_as_one_tab() {
+    echo "Scenario: the Mac's tmux sessions all show in its one tab (👻): with 👻 in front and the Mac's last two visits in two of its sessions, the key brings the tab before 👻 forward (dev_b's oncall), not 👻 again"
+
+    # given: dev_b's oncall, then two of the Mac's sessions; 👻 in front
+    given_sides
+    given_jump || return 0
+    given_jump_link_template
+    given_visits '1797000003.000 fin work %4' '1797000005.000 fin main %3'
+    given_front 40 "$GHOSTTY" "👻"
+    given_visits_answer '{"dev_b": {"rc": 0, "line": "1797000001.000 fin oncall %5"}}'
+
+    # when
+    AGENT_JUMP_LINK_PORT=$VISITS_PORT press_key
+
+    # then
+    check "dev_b's oncall tab came forward (got: $(paste -sd ";" "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "nothing shown, exit 0 (got: $RC; $OUT)" '[ ! -e "$S/notifier.args" ] && [ "$RC" -eq 0 ]'
+}
+
+scenario_back_key_takes_the_last_jump_s_place_when_a_devserver_s_warm_shell_cannot_answer() {
+    echo "Scenario: agent-jump-link answers /visits but dev_b's warm shell can't serve now (here it never starts; at the first press after the listener starts, or after a sleep): no wait on dev_b (no tmux-remote read), the key takes the last jump's place, as before"
+
+    # given: a listener whose warm shell never starts, visits that would say dev_b
+    given_sides
+    given_jump || return 0
+    given_link 0 '1797000001.000 fin oncall %5' || return 0
+    given_visits '1797000005.000 fin main %3'
+    given_front 40 "$GHOSTTY" "👻"
+    given_place '{"window": "41", "title": "🏢 dev_b · oncall"}'
+
+    # when
+    AGENT_JUMP_LINK_PORT=$LINK_PORT press_key
+
+    # then
+    check "dev_b's visits not read through tmux-remote (got: $(grep visits "$S/tmux-remote" 2>/dev/null))" '! grep -q visits "$S/tmux-remote"'
+    check "the recorded window (got: $(grep "^focus" "$S/aerospace" | tail -1))" '[ "$(grep "^focus" "$S/aerospace" | tail -1)" = "focus --window-id 41" ]'
+    check "nothing shown, exit 0 (got: $RC; $OUT)" '[ ! -e "$S/notifier.args" ] && [ "$RC" -eq 0 ]'
+}
+
+scenario_click_asks_agent_jump_link_to_select_before_the_jump_handler_starts() {
+    echo "Scenario: a click on a devserver session's ping sends agent-jump-link's /select itself, from bash (/dev/tcp: before python starts; 12-12), and starts the jump handler with that connection on fd 3 (AGENT_JUMP_LINK_FD=3) without reading it: the handler reads the answer there while the tab comes forward and doesn't ask again (its select step: how=click); a pane gone there: the click says so; the trace switch on and no chain: the click makes the handler's id, the select traced under it"
+
+    # given: the listener's warm shell, already warm, answering once the tab has come forward
+    given_sides
+    given_jump || return 0
+    given_click 0 "$SELECTED" || return 0
+    given_link || return 0
+    given_warm_shell 0 "$SELECTED"
+    select_until_warm "/select?alias=dev_b&pane=%2599&t=$LINK_TOKEN"
+    touch "$S/warm.waits"
+    local group="$SESSION_ID/dev_b:%12/1764655200000/oncall"
+
+    # when
+    AGENT_JUMP_LINK_PORT=$LINK_PORT JUMP_TRACE=click-1 run_click dev_b:%12 "$SESSION_ID" "$group"
+
+    # then
+    check "one select on the warm shell, the click's (got: $(grep -F %12 "$S/warm-lines" 2>/dev/null))" \
+        '[ "$(grep -cF "%12 " "$S/warm-lines")" -eq 1 ] && grep -qxF "JUMP_TRACE=click-1 agent-jump --tmux-only --read --session $SESSION_ID %12 2>&1; echo \"__agent_jump_link_end__ \$?\"" "$S/warm-lines"'
+    check "the tab came forward while the select was asked" '[ -e "$S/warm.saw-tab" ]'
+    check "the handler read the click's answer (got: $(traced | grep " jump select "))" 'traced | grep -qE "^mac click-1 jump select waited=[0-9]+ rc=0 how=click$"'
+    check "no tmux-remote exec of agent-jump (got: $(cat "$S/tmux-remote"))" '! grep -q " agent-jump " "$S/tmux-remote"'
+    check "the tab of the ping's workspace (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "nothing shown but the ping removed, exit 0 (got: $RC; $OUT)" '[ "$(cat "$S/notifier.calls")" = "-remove $group" ] && [ "$RC" -eq 0 ]'
+
+    # given / when / then: the pane gone there
+    rm -f "$S/warm.waits"
+    given_warm_shell 2 "agent-jump: that session is gone: $SESSION_ID on dev_b"
+    AGENT_JUMP_LINK_PORT=$LINK_PORT run_click dev_b:%12 "$SESSION_ID"   # no group: its -remove would empty notifier.msg
+    check "a gone session: Jump failed, agent-jump's line, exit 1 (got: $RC; $(cat "$S/notifier.msg" 2>/dev/null))" \
+        '[ "$RC" -eq 1 ] && [ "$(cat "$S/notifier.msg")" = "agent-jump: that session is gone: $SESSION_ID on dev_b" ]'
+
+    # given / when / then: the trace switch on, no chain: the click makes the handler's id
+    # (<the laptop's alias>-<epoch ms>) and the select on the devserver traces under it
+    given_warm_shell 0 "$SELECTED"
+    given_trace_switch $(( $(date +%s) + 3600 ))
+    rm -f "$S/remote/.cache/devbridge/jump-trace.log"
+    AGENT_JUMP_LINK_PORT=$LINK_PORT run_click dev_b:%12 "$SESSION_ID" "$group"
+    local id
+    id=$(traced | awk '$3 == "jump" { print $2; exit }')
+    check "the handler's id, the laptop's alias and ms (got: $id)" '[[ $id =~ ^mac-[0-9]{13}$ ]]'
+    check "the select traced under it (got: $(tail -1 "$S/warm-lines"))" \
+        '[ "$(tail -1 "$S/warm-lines")" = "JUMP_TRACE=$id agent-jump --tmux-only --read --session $SESSION_ID %12 2>&1; echo \"__agent_jump_link_end__ \$?\"" ]'
+}
+
+scenario_click_s_select_falls_back_to_tmux_remote_when_agent_jump_link_cannot() {
+    echo "Scenario: the click's /select answered 503 (the warm shell can't serve: here tmux-remote's exec ends at once), or by something else on the port with a body that isn't agent-jump-link's: the jump handler selects through tmux-remote --timeout 10 exec as before (how=tmux-remote); focused, exit 0"
+
+    # given: a listener whose warm shell never starts
+    given_sides
+    given_jump || return 0
+    given_click 0 "$SELECTED" || return 0
+    given_link 0 "$SELECTED" || return 0
+
+    # when
+    AGENT_JUMP_LINK_PORT=$LINK_PORT JUMP_TRACE=click-2 run_click dev_b:%12 "$SESSION_ID"
+
+    # then
+    check "tmux-remote ran agent-jump --tmux-only (got: $(cat "$S/tmux-remote" 2>/dev/null))" \
+        'grep -qxF -- "--timeout 10 exec dev_b JUMP_TRACE=click-2 agent-jump --tmux-only --read --session $SESSION_ID %12" "$S/tmux-remote"'
+    check "its select step: how=tmux-remote (got: $(traced | grep " jump select "))" 'traced | grep -qE "^mac click-2 jump select waited=[0-9]+ rc=0 how=tmux-remote$"'
+    check "nothing shown, exit 0 (got: $RC; $OUT)" '[ ! -e "$S/notifier.args" ] && [ "$RC" -eq 0 ]'
+
+    # given / when / then: a squatter on the port, a 200 without agent-jump-link's fields
+    local squatter
+    squatter=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    python3 -c 'import socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()
+open(sys.argv[2], "w").close()
+c, _ = s.accept(); c.recv(65536); c.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\n{\"rc\": \"junk\"}\n"); c.close()' \
+        "$squatter" "$S/squatter.ready" &
+    PIDS+=($!)
+    wait_for '[ -e "$S/squatter.ready" ]' || fail "the squatter listens on :$squatter"
+    rm -f "$S/tmux-remote" "$S/remote/.cache/devbridge/jump-trace.log"
+    AGENT_JUMP_LINK_PORT=$squatter JUMP_TRACE=click-3 run_click dev_b:%12 "$SESSION_ID"
+    check "a squatter's junk: tmux-remote, once (got: $(cat "$S/tmux-remote" 2>/dev/null))" \
+        '[ "$(grep -c " agent-jump " "$S/tmux-remote")" -eq 1 ]'
+    check "a squatter's junk: how=tmux-remote (got: $(traced | grep " jump select "))" 'traced | grep -qE "^mac click-3 jump select waited=[0-9]+ rc=0 how=tmux-remote$"'
+    check "a squatter's junk: nothing shown, exit 0 (got: $RC; $OUT)" '[ ! -e "$S/notifier.args" ] && [ "$RC" -eq 0 ]'
+}
+
+# given_warm_jump — the jump handler's warm copy (jump --serve) on a free port, WARM_PORT, in the
+# environment a click gives it (run_click's, with the click's PATH), back once it listens: its pid
+# in WARM_PID
+given_warm_jump() {
+    WARM_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    (cd / && exec env -i HOME="$S/remote" PATH="$S/remote/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
+        DEVBRIDGE_TMUX_REMOTE="$S/fake-tmux-remote" DEVBRIDGE_NOTIFIER="$S/fake-notifier" \
+        DEVBRIDGE_OSASCRIPT="$DEVBRIDGE_OSASCRIPT" DEVBRIDGE_TMUX="$DEVBRIDGE_TMUX" DEVBRIDGE_AEROSPACE="$DEVBRIDGE_AEROSPACE" \
+        ${LINK_PORT:+AGENT_JUMP_LINK_PORT="$LINK_PORT"} AGENT_JUMP_WARM_PORT="$WARM_PORT" \
+        "$S/remote/.config/devbridge/handlers/jump" --serve < /dev/null >> "$S/warm-jump.out" 2>&1) &
+    WARM_PID=$!
+    PIDS+=("$WARM_PID")
+    wait_for warm_listens || fail "the warm jump handler listens on :$WARM_PORT"
+}
+
+# warm_listens — something listens on WARM_PORT
+warm_listens() { lsof -nP -iTCP:"$WARM_PORT" -sTCP:LISTEN >/dev/null 2>&1; }
+
+# warm_copies — how many warm copies of the sandbox's jump handler run
+warm_copies() { pgrep -f "$S/remote/.config/devbridge/handlers/jump --serve" | wc -l | tr -d ' '; }
+
+# ask_warm <line>… — a connection to WARM_PORT that sends those lines: all it answers in OUT (it
+# closes, or 10 s), the time it took in ASKED_MS
+ask_warm() {
+    local t0
+    t0=$(perl -MTime::HiRes=time -e 'printf "%d", time * 1000')
+    OUT=$(python3 - "$WARM_PORT" "$@" <<'EOF'
+import socket, sys
+c = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
+c.sendall("".join(f"{line}\n" for line in sys.argv[2:]).encode())
+out = b""
+try:
+    while chunk := c.recv(65536):
+        out += chunk
+except (TimeoutError, ConnectionResetError):
+    pass
+sys.stdout.write(out.decode(errors="replace"))
+EOF
+) || true
+    ASKED_MS=$(( $(perl -MTime::HiRes=time -e 'printf "%d", time * 1000') - t0 ))
+}
+
+# given_warm_port_answering <port> <bytes> [<delay>] — on <port>, something that takes one
+# connection, reads two lines (a click's token and args), waits <delay> s (0), answers <bytes> (escapes as in printf), then
+# keeps what comes next (up to 3 s) in $S/answering.got and closes
+given_warm_port_answering() {
+    rm -f "$S/answering.ready" "$S/answering.got"
+    python3 -c 'import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen()
+open(sys.argv[3], "w").close()
+c, _ = s.accept(); asked = b""
+while asked.count(b"\n") < 2 and (chunk := c.recv(65536)):
+    asked += chunk
+time.sleep(float(sys.argv[4]))
+got = b""
+try:
+    c.sendall(sys.argv[2].encode().decode("unicode_escape").encode()); c.settimeout(3); got = c.recv(65536)
+except OSError:
+    pass
+open(sys.argv[5], "wb").write(got); c.close()' \
+        "$1" "$2" "$S/answering.ready" "${3:-0}" "$S/answering.got" &
+    PIDS+=($!)
+    wait_for '[ -e "$S/answering.ready" ]' || fail "something answers on :$1"
+}
+
+# The args a click on dev_b's %12 gives the jump handler, traced as warm-1
+WARM_ARGS="{\"alias\": \"dev_b\", \"pane\": \"%12\", \"session\": \"$SESSION_ID\", \"read\": \"1\", \"workspace\": \"oncall\", \"trace\": \"warm-1\"}"
+
+scenario_warm_jump_handler_jumps_for_a_connection_with_the_token() {
+    echo "Scenario: the jump handler's warm copy (jump --serve: python and its imports done ahead, 12-12) forks on each connection; the child reads the jump-link template's token, then the JSON args, answers ok, then jumps as a run of its own would (the tab while agent-jump-link's warm shell selects the pane: its own GET, how=link), then its answer and rc=<its exit code>, its start traced warm=1; a bad token: nothing answered, nothing run; a connection that sends nothing doesn't hold up the next one"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link || return 0
+    given_warm_shell 0 "$SELECTED"
+    select_until_warm "/select?alias=dev_b&pane=%2599&t=$LINK_TOKEN"
+    given_warm_jump
+
+    # when
+    ask_warm "$LINK_TOKEN" "$WARM_ARGS" go
+
+    # then
+    check "ok first, rc=0 last (got: $OUT)" '[ "$(sed -n 1p <<< "$OUT")" = ok ] && [ "$(sed -n "\$p" <<< "$OUT")" = rc=0 ] && [ "$(wc -l <<< "$OUT")" -eq 3 ]'
+    check "the answer between (got: $(sed -n 2p <<< "$OUT"))" \
+        '[ "$(sed -n 2p <<< "$OUT")" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\", \"trace\": \"warm-1\", \"host\": \"mac\"}" ]'
+    check "its start traced warm=1 (got: $(traced | grep " jump start"))" 'traced | grep -qxF "mac warm-1 jump start alias=dev_b pane=%12 workspace=oncall warm=1"'
+    check "the warm shell selected, asked by the child (got: $(traced | grep " jump select "))" 'traced | grep -qE "^mac warm-1 jump select waited=[0-9]+ rc=0 how=link$"'
+    check "the tab of oncall (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+
+    # given / when / then: a bad token
+    rm -f "$S/osascript"
+    ask_warm wrong "$WARM_ARGS" go
+    check "a bad token: nothing answered (got: $OUT)" '[ -z "$OUT" ]'
+    check "a bad token: nothing run" '[ ! -e "$S/osascript" ]'
+
+    # given / when / then: the token and the args, but no go (the click took no ok in time)
+    ask_warm "$LINK_TOKEN" "$WARM_ARGS"
+    check "no go: ok, then nothing (got: $OUT)" '[ "$OUT" = ok ]'
+    check "no go: nothing run" '[ ! -e "$S/osascript" ]'
+
+    # given / when / then: a connection that sends nothing, held open, then one with the token
+    python3 -c 'import socket, sys, time; c = socket.create_connection(("127.0.0.1", int(sys.argv[1]))); time.sleep(6)' "$WARM_PORT" &
+    PIDS+=($!)
+    sleep 0.2
+    ask_warm "$LINK_TOKEN" "$WARM_ARGS" go
+    check "a silent connection open: the next one answered (got: $OUT)" '[ "$(sed -n 1p <<< "$OUT")" = ok ] && [ "$(sed -n "\$p" <<< "$OUT")" = rc=0 ]'
+    check "... at once, not after its 2 s (got: ${ASKED_MS} ms)" '[ "$ASKED_MS" -lt 1500 ]'
+}
+
+scenario_click_jumps_through_the_warm_jump_handler() {
+    echo "Scenario: with the jump handler's warm copy listening (AGENT_JUMP_WARM_PORT), a click on a devserver session's ping hands it the token and its args from bash (/dev/tcp: no program started, no python to start): the tab comes forward while the forked handler asks agent-jump-link's warm shell for the select (one select, how=link), its start traced warm=1; nothing shown but the ping removed, exit 0; a pane gone there: Jump failed with agent-jump's line, exit 1; still one warm copy after both"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_click 0 "$SELECTED" || return 0
+    given_link || return 0
+    given_warm_shell 0 "$SELECTED"
+    select_until_warm "/select?alias=dev_b&pane=%2599&t=$LINK_TOKEN"
+    given_warm_jump
+    local group="$SESSION_ID/dev_b:%12/1764655200000/oncall"
+
+    # when
+    AGENT_JUMP_LINK_PORT=$LINK_PORT AGENT_JUMP_WARM_PORT=$WARM_PORT JUMP_TRACE=click-1 run_click dev_b:%12 "$SESSION_ID" "$group"
+
+    # then
+    check "the handler's start traced warm=1 (got: $(traced | grep " jump start"))" 'traced | grep -qxF "mac click-1 jump start alias=dev_b pane=%12 workspace=oncall warm=1"'
+    check "one select on the warm shell, the handler's (got: $(grep -F %12 "$S/warm-lines" 2>/dev/null))" \
+        '[ "$(grep -cF "%12 " "$S/warm-lines")" -eq 1 ] && grep -qxF "JUMP_TRACE=click-1 agent-jump --tmux-only --read --session $SESSION_ID %12 2>&1; echo \"__agent_jump_link_end__ \$?\"" "$S/warm-lines"'
+    check "how=link (got: $(traced | grep " jump select "))" 'traced | grep -qE "^mac click-1 jump select waited=[0-9]+ rc=0 how=link$"'
+    check "no tmux-remote exec of agent-jump (got: $(cat "$S/tmux-remote"))" '! grep -q " agent-jump " "$S/tmux-remote"'
+    check "the tab of the ping's workspace (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "the click traced its answer (got: $(traced | grep " agent-jump-click answered"))" 'traced | grep -qxF "mac click-1 agent-jump-click answered result=focused"'
+    check "nothing shown but the ping removed, exit 0 (got: $RC; $OUT)" '[ "$(cat "$S/notifier.calls")" = "-remove $group" ] && [ "$RC" -eq 0 ]'
+
+    # given / when / then: the pane gone there
+    given_warm_shell 2 "agent-jump: that session is gone: $SESSION_ID on dev_b"
+    AGENT_JUMP_LINK_PORT=$LINK_PORT AGENT_JUMP_WARM_PORT=$WARM_PORT run_click dev_b:%12 "$SESSION_ID"
+    check "a gone session: Jump failed, agent-jump's line, exit 1 (got: $RC; $(cat "$S/notifier.msg" 2>/dev/null))" \
+        '[ "$RC" -eq 1 ] && [ "$(cat "$S/notifier.msg")" = "agent-jump: that session is gone: $SESSION_ID on dev_b" ]'
+    check "one warm copy after both clicks (got: $(warm_copies))" '[ "$(warm_copies)" -eq 1 ]'
+}
+
+scenario_click_starts_the_warm_jump_handler_when_none_answers() {
+    echo "Scenario: nothing on the warm port: the click jumps as before (the jump handler started, the select asked on fd 3: how=click), then starts the handler's warm copy (jump --serve, its output nowhere: the click's caller doesn't wait for it; without the click's own JUMP_TRACE: it serves every click after), which the next click goes through (warm=1)"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_click 0 "$SELECTED" || return 0
+    given_link || return 0
+    given_warm_shell 0 "$SELECTED"
+    select_until_warm "/select?alias=dev_b&pane=%2599&t=$LINK_TOKEN"
+    WARM_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+
+    # when
+    AGENT_JUMP_LINK_PORT=$LINK_PORT AGENT_JUMP_WARM_PORT=$WARM_PORT JUMP_TRACE=click-1 run_click dev_b:%12 "$SESSION_ID"
+
+    # then
+    check "jumped as before, exit 0 (got: $RC; $OUT)" '[ "$RC" -eq 0 ] && traced | grep -qxF "mac click-1 jump start alias=dev_b pane=%12"'
+    check "the select asked on fd 3 (got: $(traced | grep " jump select "))" 'traced | grep -qE "^mac click-1 jump select waited=[0-9]+ rc=0 how=click$"'
+    check "a warm copy listens after" 'wait_for warm_listens'
+    check "without the click's JUMP_TRACE (got: $(ps -wwE -o command= -p "$(lsof -t -iTCP:"$WARM_PORT" -sTCP:LISTEN)" | tr " " "\n" | grep "^JUMP_TRACE=" || echo none))" \
+        '! ps -wwE -o command= -p "$(lsof -t -iTCP:"$WARM_PORT" -sTCP:LISTEN)" | tr " " "\n" | grep -q "^JUMP_TRACE="'
+
+    # when / then: the next click
+    AGENT_JUMP_LINK_PORT=$LINK_PORT AGENT_JUMP_WARM_PORT=$WARM_PORT JUMP_TRACE=click-2 run_click dev_b:%12 "$SESSION_ID"
+    check "the next click goes through it (got: $(traced | grep " click-2 jump start"))" 'traced | grep -qxF "mac click-2 jump start alias=dev_b pane=%12 warm=1"'
+    check "exit 0 (got: $RC; $OUT)" '[ "$RC" -eq 0 ]'
+}
+
+scenario_warm_jump_handler_takes_a_changed_handler_before_the_next_click() {
+    echo "Scenario: the handler file changed since its warm copy started (an update, a git restore): that copy answers the next click nothing, so the click runs a handler of its own (the new code: no warm=1), and starts again on the new code (the same process, re-executed), which the click after goes through (warm=1)"
+
+    # given: a warm copy, then a handler whose import leaves a mark under its pid
+    given_sides
+    given_jump || return 0
+    given_click 0 "$SELECTED" || return 0
+    given_link || return 0
+    given_warm_shell 0 "$SELECTED"
+    select_until_warm "/select?alias=dev_b&pane=%2599&t=$LINK_TOKEN"
+    given_warm_jump
+    perl -pi -e 'print qq{(Path.home() / f"new-code-{os.getpid()}").touch()\n} if /^STARTED = /' "$S/remote/.config/devbridge/handlers/jump"
+
+    # when
+    AGENT_JUMP_LINK_PORT=$LINK_PORT AGENT_JUMP_WARM_PORT=$WARM_PORT JUMP_TRACE=click-1 run_click dev_b:%12 "$SESSION_ID"
+
+    # then
+    check "the click ran a handler of its own, exit 0 (got: $RC; $(traced | grep " click-1 jump start"))" \
+        '[ "$RC" -eq 0 ] && traced | grep -qxF "mac click-1 jump start alias=dev_b pane=%12"'
+    check "the warm copy took the new code, the same process" 'wait_for "[ -e \"$S/remote/new-code-$WARM_PID\" ]"'
+    check "a warm copy listens after" 'wait_for warm_listens'
+
+    # when / then: the next click
+    AGENT_JUMP_LINK_PORT=$LINK_PORT AGENT_JUMP_WARM_PORT=$WARM_PORT JUMP_TRACE=click-2 run_click dev_b:%12 "$SESSION_ID"
+    check "the next click goes through it (got: $(traced | grep " click-2 jump start"))" 'traced | grep -qxF "mac click-2 jump start alias=dev_b pane=%12 warm=1"'
+}
+
+scenario_click_runs_its_own_handler_unless_the_warm_port_says_ok() {
+    echo "Scenario: on the warm port, something that doesn't answer ok (a squatter's junk) or answers it after the click's 2 s: the click jumps with a handler of its own, as before, and sends no go (a late ok's jump never runs: two jumps otherwise); one that said ok in time gets go, and if it then ends without its rc= line (the forked handler died mid-jump): Jump failed, never a second jump"
+
+    # given: the jump-link template's token, agent-jump-link on a port nobody listens on
+    given_sides
+    given_jump || return 0
+    given_click 0 "$SELECTED" || return 0
+    echo "http://127.0.0.1:19997/jump?alias={alias}&pane={pane}&session={session}&t=$LINK_TOKEN" > "$S/remote/.config/agent-sessions/jump-link"
+    local nobody junk died late
+    read -r nobody junk died late < <(python3 -c 'import socket
+s = [socket.socket() for _ in range(4)]
+for x in s: x.bind(("127.0.0.1", 0))
+print(*(x.getsockname()[1] for x in s))')
+    given_warm_port_answering "$junk" 'HTTP/1.0 400 Bad Request\r\n\r\n'
+
+    # when
+    AGENT_JUMP_LINK_PORT=$nobody AGENT_JUMP_WARM_PORT=$junk run_click dev_b:%12 "$SESSION_ID"
+
+    # then
+    check "a squatter's junk: the handler's own select (got: $(cat "$S/tmux-remote" 2>/dev/null))" '[ "$(grep -c " agent-jump " "$S/tmux-remote")" -eq 1 ]'
+    check "a squatter's junk: nothing shown, exit 0 (got: $RC; $OUT)" '[ ! -e "$S/notifier.args" ] && [ "$RC" -eq 0 ]'
+
+    # given / when / then: ok, then the end
+    given_warm_port_answering "$died" 'ok\n'
+    rm -f "$S/tmux-remote" "$S/osascript"
+    AGENT_JUMP_LINK_PORT=$nobody AGENT_JUMP_WARM_PORT=$died run_click dev_b:%12 "$SESSION_ID"
+    check "ok then the end: Jump failed, exit 1 (got: $RC; $(cat "$S/notifier.msg" 2>/dev/null))" \
+        '[ "$RC" -eq 1 ] && [ "$(cat "$S/notifier.msg")" = "the jump handler'"'"'s warm copy gave no answer" ]'
+    check "ok then the end: no second jump" '[ ! -e "$S/tmux-remote" ] && [ ! -e "$S/osascript" ]'
+    check "an ok in time: go sent (got: $(cat "$S/answering.got" 2>/dev/null))" '[ "$(cat "$S/answering.got")" = go ]'
+
+    # given / when / then: ok after the click's 2 s
+    given_warm_port_answering "$late" 'ok\n' 2.5
+    AGENT_JUMP_LINK_PORT=$nobody AGENT_JUMP_WARM_PORT=$late run_click dev_b:%12 "$SESSION_ID"
+    check "a late ok: the handler's own select (got: $(cat "$S/tmux-remote" 2>/dev/null))" '[ "$(grep -c " agent-jump " "$S/tmux-remote")" -eq 1 ]'
+    check "a late ok: nothing shown, exit 0 (got: $RC; $OUT)" '[ ! -e "$S/notifier.args" ] && [ "$RC" -eq 0 ]'
+    check "a late ok: no go (got: $(cat "$S/answering.got" 2>/dev/null))" 'wait_for "[ -e \"$S/answering.got\" ]" && [ ! -s "$S/answering.got" ]'
+}
+
+# given_jump_link_template — the jump-link template, its token LINK_TOKEN, with nothing listening
+given_jump_link_template() {
+    echo "http://127.0.0.1:19997/jump?alias={alias}&pane={pane}&session={session}&t=$LINK_TOKEN" > "$S/remote/.config/agent-sessions/jump-link"
+}
+
+scenario_jump_sent_through_devbridge_goes_through_the_warm_jump_handler() {
+    echo "Scenario: a jump sent through devbridge (agent-tower's Enter, the switcher: devbridge send jump) while the jump handler's warm copy listens (AGENT_JUMP_WARM_PORT): the server hands it the args (the jump-link template's token, its ok, go) instead of starting the handler: the tab comes forward, the handler's start traced warm=1, its answer as before; a failing jump (a bad alias): its line, exit 1"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_jump_link_template
+    given_warm_jump
+    AGENT_JUMP_WARM_PORT=$WARM_PORT start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b workspace=oncall trace=tower-1
+
+    # then
+    check "the handler's start traced warm=1 (got: $(traced | grep " jump start"))" 'traced | grep -qxF "mac tower-1 jump start alias=dev_b workspace=oncall warm=1"'
+    check "the tab of oncall, once (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "the answer, exit 0 (got: $RC; $OUT)" '[ "$OUT" = "{\"result\": \"focused\", \"title\": \"🏢 dev_b · oncall\", \"trace\": \"tower-1\", \"host\": \"mac\"}" ] && [ "$RC" -eq 0 ]'
+
+    # given / when / then: a bad alias
+    send_jump 'alias=dev b' workspace=oncall
+    check "a bad alias: its line, exit 1 (got: $RC; $OUT)" '[ "$RC" -eq 1 ] && grep -qF "Missing or bad '"'"'alias'"'"' argument" <<< "$OUT"'
+}
+
+scenario_jump_sent_through_devbridge_starts_the_handler_when_no_warm_copy_takes_it() {
+    echo "Scenario: nothing on the warm port, something there that doesn't answer ok (a squatter's junk), or answers it after the server's 0.5 s: devbridge starts the jump handler as before (its start without warm=1), the answer as before; it starts no warm copy itself (a click does, with a click's lineage: TCC); a scenario naming no warm port gives its server 0 (no warm copy asked: never a real one)"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_jump_link_template
+    local nobody junk other late late_server unset_port
+    read -r nobody junk other late late_server unset_port < <(python3 -c 'import socket
+s = [socket.socket() for _ in range(6)]
+for x in s: x.bind(("127.0.0.1", 0))
+print(*(x.getsockname()[1] for x in s))')
+    AGENT_JUMP_WARM_PORT=$nobody start_server remote "$REMOTE_PORT"
+
+    # when
+    send_jump alias=dev_b workspace=oncall trace=tower-1
+
+    # then
+    check "the handler started, no warm=1 (got: $(traced | grep " jump start"))" 'traced | grep -qxF "mac tower-1 jump start alias=dev_b workspace=oncall"'
+    check "the answer, exit 0 (got: $RC; $OUT)" '[ "$(jq -r .result <<< "$OUT")" = focused ] && [ "$RC" -eq 0 ]'
+    check "no warm copy started" '! wait_for "lsof -nP -iTCP:$nobody -sTCP:LISTEN" 5'
+
+    # given / when / then: a squatter's junk on the warm port (another server, on another port)
+    given_warm_port_answering "$junk" 'HTTP/1.0 400 Bad Request\r\n\r\n'
+    REMOTE_PORT=$other
+    AGENT_JUMP_WARM_PORT=$junk start_server remote "$REMOTE_PORT"
+    rm -f "$S/osascript"
+    send_jump alias=dev_b workspace=oncall trace=tower-2
+    check "a squatter's junk: the handler started (got: $(traced | grep " tower-2 jump start"))" 'traced | grep -qxF "mac tower-2 jump start alias=dev_b workspace=oncall"'
+    check "a squatter's junk: the answer, exit 0 (got: $RC; $OUT)" '[ "$(jq -r .result <<< "$OUT")" = focused ] && [ "$RC" -eq 0 ]'
+
+    # given / when / then: an ok after 0.8 s (the server waits 0.5 s for it: a stuck listener costs a
+    # tower jump no more): the handler started, no go sent
+    given_warm_port_answering "$late" 'ok\n' 0.8
+    REMOTE_PORT=$late_server
+    AGENT_JUMP_WARM_PORT=$late start_server remote "$REMOTE_PORT"
+    send_jump alias=dev_b workspace=oncall trace=tower-3
+    check "a late ok: the handler started (got: $(traced | grep " tower-3 jump start"))" 'traced | grep -qxF "mac tower-3 jump start alias=dev_b workspace=oncall"'
+    check "a late ok: no go (got: $(cat "$S/answering.got" 2>/dev/null))" 'wait_for "[ -e \"$S/answering.got\" ]" && [ ! -s "$S/answering.got" ]'
+
+    # given / when / then: a scenario that names no warm port (all the others): 0, no warm copy asked
+    # (while he tries WH, a real one listens on 19994: a test reaching it would jump on his screen)
+    start_server remote "$unset_port"
+    check "no warm port named: the server's is 0 (got: $(ps -wwE -o command= -p "${PIDS[-1]}" | tr " " "\n" | grep "^AGENT_JUMP_WARM_PORT=" || echo none))" \
+        'ps -wwE -o command= -p "${PIDS[-1]}" | tr " " "\n" | grep -qx "AGENT_JUMP_WARM_PORT=0"'
+}
+
+scenario_link_reads_each_devserver_s_visits_on_its_warm_shell() {
+    echo "Scenario: GET /visits (the cross-tab back key's, 12-12) reads the last visits of every devserver (tail -n 100 ~/.cache/agent-sessions/visits.log, which tmux's hooks write) on its warm shell, all in one answer: 200 {\"visits\": {<alias>: {\"rc\", \"line\"}}}; a shell that can't serve now: {\"error\"} for that alias (the first ask starts it); no log there: rc 1; a bad token: 403, nothing run"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link || return 0
+    given_warm_shell 0 "$SELECTED"
+    printf '1797000001.000 fin oncall %%12\n1797000003.500 swc oncall %%13\n' > "$S/warm.visits"
+
+    # when: the first ask starts dev_b's shell (its keepalive may have it warm already)
+    get_link "/visits?t=$LINK_TOKEN"
+
+    # then
+    check "the first ask: 200, dev_b can't serve yet (warming, busy) or already read (got: $RC $OUT)" \
+        '[ "$RC" = 200 ] && jq -e ".visits.dev_b | .error != null or .rc == 0" <<< "$OUT" > /dev/null'
+
+    # when: once it's warm
+    local i=0
+    while [ "$(jq -r .visits.dev_b.rc <<< "$OUT" 2>/dev/null)" != 0 ] && [ $i -lt 50 ]; do sleep 0.1; get_link "/visits?t=$LINK_TOKEN"; i=$((i + 1)); done
+
+    # then
+    check "200, dev_b's last visits (got: $OUT)" \
+        '[ "$RC" = 200 ] && [ "$(jq -c .visits <<< "$OUT")" = "$(jq -c -n --arg l "$(cat "$S/warm.visits")" "{dev_b: {rc: 0, line: \$l}}")" ]'
+    check "read on the warm shell (got: $(grep visits "$S/warm-lines" | tail -1))" \
+        '[ "$(grep visits "$S/warm-lines" | tail -1)" = "test -e ~/.cache/agent-sessions/visits.log && tail -n 100 ~/.cache/agent-sessions/visits.log 2>&1; echo \"__agent_jump_link_end__ \$?\"" ]'
+
+    # given / when / then: no log there yet
+    rm "$S/warm.visits"
+    get_link "/visits?t=$LINK_TOKEN"
+    check "no log: rc 1, no lines (got: $OUT)" '[ "$(jq -c .visits.dev_b <<< "$OUT")" = "{\"rc\":1,\"line\":\"\"}" ]'
+
+    # given / when / then: a bad token
+    local before
+    before=$(grep -c visits "$S/warm-lines" 2>/dev/null || true)
+    get_link "/visits?t=nope"
+    check "a bad token: 403, nothing run (got: $RC)" '[ "$RC" = 403 ] && [ "$(grep -c visits "$S/warm-lines" 2>/dev/null || true)" = "$before" ]'
+}
+
+scenario_back_key_visit_hooks_log_a_line_per_visit() {
+    echo "Scenario: back-key-visits.tmux (the cross-tab back key's hooks, 12-12; into .tmux.conf if kept) sets client-focus-in[30] and session-window-changed[30] to append \"<epoch.ms> fin|swc <session> <pane>\" to ~/.cache/agent-sessions/visits.log, one perl in the background: on a throwaway tmux server, a line per window change"
+
+    # given: a throwaway tmux server (its own socket, no config, the sandbox HOME), two windows
+    local hooks="$BIN_DIR/../.config/devbridge/back-key-visits.tmux" sock="jsvisit-$$" log
+    if [ ! -x "$BIN_DIR/../.config/devbridge/handlers/jump" ] || ! command -v tmux > /dev/null; then
+        echo "  (no jump handler or tmux on this host, Mac only: not checked)"
+        return 0
+    fi
+    given_sides
+    log="$S/remote/.cache/agent-sessions/visits.log"
+    mkdir -p "${log%/*}"
+    env HOME="$S/remote" tmux -L "$sock" -f /dev/null new -d -s oncall -x 80 -y 20
+    tmux -L "$sock" new-window -d -t oncall
+    tmux -L "$sock" source-file "$hooks" || true
+    local hooks_set panes
+    hooks_set=$(tmux -L "$sock" show-hooks -g | grep -cE '^(client-focus-in|session-window-changed)\[30\] run-shell -b "perl ' || true)
+    panes=$(tmux -L "$sock" list-panes -s -t oncall -F '#{window_index} #{pane_id}')
+
+    # when: two window changes, paced as a person's (each hook's perl appends in the background)
+    tmux -L "$sock" select-window -t oncall:1
+    sleep 0.2
+    tmux -L "$sock" select-window -t oncall:0
+    wait_for '[ "$(wc -l < "$log" 2>/dev/null)" -ge 2 ]' || true
+    local socket
+    socket=$(tmux -L "$sock" display-message -p '#{socket_path}')
+    tmux -L "$sock" kill-server
+    rm -f "$socket"
+
+    # then
+    check "both hooks set (got: $hooks_set)" '[ "$hooks_set" = 2 ]'
+    # as a set: each hook's perl runs in the background and stamps when it runs, so under load two
+    # changes 0.2 s apart can land in the same ms in either order (both then under the 0.5 s a visit
+    # needs, passed through: the order doesn't count)
+    check "a line per window change, its pane (got: $(cat "$log" 2>/dev/null | paste -sd ";" -))" \
+        '[ "$(cut -d" " -f2- "$log" | sort)" = "$(printf "swc oncall %s\nswc oncall %s\n" "$(awk "\$1 == 1 { print \$2 }" <<< "$panes")" "$(awk "\$1 == 0 { print \$2 }" <<< "$panes")" | sort)" ]'
+    check "each line starts with the epoch in ms" '[ -s "$log" ] && ! grep -vqE "^[0-9]{10}\.[0-9]{3} " "$log"'
+}
+
+scenario_link_select_never_waits_long_on_a_silent_shell() {
+    echo "Scenario: a warm shell that doesn't answer agent-jump within 1.5 s (a stale ssh channel) is dropped: 503 {\"error\": \"silent\"}, logged; the next /select answers 503 at once (it isn't fresh), and the caller selects the old way"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link || return 0
+    given_warm_shell 0 "$SELECTED"
+    local q="/select?alias=dev_b&pane=%2512&t=$LINK_TOKEN" started took
+    select_until_warm "$q"
+    touch "$S/warm.silent"
+
+    # when
+    started=$(date +%s)
+    get_link "$q"
+    took=$(( $(date +%s) - started ))
+
+    # then
+    check "503, silent (got: $RC $OUT)" '[ "$RC" = 503 ] && [ "$(jq -r .error <<< "$OUT")" = "silent" ]'
+    check "within ~1.5 s (got: $took s)" '[ "$took" -le 3 ]'
+    check "logged (got: $(link_log | tail -1))" 'link_log | grep -qF "warm shell on dev_b: no answer within 1.5 s, dropped"'
+
+    # when / then
+    started=$(date +%s)
+    get_link "$q"
+    check "the next: 503 at once (got: $RC $OUT in $(( $(date +%s) - started )) s)" \
+        '[ "$RC" = 503 ] && [ $(( $(date +%s) - started )) -le 1 ]'
+}
+
+scenario_link_jumps_to_a_devserver_session_through_the_jump_handler() {
+    echo "Scenario: a Slack ping's jump link (GET /jump with the token; Augustin, 2026-12-02) gives the jump handler what a click gives it: the tab of oncall comes forward while agent-jump --tmux-only --read selects the pane; the page closes its tab (a fallback line if the browser won't), nothing shown, the jump logged: 200"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link 0 "$SELECTED" || return 0
+
+    # when
+    get_link "/jump?alias=dev_b&pane=%2512&session=$SESSION_ID&workspace=oncall&t=$LINK_TOKEN"
+
+    # then
+    check "tmux-remote's arguments (got: $(cat "$S/tmux-remote" 2>/dev/null))" 'grep -qxF -- "--timeout 10 exec dev_b agent-jump --tmux-only --read --session $SESSION_ID %12" "$S/tmux-remote"'
+    check "the tab of the ping's workspace (got: $(paste -sd ';' "$S/osascript" 2>/dev/null))" '[ "$(cat "$S/osascript")" = "🏢 dev_b · oncall" ]'
+    check "200 (got: $RC)" '[ "$RC" = 200 ]'
+    check "the page closes its tab (got: $OUT)" 'grep -qF "<script>window.close()</script>" <<< "$OUT"'
+    check "its fallback line (got: $OUT)" 'grep -qF "Jumped to dev_b:%12, you can close this tab." <<< "$OUT"'
+    check "nothing shown" '[ ! -e "$S/notifier.args" ]'
+    check "the jump logged (got: $(link_log))" 'link_log | grep -qF "dev_b:%12: jumped"'
+    check "never the token (got: $(link_log))" '! link_log | grep -qF "$LINK_TOKEN"'
+
+    # when / then: no session, no workspace (an older template)
+    rm -f "$S/tmux-remote"
+    get_link "/jump?alias=dev_b&pane=%2512&session=&t=$LINK_TOKEN"
+    check "no session: agent-jump without --session (got: $(cat "$S/tmux-remote" 2>/dev/null))" 'grep -qxF -- "--timeout 10 exec dev_b agent-jump --tmux-only --read %12" "$S/tmux-remote"'
+    check "no session: 200 (got: $RC)" '[ "$RC" = 200 ]'
+}
+
+scenario_link_jumps_to_a_mac_session() {
+    echo "Scenario: a link to one of the Mac's own sessions (the laptop's alias, in the registry too): the Mac's tmux selects the pane, the laptop's tab comes forward: 200"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link 0 || return 0
+
+    # when
+    get_link "/jump?alias=mac&pane=%2512&session=$SESSION_ID&t=$LINK_TOKEN"
+
+    # then
+    check "the Mac's tmux selected the pane (got: $(cat "$S/tmux" 2>/dev/null))" 'grep -qF "select-pane -t %12" "$S/tmux"'
+    check "the AppleScript asked for the laptop's tab (got: $(cat "$S/osascript" 2>/dev/null))" 'grep -qxF "👻" "$S/osascript"'
+    check "200 (got: $RC)" '[ "$RC" = 200 ]'
+}
+
+scenario_link_refuses_a_bad_token() {
+    echo "Scenario: any web page can send a GET to 127.0.0.1, and anyone can post a link in Slack: a missing or wrong token, or no template to take it from, gets 403 and runs nothing; logged, never with a token"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link 0 "$SELECTED" || return 0
+    local query="/jump?alias=dev_b&pane=%2512&session=$SESSION_ID"
+
+    # when / then
+    get_link "$query"
+    check "no token: 403 (got: $RC)" '[ "$RC" = 403 ]'
+    get_link "$query&t=s3cret-Token_2"
+    check "a wrong token: 403 (got: $RC)" '[ "$RC" = 403 ]'
+    get_link "$query&t=%C3%A9"
+    check "a token that isn't ASCII: 403 (got: $RC)" '[ "$RC" = 403 ]'
+    rm "$S/remote/.config/agent-sessions/jump-link"
+    get_link "$query&t=$LINK_TOKEN"
+    check "no template: 403 (got: $RC)" '[ "$RC" = 403 ]'
+    check "says so (got: $OUT)" 'grep -qF "bad token" <<< "$OUT"'
+    check "nothing ran" '[ ! -e "$S/tmux-remote" ] && [ ! -e "$S/osascript" ]'
+    check "logged (got: $(link_log))" '[ "$(link_log | grep -c "refused (403): bad token")" = 4 ]'
+    check "never a token (got: $(link_log))" '! link_log | grep -qE "Token_|%C3"'
+}
+
+scenario_link_refuses_bad_arguments() {
+    echo "Scenario: an alias the registry doesn't have, a pane that isn't %N, a session or workspace off the jump handler's patterns: 400 each, saying which, nothing run; another path: 404"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link 0 "$SELECTED" || return 0
+    local t="t=$LINK_TOKEN"
+
+    # when / then
+    get_link "/jump?alias=devs9&pane=%2512&$t"
+    check "an unknown alias: 400 (got: $RC)" '[ "$RC" = 400 ] && grep -qF "unknown alias" <<< "$OUT"'
+    get_link "/jump?alias=dev_b&pane=12&$t"
+    check "a pane without %: 400 (got: $RC)" '[ "$RC" = 400 ] && grep -qF "bad pane" <<< "$OUT"'
+    get_link "/jump?alias=dev_b&pane=%2512&session=x%24(id)&$t"
+    check "a command in the session: 400 (got: $RC)" '[ "$RC" = 400 ] && grep -qF "bad session" <<< "$OUT"'
+    get_link "/jump?alias=dev_b&pane=%2512&workspace=-x&$t"
+    check "a flag for a workspace: 400 (got: $RC)" '[ "$RC" = 400 ] && grep -qF "bad workspace" <<< "$OUT"'
+    get_link "/favicon.ico"
+    check "another path: 404 (got: $RC)" '[ "$RC" = 404 ]'
+    check "nothing ran" '[ ! -e "$S/tmux-remote" ] && [ ! -e "$S/osascript" ]'
+}
+
+scenario_link_shows_why_a_jump_failed() {
+    echo "Scenario: the jump fails (agent-jump --tmux-only: its session gone, exit 2): 502, a page with the line it printed that stays open; logged"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link 2 "agent-jump: session $SESSION_ID is gone" || return 0
+
+    # when
+    get_link "/jump?alias=dev_b&pane=%2512&session=$SESSION_ID&t=$LINK_TOKEN"
+
+    # then
+    check "502 (got: $RC)" '[ "$RC" = 502 ]'
+    check "the page says why (got: $OUT)" 'grep -qF "agent-jump: session $SESSION_ID is gone" <<< "$OUT"'
+    check "it stays open" '! grep -qF "window.close" <<< "$OUT"'
+    check "logged (got: $(link_log))" 'link_log | grep -qF "dev_b:%12: agent-jump: session $SESSION_ID is gone"'
+}
+
+scenario_link_says_why_it_landed_elsewhere() {
+    echo "Scenario: agent-jump --tmux-only lands on a closed worker's window: the \"Jumped elsewhere\" notification a click shows, and the page closes its tab: 200"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link 0 '{"workspace": "triage", "window": "4", "pane": "%470", "from": null, "note": "parser-fix1 was closed: its window"}' || return 0
+
+    # when
+    get_link "/jump?alias=dev_b&pane=%25523&session=$SESSION_ID&t=$LINK_TOKEN"
+
+    # then
+    expect_args -title "Jumped elsewhere"
+    check "a notification titled Jumped elsewhere (got: $(paste -sd ' ' "$S/notifier.args" 2>/dev/null))" 'cmp -s "$S/expected.args" "$S/notifier.args"'
+    check "its message: why (got: $(cat "$S/notifier.msg" 2>/dev/null))" '[ "$(cat "$S/notifier.msg")" = "parser-fix1 was closed: its window" ]'
+    check "200, the page closes its tab (got: $RC)" '[ "$RC" = 200 ] && grep -qF "window.close()" <<< "$OUT"'
+}
+
+scenario_link_traces_under_the_jump_handler_s_id() {
+    echo "Scenario: while the switch is on, a link's request (when it arrived) and the jump handler's answer are traced under the id and host the handler answered (one id for both)"
+
+    # given
+    given_sides
+    given_jump || return 0
+    given_link 0 "$SELECTED" || return 0
+    given_trace_switch $(( $(date +%s) + 3600 ))
+
+    # when
+    get_link "/jump?alias=dev_b&pane=%2512&session=$SESSION_ID&workspace=oncall&t=$LINK_TOKEN"
+
+    # then
+    check "the link's steps (got: $(steps agent-jump-link))" '[ "$(steps agent-jump-link)" = "start;answered" ]'
+    check "one id for the link and the handler (got: $(traced | cut -d" " -f2 | sort -u | paste -sd " " -))" '[ "$(traced | cut -d" " -f2 | sort -u | wc -l | tr -d " ")" = 1 ]'
+    check "start names the target (got: $(traced | grep " agent-jump-link start"))" 'traced | grep -qE "^mac mac-[0-9]{13} agent-jump-link start target=dev_b:%12 workspace=oncall$"'
+    check "answered: the result (got: $(traced | grep " agent-jump-link answered"))" 'traced | grep -qE "^mac mac-[0-9]{13} agent-jump-link answered result=focused$"'
+    check "every line on the format" '! traced | grep -q "^BAD: "'
+}
+
+# system_python — /usr/bin/python3 when it is 3.9 or newer (agent-mac-jump runs the client with
+# it: fbpython, the devservers' python3, forks a launcher and starts in ~50 ms, it in ~20), else empty
+system_python() {
+    if [ -x /usr/bin/python3 ] && /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 9))' 2>/dev/null; then
+        echo /usr/bin/python3
+    fi
+}
+
+scenario_send_works_under_the_system_python() {
+    echo "Scenario: devbridge send, run by the system python3 (3.9 on the devservers and the Mac), asks a server and prints its answer, as under the default python3"
+
+    # given
+    local py; py=$(system_python)
+    if [ -z "$py" ]; then pass "no /usr/bin/python3 >= 3.9 here: nothing to check"; return; fi
+    given_sides
+    start_server local "$LOCAL_PORT"
+
+    # when
+    local out rc=0
+    out=$(HOME="$S/local" "$py" "$BIN_DIR/devbridge" send _ping --port "$LOCAL_PORT" 2>&1) || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ "$rc" -eq 0 ]'
+    check "the same answer as under the default python3" \
+        '[ "$out" = "$(HOME="$S/local" "$BIN_DIR/devbridge" send _ping --port "$LOCAL_PORT" 2>&1)" ]'
+}
+
+scenario_send_to_a_port_nobody_listens_on_says_so_with_its_time() {
+    echo "Scenario: devbridge send to a port nobody listens on: exit 1, one stderr line '[YYYY-MM-DD HH:MM:SS] Connection refused on localhost:<port> — …' (agent-mac-jump reads it after the time), under either python3"
+
+    # given: a free port, nobody on it
+    local port py
+    port=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+
+    # when / then
+    local err rc
+    for py in "" $(system_python); do
+        rc=0
+        err=$(HOME="$T" $py "$BIN_DIR/devbridge" send --port "$port" _ping 2>&1 >/dev/null) || rc=$?
+        check "${py:-python3}: exit 1 (got $rc)" '[ "$rc" -eq 1 ]'
+        check "${py:-python3}: the line (got: $err)" \
+            '[[ "$err" =~ ^\[[0-9]{4}-[0-9]{2}-[0-9]{2}\ [0-9]{2}:[0-9]{2}:[0-9]{2}\]\ Connection\ refused\ on\ localhost:$port\ —\ is\ devbridge\ server\ running\?$ ]]'
+    done
+}
+
+run_suite "devbridge-test" "$@"
