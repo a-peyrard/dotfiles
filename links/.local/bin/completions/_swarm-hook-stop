@@ -1,0 +1,3 @@
+#compdef swarm-hook-stop
+
+_arguments '(- *)'{-h,--help}'[show the help]' '--runtime[codex: its side sessions skipped]:runtime:(codex)'

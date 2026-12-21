@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# tmux-layout-legacy-test — a tmux 3.8 resurrect save made restorable by tmux 3.7 (D28's rollback)
+# Covers: tmux-layout-legacy
+#
+# Usage: tmux-layout-legacy-test              Run all scenarios
+#        tmux-layout-legacy-test <name>       Run a specific scenario
+#        tmux-layout-legacy-test --list       List available scenarios
+#
+# tmux 3.8 writes #{window_layout} as JSON ({"V":2,…}); 3.7's select-layout refuses it ("invalid
+# layout") and resurrect brings split windows back as 80x1 panes. tmux-layout-legacy rewrites a
+# save's window lines with the old format, the one 3.8a itself gives a control client without
+# new-layouts (tmux -C). The goldens below are 3.8a's own answers (list-windows vs tmux -C
+# list-windows, 12-12): a pane, splits, nested splits, a floating pane (dropped, as 3.8a does), a
+# zoomed window. Saves live in a sandbox HOME; the live scenario uses a private tmux server.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux tmux-layout-legacy-test
+
+TOOL="$BIN_DIR/tmux-layout-legacy"
+T=""
+suite_teardown() {
+    tmux kill-server 2>/dev/null || true
+    if [ -n "$T" ]; then rm -rf "$T"; fi
+}
+
+# 3.8a's layouts (JSON) and what 3.8a gives a control client for each (old format)
+JSON=(
+    '{"V":2,"L":{"t":"p","w":160,"h":48,"x":0,"y":0,"a":true,"i":0,"I":"%0"}}'
+    '{"V":2,"L":{"t":"h","w":160,"h":48,"x":0,"y":0,"c":[{"t":"p","w":80,"h":48,"x":0,"y":0,"a":true,"i":0,"I":"%1"},{"t":"p","w":79,"h":48,"x":81,"y":0,"i":1,"I":"%2"}]}}'
+    '{"V":2,"L":{"t":"h","w":160,"h":48,"x":0,"y":0,"c":[{"t":"p","w":30,"h":48,"x":0,"y":0,"a":true,"i":0,"I":"%3"},{"t":"v","w":129,"h":48,"x":31,"y":0,"c":[{"t":"p","w":129,"h":8,"x":31,"y":0,"i":1,"I":"%4"},{"t":"p","w":129,"h":39,"x":31,"y":9,"i":2,"I":"%5"}]}]}}'
+    '{"V":2,"L":{"t":"v","w":160,"h":48,"x":0,"y":0,"c":[{"t":"p","w":160,"h":24,"x":0,"y":0,"a":true,"i":0,"I":"%6"},{"t":"h","w":160,"h":11,"x":0,"y":25,"c":[{"t":"p","w":80,"h":11,"x":0,"y":25,"i":1,"I":"%7"},{"t":"p","w":79,"h":11,"x":81,"y":25,"i":2,"I":"%9"}]},{"t":"p","w":160,"h":11,"x":0,"y":37,"i":3,"I":"%8"}]}}'
+    '{"V":2,"L":{"t":"h","w":160,"h":48,"x":0,"y":0,"c":[{"t":"p","w":80,"h":48,"x":0,"y":0,"a":true,"i":0,"I":"%10"},{"t":"p","w":38,"h":8,"x":4,"y":2,"i":2,"z":0,"I":"%12"},{"t":"p","w":79,"h":48,"x":81,"y":0,"i":1,"I":"%11"}]}}'
+    '{"V":2,"L":{"t":"h","w":160,"h":48,"x":0,"y":0,"c":[{"t":"p","w":80,"h":48,"x":0,"y":0,"l":0,"i":0,"I":"%13"},{"t":"p","w":79,"h":48,"x":81,"y":0,"a":true,"i":1,"I":"%14"}]}}'
+    '{"V":2,"L":{"t":"v","w":160,"h":48,"x":0,"y":0,"c":[{"t":"p","w":160,"h":48,"x":0,"y":0,"a":true,"i":0,"I":"%15"},{"t":"p","w":38,"h":8,"x":4,"y":2,"i":1,"z":0,"I":"%16"}]}}'
+)
+OLD=(
+    'cbfd,160x48,0,0,0'
+    '0b64,160x48,0,0{80x48,0,0,1,79x48,81,0,2}'
+    '154e,160x48,0,0{30x48,0,0,3,129x48,31,0[129x8,31,0,4,129x39,31,9,5]}'
+    '57e9,160x48,0,0[160x24,0,0,6,160x11,0,25{80x11,0,25,7,79x11,81,25,9},160x11,0,37,8]'
+    '02b7,160x48,0,0{80x48,0,0,10,79x48,81,0,11}'
+    '82be,160x48,0,0{80x48,0,0,13,79x48,81,0,14}'
+    '6634,160x48,0,0,15'
+)
+WHAT=(pane "two side by side" "a nested split, resized" "three rows, the middle split"
+      "a floating pane (dropped)" "a zoomed window" "a pane and a floating one")
+
+# fresh — a sandbox HOME with resurrect's save folder ($RDIR, XDG's default: no ~/.tmux/resurrect)
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+    RDIR="$T/home/.local/share/tmux/resurrect"
+    mkdir -p "$RDIR"
+}
+
+# save_with <file> <layout...> — a resurrect save, one window per layout (session main, index
+# 0..), a pane line and the state line around them; `last` points at it
+save_with() {
+    local name=$1 file="$RDIR/$1" i=0 layout; shift
+    for layout in "$@"; do
+        printf 'pane\tmain\t%d\t1\t:*\t0\t:%s\t1\tzsh\t:\n' "$i" "$T/home" >> "$file"
+        printf 'window\tmain\t%d\t:w%d\t1\t:*\t%s\t:\n' "$i" "$i" "$layout" >> "$file"
+        i=$((i + 1))
+    done
+    printf 'state\tmain\t\n' >> "$file"
+    ln -sfn "$name" "$RDIR/last"
+}
+
+# layouts <file> — its window lines' layouts, one a line
+layouts() { awk -F'\t' '$1 == "window" { print $7 }' "$1"; }
+
+run_tool() { HOME="$T/home" "$TOOL" "$@"; }
+
+scenario_it_should_give_the_layouts_tmux_3_8a_gives_its_old_clients() {
+    echo "Scenario: each 3.8a layout becomes what 3.8a gives tmux -C (a 3.7-readable layout)"
+    fresh
+    # given
+    save_with tmux_resurrect_20261213T100000.txt "${JSON[@]}"
+
+    # when
+    run_tool >/dev/null
+
+    # then
+    local got i
+    mapfile -t got < <(layouts "$(readlink -f "$RDIR/last")")
+    for i in "${!OLD[@]}"; do
+        check "${WHAT[$i]}: ${OLD[$i]} (got: ${got[$i]:-})" '[ "${got[$i]:-}" = "${OLD[$i]}" ]'
+    done
+}
+
+scenario_it_should_change_only_the_new_layouts() {
+    echo "Scenario: the other lines and the old-format layouts stay byte for byte"
+    fresh
+    # given: a 3.8a layout and an old one (a save mixing both: windows saved by 3.7b, by hand)
+    save_with tmux_resurrect_20261213T100000.txt "${JSON[2]}" "${OLD[1]}"
+    local before="$RDIR/tmux_resurrect_20261213T100000.txt"
+
+    # when
+    run_tool >/dev/null
+
+    # then
+    local after; after=$(readlink -f "$RDIR/last")
+    check "the window line's layout changed, the rest of it kept" \
+        '[ "$(awk -F"\t" -v OFS="\t" "\$1 == \"window\" { \$7 = \"L\" } 1" "$before")" = "$(awk -F"\t" -v OFS="\t" "\$1 == \"window\" { \$7 = \"L\" } 1" "$after")" ]'
+    check "the old-format layout as it was" '[ "$(layouts "$after" | sed -n 2p)" = "${OLD[1]}" ]'
+    check "the 3.8a one converted" '[ "$(layouts "$after" | sed -n 1p)" = "${OLD[2]}" ]'
+}
+
+scenario_it_should_point_last_at_the_rewritten_save_and_keep_the_original() {
+    echo "Scenario: last → the rewritten save, beside the original (resurrect restores last)"
+    fresh
+    # given
+    save_with tmux_resurrect_20261213T100000.txt "${JSON[1]}"
+    local orig; orig=$(cat "$RDIR/tmux_resurrect_20261213T100000.txt")
+
+    # when
+    local out; out=$(run_tool)
+
+    # then
+    check "last → tmux_resurrect_20261213T100000-legacy.txt (got: $(readlink "$RDIR/last"))" \
+        '[ "$(readlink "$RDIR/last")" = tmux_resurrect_20261213T100000-legacy.txt ]'
+    check "the original untouched" '[ "$(cat "$RDIR/tmux_resurrect_20261213T100000.txt")" = "$orig" ]'
+    check "it says what it did (got: $out)" '[[ "$out" == *"1 layout"*"tmux_resurrect_20261213T100000-legacy.txt"* ]]'
+}
+
+scenario_it_should_leave_a_save_without_new_layouts_alone() {
+    echo "Scenario: a save with no 3.8 layout (3.7b's): nothing written, last kept"
+    fresh
+    # given
+    save_with tmux_resurrect_20261213T100000.txt "${OLD[0]}" "${OLD[2]}"
+
+    # when
+    local out rc=0; out=$(run_tool) || rc=$?
+
+    # then
+    check "exit 0 (got: $rc)" '[ "$rc" = 0 ]'
+    check "last kept" '[ "$(readlink "$RDIR/last")" = tmux_resurrect_20261213T100000.txt ]'
+    check "no file written" '[ "$(ls "$RDIR" | wc -l)" = 2 ]'
+    check "it says so (got: $out)" '[[ "$out" == *"nothing to convert"* ]]'
+}
+
+scenario_it_should_write_nothing_on_a_dry_run() {
+    echo "Scenario: --dry-run shows each window's new layout, writes nothing"
+    fresh
+    # given
+    save_with tmux_resurrect_20261213T100000.txt "${JSON[2]}"
+
+    # when
+    local out; out=$(run_tool --dry-run)
+
+    # then
+    check "it shows main:0's old-format layout (got: $out)" '[[ "$out" == *"main:0"*"${OLD[2]}"* ]]'
+    check "last kept" '[ "$(readlink "$RDIR/last")" = tmux_resurrect_20261213T100000.txt ]'
+    check "no file written" '[ "$(ls "$RDIR" | wc -l)" = 2 ]'
+}
+
+scenario_it_should_convert_the_save_it_is_given() {
+    echo "Scenario: a save named on the command line, not last; last untouched"
+    fresh
+    # given
+    save_with tmux_resurrect_20261213T090000.txt "${OLD[0]}"
+    printf 'window\tmain\t0\t:w0\t1\t:*\t%s\t:\n' "${JSON[1]}" > "$RDIR/older.txt"
+
+    # when
+    run_tool "$RDIR/older.txt" >/dev/null
+
+    # then
+    check "older-legacy.txt holds the old format" '[ "$(layouts "$RDIR/older-legacy.txt")" = "${OLD[1]}" ]'
+    check "last kept" '[ "$(readlink "$RDIR/last")" = tmux_resurrect_20261213T090000.txt ]'
+}
+
+scenario_it_should_refuse_a_layout_it_cant_read() {
+    echo "Scenario: a broken layout: an error naming the window, nothing written"
+    fresh
+    # given
+    save_with tmux_resurrect_20261213T100000.txt '{"V":2,"L":{"t":"h","w":160'
+
+    # when
+    local out rc=0; out=$(run_tool 2>&1) || rc=$?
+
+    # then
+    check "exit 1 (got: $rc)" '[ "$rc" = 1 ]'
+    check "it names main:0 (got: $out)" '[[ "$out" == *"main:0"* ]]'
+    check "last kept" '[ "$(readlink "$RDIR/last")" = tmux_resurrect_20261213T100000.txt ]'
+    check "no file written" '[ "$(ls "$RDIR" | wc -l)" = 2 ]'
+}
+
+scenario_it_should_give_layouts_this_tmux_applies_at_their_sizes() {
+    echo "Scenario: live — this host's tmux ($(tmux -V)) applies each converted layout, every pane at its size"
+    fresh
+    # given: the tiled goldens' sizes, the converted save
+    save_with tmux_resurrect_20261213T100000.txt "${JSON[1]}" "${JSON[2]}" "${JSON[3]}"
+    run_tool >/dev/null
+    local got i n layout want
+    mapfile -t got < <(layouts "$(readlink -f "$RDIR/last")")
+    local -a sizes=("80x48 79x48" "30x48 129x8 129x39" "160x24 80x11 79x11 160x11")
+    tmux new-session -d -s s -x 160 -y 48
+
+    for i in 0 1 2; do
+        # when: a window with as many panes, the layout applied as resurrect does
+        n=$(wc -w <<< "${sizes[$i]}")
+        tmux new-window -d -t "s:$((i + 1))"
+        for _ in $(seq 2 "$n"); do tmux split-window -d -t "s:$((i + 1))"; tmux select-layout -t "s:$((i + 1))" tiled; done
+        layout=${got[$i]}
+        tmux select-layout -t "s:$((i + 1))" "$layout" 2>/dev/null || true
+
+        # then
+        want=$(tmux list-panes -t "s:$((i + 1))" -F '#{pane_width}x#{pane_height}' | tr '\n' ' ' | sed 's/ $//')
+        check "${WHAT[$((i + 1))]}: ${sizes[$i]} (got: $want)" '[ "$want" = "${sizes[$i]}" ]'
+    done
+}
+
+run_suite "tmux-layout-legacy tests" "$@"

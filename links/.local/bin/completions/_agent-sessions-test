@@ -1,0 +1,10 @@
+#compdef agent-sessions-test
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '-v[stream each suite'"'"'s own output]' \
+    '--live[include live_* scenarios (real agents)]' \
+    '(--list --coverage)--remote[run on that devserver]:server:_agent_servers' \
+    '(- *)--list[list the default suites]' \
+    '(- *)--coverage[the tool x suite matrix and the completion gate]' \
+    '*:suite:_agent_suites'

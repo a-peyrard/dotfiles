@@ -1,0 +1,58 @@
+# The agent tooling's private files: the public dotfiles don't get them (the Mac's dotfiles
+# session places them in dotfiles-private). They may name the company's internal tools; every
+# other file agent-sync ships must not (agent-sessions-test --coverage, with agent-site-lib's
+# names). $HOME-relative paths, one per line; a trailing / means the whole directory.
+# The private files whose own names are internal are listed in agent-tooling.private-files.site
+# (private itself, shipped by agent-sync): every reader of this list reads that one too.
+
+# The site's names and commands
+.local/bin/agent-site-lib
+.local/bin/agent_site.py
+.local/bin/agent-tooling.private-files.site
+# Internal through and through: the devservers' sync, the doctor (that sync's state, the
+# devserver list, its ping), the urgent DM, codex's site hooks, the agents layout, PARA renames
+.local/bin/agent-sync
+.local/bin/agent-sync-test
+.local/bin/completions/_agent-sync
+.local/bin/agent-doctor
+.local/bin/agent-doctor-test
+.local/bin/completions/_agent-doctor
+.local/bin/agent-urgent
+.local/bin/agent-urgent-test
+.local/bin/completions/_agent-urgent
+.local/bin/agent-codex-hooks
+.local/bin/agent-codex-hooks-test
+.local/bin/completions/_agent-codex-hooks
+.local/bin/completions/_agent-codex-hooks-test
+.local/bin/agents-layout
+.local/bin/agents-layout-test
+.local/bin/completions/_agents-layout
+.local/bin/completions/_agents-layout-test
+.local/bin/para-rename
+.local/bin/para-rename-test
+.local/bin/completions/_para-rename
+.local/bin/completions/_para-rename-test
+# The skills agent-sync ships (private on the Mac, in dotfiles-private's links/.agents/skills)
+.claude/skills/swarm/
+.claude/skills/debate/
+.claude/skills/agent-doctor/
+.claude/skills/agent-tour/
+.claude/skills/urgent-ping/
+.claude/skills/quiet-mode/
+# The tooling's templates (servers.toml names the devservers; muse's and codex's hooks): private
+# on the Mac already, the public repo ignores links/.config/agent-sessions/
+.config/agent-sessions/
+# Fixtures: real captures
+.local/bin/agent-detect-fixtures/
+.local/bin/agent-hooks-fixtures/
+.local/bin/agent-metrics-fixtures/
+.local/bin/agent-copy-fixtures/
+.local/bin/agent-tower-fixtures/
+# Outside the manifest, private on the Mac already
+.local/bin/erepo
+.local/bin/erepo-test
+# erepo's completion, shipped with completions/: it names the repos erepo clones
+.local/bin/completions/_erepo
+.local/bin/watch-diff
+.local/bin/watch-diff-test
+.local/bin/completions/_watch-diff

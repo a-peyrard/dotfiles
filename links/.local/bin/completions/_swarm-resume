@@ -1,0 +1,11 @@
+#compdef swarm-resume
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--id[the swarm]:swarm id:_agent_swarm_ids' \
+    '--name[the worker to bring back]:name:_agent_swarm_names' \
+    '--session[the agent session to resume (default: the last snapshot'"'"'s)]:session id:' \
+    '--restart[a live worker: restart it in its own pane]' \
+    '--workspace[open it in this workspace]:workspace:_agent_tmux_sessions' \
+    '--no-wait[return at once, not once its composer shows]' \
+    '--pane[bring it back in this pane, respawned]:pane:'

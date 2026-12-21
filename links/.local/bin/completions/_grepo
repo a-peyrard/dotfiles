@@ -1,0 +1,24 @@
+#compdef grepo
+
+local curcontext=$curcontext state line
+typeset -A opt_args
+_arguments -C '(- *)'{-h,--help}'[show the help]' '1:subcommand:->cmd' '*:: :->args' && return
+case $state in
+    cmd)
+        local -a subs
+        subs=('add:register a repo' 'new:create a worktree on agent/<task>'
+              'rm:remove a worktree (and its branch)' 'list:list the worktrees'
+              'cleanup:remove every worktree' 'repos:list the registered repos')
+        _describe -t subcommands subcommand subs ;;
+    args)
+        case $line[1] in
+            add) _arguments '1:name:' '2:url or path:_files' ;;
+            new) _arguments '--base[branch off this ref]:ref:' \
+                     '(-d --destination)'{-d,--destination}'[the worktree path]:path:_directories' \
+                     '--no-fetch[skip the fetch]' '1:repo:' '2:task:' ;;
+            rm) _arguments '(-f --force)'{-f,--force}'[remove even if dirty]' \
+                    '--keep-branch[keep the agent/<task> branch]' '1:repo:' '2:task:' ;;
+            list) _arguments '-v[age, session, window]' '1:repo:' ;;
+            cleanup) _arguments '1:repo:' ;;
+        esac ;;
+esac

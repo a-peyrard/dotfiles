@@ -1,0 +1,538 @@
+#!/usr/bin/env bash
+# agent-thaw — Resume frozen coding-agent sessions after reboot + tmux-resurrect
+#
+# Reads a snapshot manifest from agent-freeze (newest 'last' by default, or a
+# specific one via --from), matches window_name:pane_index to current tmux
+# panes, and sends the runtime-appropriate resume command into each (claude
+# --resume / muse resume / codex resume). Staggers launches to avoid load spikes. Use
+# --list to see history and recover from an earlier snapshot.
+#
+# The agents can't start without the user's certificate where the site issues one (a dev
+# server's appears only once the user logs in, also after a reboot: on 2026-12-05 every resume
+# at boot died without it). So before the first resume thaw waits for it, up to
+# AGENT_THAW_CERT_WAIT; if it never comes, it resumes nothing and says so where the user looks
+# (each pane, a dead letter, its output), with the command to run once logged in. That wait goes
+# on in the background, its output in agent-thaw.log: the restore hook runs agent-thaw, and a
+# wait there held tmux-resurrect's restore open.
+#
+# A resume says ✓ only once its agent still runs AGENT_THAW_ALIVE_AFTER seconds after it (one
+# wait for them all, after the last): typed, it had said ✓ also for those that died at once.
+#
+# A swarm worker comes back through swarm-resume, in its restored pane: its launcher's environment
+# (SWARM_*, quiet), turn-end marker and death trailer; typed, it came back plain. If swarm-resume
+# fails, its resume is typed, as for any agent.
+#
+# An agent that runs again gets its nvim card pane back, as agent-freeze saw it: tmux-resurrect
+# brings that nvim back unpaired, or as a bare shell (an nvc-started nvim is saved with no
+# command). nvc pairs it again and shows its file; a bare shell runs nvim first.
+#
+# Usage: agent-thaw [--dry-run] [--delay SECS] [--no-stagger] [--from SNAP] [--list]
+# Env: AGENT_THAW_CERT_WAIT, AGENT_THAW_CERT_POLL, AGENT_THAW_CERT, AGENT_SITE_LIB,
+#      AGENT_THAW_ALIVE_AFTER (see --help)
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+SNAP_DIR="$HOME/.cache/agent-sessions/snapshots"
+LAST_LINK="$SNAP_DIR/last"
+THAW_LOG="$HOME/.cache/agent-sessions/agent-thaw.log"   # the background run's output
+ARGS=("$@")
+
+die() { echo "agent-thaw: $1" >&2; exit 1; }
+
+# unread_edit: unread.json under its lock, replaced atomically (F9); deadletter; resume_cmd_for
+#   (each runtime's resume command: wrapped here in `cd <cwd> && …`)
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"
+info() { echo "agent-thaw: $1" >&2; }
+# Our siblings (nvc) by name, found here last: tmux.service's PATH has no ~/.local/bin; a PATH
+# that has them (or a test's stubs) wins
+PATH="$PATH:${BASH_SOURCE[0]%/*}"
+# The site's user certificate (site_user_cert): agent-site-lib, private, as it names the site's path
+. "${AGENT_SITE_LIB:-${BASH_SOURCE[0]%/*}/agent-site-lib}" 2>/dev/null || true
+
+DRY_RUN=false
+DELAY=5
+STAGGER=true
+FROM=""
+LIST=false
+CERT_WAIT="${AGENT_THAW_CERT_WAIT:-1800}"
+CERT_POLL="${AGENT_THAW_CERT_POLL:-10}"
+ALIVE_AFTER="${AGENT_THAW_ALIVE_AFTER:-10}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run) DRY_RUN=true; shift ;;
+        --delay) DELAY="$2"; shift 2 ;;
+        --no-stagger) STAGGER=false; shift ;;
+        --from) FROM="$2"; shift 2 ;;
+        --list) LIST=true; shift ;;
+        -h|--help)
+            echo "Usage: agent-thaw [--dry-run] [--delay SECS] [--no-stagger]"
+            echo "                  [--from SNAPSHOT] [--list]"
+            echo ""
+            echo "Resume coding-agent sessions (claude, muse, codex) captured by"
+            echo "agent-freeze after a reboot."
+            echo "Matches frozen sessions to tmux panes by window name + pane index."
+            echo "Defaults to the newest snapshot ('last'); use --list/--from to pick"
+            echo "an earlier one if the latest freeze captured a bad/partial state."
+            echo ""
+            echo "Options:"
+            echo "  --dry-run        Show what would be resumed without doing it"
+            echo "  --delay SECS     Seconds between launches (default: 5)"
+            echo "  --no-stagger     Launch all at once (not recommended)"
+            echo "  --from SNAPSHOT  Thaw from a specific snapshot (path, or basename with or without .json)"
+            echo "  --list           List available snapshots, newest first"
+            echo ""
+            echo "The user's certificate: where the site issues one (agent-site-lib's"
+            echo "site_user_cert names it: a dev server's appears only once you log in),"
+            echo "the agents can't start without it. Before the first resume, thaw waits for"
+            echo "it; if it doesn't come, it resumes nothing, writes on each pane and in a dead"
+            echo "letter the command to run once logged in (agent-thaw --from <its snapshot>),"
+            echo "and exits 3. It waits in the background (in a session of its own: setsid,"
+            echo "else python3), its output in $THAW_LOG, and returns at once, saying so (the"
+            echo "restore hook runs it). A host that issues none (a laptop: site_user_cert"
+            echo "prints nothing), or without agent-site-lib, doesn't wait. --dry-run doesn't"
+            echo "wait: it says whether a real run would."
+            echo ""
+            echo "A resume is ✓ once its agent still runs AGENT_THAW_ALIVE_AFTER seconds after"
+            echo "the last resume; ✗ otherwise, with its pane's last lines (the agent's error)."
+            echo "Run again, thaw resumes those again: it skips a pane whose agent runs."
+            echo ""
+            echo "A swarm worker (the snapshot's swarm_worker) comes back through swarm-resume"
+            echo "(--pane: in its restored pane, respawned, with its launcher's environment);"
+            echo "if swarm-resume fails, thaw types its resume, and says so."
+            echo ""
+            echo "Each running agent frozen with an nvim card pane (agent-freeze records its"
+            echo "pane index and file) gets it back: at that index in its window, an nvim is"
+            echo "paired again (nvc pair), a bare shell runs nvim first (paired once it answers,"
+            echo "up to 30 s); then it shows its file (nvc <file>:<line>) if it's still there;"
+            echo "nothing there is skipped and said. nvc runs with TMUX_PANE = the agent's pane;"
+            echo "then nvc clean once, if tmux lists its panes. The summary counts the files"
+            echo "not shown (\"nvim: 2 of 4 files not shown\"), each said above it."
+            echo ""
+            echo "Env: AGENT_THAW_CERT_WAIT    seconds to wait for the certificate (default 1800)"
+            echo "     AGENT_THAW_CERT_POLL    seconds between two looks (default 10)"
+            echo "     AGENT_THAW_CERT         the certificate file, instead of the site's (empty: none)"
+            echo "     AGENT_SITE_LIB          agent-site-lib (default: beside this script)"
+            echo "     AGENT_THAW_ALIVE_AFTER  seconds after the last resume before the check (default 10)"
+            echo ""
+            echo "Exit: 0 done (sessions skipped included), 1 no snapshot or a bad flag,"
+            echo "      2 a resumed agent not running, 3 deferred: no user certificate"
+            echo ""
+            echo "Snapshots: $SNAP_DIR (newest = 'last')"
+            exit 0
+            ;;
+        *) die "unknown flag: $1" ;;
+    esac
+done
+
+if $LIST; then
+    shopt -s nullglob
+    snaps=("$SNAP_DIR"/frozen_*.json)
+    shopt -u nullglob
+    [[ ${#snaps[@]} -eq 0 ]] && die "no snapshots in $SNAP_DIR"
+
+    lastreal=""
+    [[ -L "$LAST_LINK" ]] && lastreal=$(readlink "$LAST_LINK")
+
+    ls -1t "$SNAP_DIR"/frozen_*.json | while read -r f; do
+        b=$(basename "$f")
+        fa=$(jq -r '.frozen_at' "$f" 2>/dev/null)
+        n=$(jq '.sessions | length' "$f" 2>/dev/null)
+        marker=""; [[ "$b" == "$lastreal" ]] && marker="  <- last"
+        printf '  %-34s  %s  %2s sessions%s\n' "$b" "$fa" "$n" "$marker"
+    done
+    exit 0
+fi
+
+# Resolve which snapshot to thaw from: --from <path|basename, .json optional>, else newest (last)
+if [[ -n "$FROM" ]]; then
+    if [[ -f "$FROM" ]]; then MANIFEST_FILE="$FROM"
+    elif [[ -f "$SNAP_DIR/$FROM" ]]; then MANIFEST_FILE="$SNAP_DIR/$FROM"
+    elif [[ -f "$SNAP_DIR/$FROM.json" ]]; then MANIFEST_FILE="$SNAP_DIR/$FROM.json"
+    else die "snapshot not found: $FROM"; fi
+else
+    MANIFEST_FILE="$LAST_LINK"
+fi
+[[ -e "$MANIFEST_FILE" ]] || die "no frozen sessions — run agent-freeze first"
+
+manifest=$(cat "$MANIFEST_FILE")
+frozen_at=$(echo "$manifest" | jq -r '.frozen_at')
+snap_name=$(basename "$(readlink -f "$MANIFEST_FILE")")
+# One session per frozen position, the newest (N1): snapshots from before the
+# freeze fix hold several per pane, and two resumes would be typed into one shell.
+sessions=$(echo "$manifest" | jq -c '.sessions | group_by([.tmux_session, .window_index, .pane_index])
+    | map(max_by(.status_since // "")) | sort_by(.window_index, .pane_index)')
+session_count=$(echo "$sessions" | jq 'length')
+dropped=$(( $(echo "$manifest" | jq '.sessions | length') - session_count ))
+
+info "manifest from $frozen_at ($snap_name) — $session_count sessions$([ $dropped -gt 0 ] && echo " ($dropped older duplicate(s) dropped)")"
+
+# Resolve cwd for a session_id from Claude's conversation logs
+resolve_cwd() {
+    local sid="$1"
+    local match cwd
+    match=$(find "$HOME/.claude/projects" -name "${sid}.jsonl" 2>/dev/null | head -1)
+    [[ -z "$match" ]] && return
+    cwd=$(grep -m1 '"cwd"' "$match" 2>/dev/null | jq -r '.cwd // empty' 2>/dev/null)
+    [[ -n "$cwd" ]] && echo "$cwd"
+}
+
+# Build a lookup: window_name → window_index (current tmux state)
+declare -A current_windows
+while IFS=$'\t' read -r wname widx; do
+    current_windows["$wname"]="$widx"
+done < <(tmux list-windows -a -F '#{window_name}	#{session_name}:#{window_index}' 2>/dev/null)
+
+# restore_pane_options <target> <old pane> <worker> <todo> <orchestrator> <swarm quiet> <notify quiet>
+# — what tmux-resurrect doesn't restore of a pane, from the snapshot: its TODO card (@todo), an
+# orchestrator's mark (@notify_orchestrator: pings only for the turns he started, T1), its mutes
+# (a quiet worker's @swarm_quiet, 0 for one made loud; its own @notify_quiet), and for a swarm
+# worker its tag (@swarm_worker) and its line in its swarm's panes.txt, from the pane number
+# before the restart to the new one (under swarm-spawn's lock), so its lead reaches it by name
+# again. The worker comes back without its launcher's SWARM_* (a hand-in needs swarm-respond --id
+# --name) until swarm-resume.
+restore_pane_options() {
+    local target="$1" old="$2" worker="$3" todo="$4" orchestrator="$5" swarm_quiet="$6" notify_quiet="$7" new d
+    if [ -n "$todo" ]; then tmux set -p -t "$target" @todo "$todo"; fi
+    if [ -n "$orchestrator" ]; then tmux set -p -t "$target" @notify_orchestrator "$orchestrator"; fi
+    if [ -n "$swarm_quiet" ]; then tmux set -p -t "$target" @swarm_quiet "$swarm_quiet"; fi
+    if [ -n "$notify_quiet" ]; then tmux set -p -t "$target" @notify_quiet "$notify_quiet"; fi
+    [ -n "$worker" ] || return 0
+    tmux set -p -t "$target" @swarm_worker "$worker"
+
+    new=$(tmux display-message -t "$target" -p '#{pane_id}') || return 0
+    d=$(swarm_dir "${worker%/*}")
+    [ -n "$old" ] && [ "$old" != "$new" ] && [ -f "$d/panes.txt" ] || return 0
+    (
+        flock -x 200
+        awk -F: -v n="${worker#*/}" -v o="$old" -v w="$new" 'BEGIN { OFS = ":" }
+            $1 == n && $2 == "local" && $3 == o { $3 = w } { print }' \
+            "$d/panes.txt" > "$d/panes.txt.tmp" && mv "$d/panes.txt.tmp" "$d/panes.txt"
+    ) 200>"$d/.panes.lock"
+}
+
+# The user's certificate, the file the agents need to start: $AGENT_THAW_CERT if set (empty:
+# none), else the site's; none on a host that issues none
+if [[ -n "${AGENT_THAW_CERT+set}" ]]; then
+    cert="$AGENT_THAW_CERT"
+elif declare -F site_user_cert >/dev/null; then
+    cert=$(site_user_cert) || cert=""
+else
+    cert=""
+fi
+
+# A wait for it goes on in the background, in a session of its own, and this run returns at once:
+# the restore hook (tmux-resurrect's post-restore-all) runs agent-thaw, and a wait there held
+# resurrect's restore, its spinner, open. setsid(1) where there is one: run with & (no job control,
+# not a group leader), it doesn't fork, so $! is that run's pid (a python launcher can fork: its
+# pid would be the launcher's); else python, as macOS has no setsid(1) (a group leader can't
+# setsid: EPERM, so it forks first). With neither, it waits here.
+if command -v setsid >/dev/null; then
+    detach=(setsid)
+elif command -v python3 >/dev/null; then
+    detach=(python3 -c 'import os, sys
+try:
+    os.setsid()
+except OSError:
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+os.execvp(sys.argv[1], sys.argv[1:])')
+else
+    detach=()
+fi
+if [[ -n "$cert" && ! -e "$cert" ]] && ! $DRY_RUN && [[ -z "${AGENT_THAW_IN_BACKGROUND:-}" ]] \
+    && [[ ${#detach[@]} -gt 0 ]]; then
+    mkdir -p "${THAW_LOG%/*}"
+    AGENT_THAW_IN_BACKGROUND=1 "${detach[@]}" "${BASH_SOURCE[0]}" ${ARGS[@]+"${ARGS[@]}"} \
+        < /dev/null > "$THAW_LOG" 2>&1 &
+    info "no user certificate yet ($cert): waiting for it in the background, pid $!, log $THAW_LOG"
+    exit 0
+fi
+
+# the background run's log ends with how it ended
+if [[ -n "${AGENT_THAW_IN_BACKGROUND:-}" ]]; then trap 'info "exited $?"' EXIT; fi
+
+# cert_ready — true when the agents can start: no certificate to wait for, or it's there. The
+# first call waits for it, up to CERT_WAIT seconds; the answer is kept for the next ones.
+cert_state=""
+cert_ready() {
+    if [[ -z "$cert_state" ]]; then
+        cert_state=ready
+        if [[ -n "$cert" && ! -e "$cert" ]]; then
+            info "waiting up to $CERT_WAIT s for the user certificate ($cert): no agent starts without it"
+            local deadline=$((SECONDS + CERT_WAIT))
+            while [[ ! -e "$cert" ]]; do
+                if [[ $SECONDS -ge $deadline ]]; then cert_state=missing; break; fi
+                sleep "$CERT_POLL"
+            done
+        fi
+    fi
+    [[ "$cert_state" == ready ]]
+}
+
+# tell_deferred <target> <session> — say on the pane's screen (written to its terminal: its shell
+# reads nothing) that its agent wasn't resumed, where the user looks for it once logged in
+tell_deferred() {
+    local tty
+    tty=$(tmux display-message -t "$1" -p '#{pane_tty}' 2>/dev/null) && [[ -n "$tty" ]] || return 0
+    printf '\r\nagent-thaw: %s not resumed: no user certificate. Once logged in, run: agent-thaw --from %s\r\n' \
+        "$2" "$snap_name" > "$tty" 2>/dev/null || true
+}
+
+# reopen_nvim <agent pane> <nvim> <what> — the agent's nvim card pane as frozen ({pane_index,
+# file}): the pane at that index in the agent's window. An nvim there is paired again; a bare
+# shell runs nvim first. Then it shows the file (or directory) if it's still there: a name that
+# isn't a path (diffview://, term://, no name) or one deleted is skipped. nvc's interface (the
+# nvim session's, 2026-12-11): nvc pair, then nvc <file>:<line>, with TMUX_PANE = the agent's
+# pane, never another's. Returns 0 only when it showed the file: the summary counts the others.
+nvc_ran=false
+reopen_nvim() {
+    local agent what="$3" idx file found pane cmd engine how wait out deadline
+    agent=$(tmux display-message -t "$1" -p '#{pane_id}' 2>/dev/null) || return 1
+    idx=$(jq -r '.pane_index' <<< "$2")
+    file=$(jq -r '.file // ""' <<< "$2")
+    found=$(tmux list-panes -t "$agent" -F '#{pane_index} #{pane_id} #{pane_current_command}' 2>/dev/null |
+        awk -v i="$idx" '$1 == i { print $2, $3 }')
+    if [[ -z "$found" ]]; then info "  nvim beside $what: skipped, no pane $idx in its window"; return 1; fi
+    pane="${found%% *}" cmd="${found#* }"
+    if [[ "$pane" == "$agent" ]]; then info "  nvim beside $what: skipped, pane $idx is the agent's"; return 1; fi
+
+    case "$cmd" in
+        nvim) how="paired again" wait=30 ;;
+        bash|zsh|sh|fish)
+            engine=$(agent_pane_engine "$pane")
+            if [[ -n "$engine" && "$engine" != unknown ]]; then
+                info "  nvim beside $what: skipped, pane $idx runs $engine"; return 1
+            fi
+            tmux respawn-pane -k -t "$pane" "$(command -v nvim || echo nvim)"
+            how="started nvim, paired" wait=30 ;;
+        *) info "  nvim beside $what: skipped, pane $idx runs $cmd"; return 1 ;;
+    esac
+
+    # nvc pair succeeds once the nvim answers on its socket: the ready signal, retried 30 s (a
+    # started one took up to ~12 s with its plugins, under load; right after a restart a re-run
+    # one is slow too). Not its pane's command, nor an nvc-me
+    # file: respawned, the pane keeps its id, and the old nvim's file may still be there.
+    nvc_ran=true
+    deadline=$((SECONDS + wait))
+    until out=$(TMUX_PANE="$agent" nvc pair 2>&1); do
+        if [[ $SECONDS -ge $deadline ]]; then info "  nvim beside $what: pane $idx not paired within $wait s: $out"; return 1; fi
+        sleep 1
+    done
+    if [[ -z "$file" || ! -e "${file%:*}" ]]; then
+        info "  nvim beside $what: pane $idx $how; its file (${file:-none}) isn't there"
+        return 1
+    fi
+    if ! out=$(TMUX_PANE="$agent" nvc "$file" 2>&1); then
+        info "  nvim beside $what: pane $idx $how; nvc couldn't show $file: $out"
+        return 1
+    fi
+    info "  nvim beside $what: pane $idx $how, showing $file"
+}
+
+# swarm_resume_into <pane> <worker> <session> — the swarm worker (<swarm id>/<name>) back through
+# swarm-resume, in that pane, respawned: its launcher's environment (SWARM_*, quiet), turn-end
+# marker and death trailer, its tag, card and panes.txt line (typed, claude --resume brought it
+# back plain: 2026-12-06); a launcher gone, swarm-resume rebuilds it from the snapshot. A tag an
+# earlier thaw left on this shell (its typed resume died; no agent runs here: checked) is stale:
+# swarm-resume would take it for the worker alive. Fails saying why; says what swarm-resume said.
+swarm_resume_into() {
+    local err
+    if [[ "$(tmux show -pv -t "$1" @swarm_worker 2>/dev/null)" == "$2" ]]; then tmux set -pu -t "$1" @swarm_worker; fi
+    if ! err=$(swarm-resume --id "${2%/*}" --name "${2#*/}" --session "$3" --pane "$1" --no-wait 2>&1 >/dev/null); then
+        info "    (swarm-resume failed: $(tail -n 1 <<< "$err"); typing its resume instead)"
+        return 1
+    fi
+    if [[ -n "$err" ]]; then info "    ($err)"; fi
+}
+
+restored=0
+failed=0
+deferred=0
+unread_new=()
+# The panes resumed into (by id: swarm-resume respawns a pane, same id; one that closes shifts the
+# indices after it), what each resumes, its nvim, and "<worker> <session>" for one swarm-resume took
+resumed=() resumed_what=() resumed_nvim=() resumed_worker=()
+
+while IFS= read -r entry; do
+    session_id=$(echo "$entry" | jq -r '.session_id')
+    window_name=$(echo "$entry" | jq -r '.window_name')
+    window_index=$(echo "$entry" | jq -r '.window_index')
+    pane_index=$(echo "$entry" | jq -r '.pane_index')
+    tmux_session=$(echo "$entry" | jq -r '.tmux_session')
+    is_unread=$(echo "$entry" | jq -r '.unread')
+    status=$(echo "$entry" | jq -r '.status')
+    runtime=$(echo "$entry" | jq -r '.runtime // "claude"')   # default for legacy snapshots
+    cwd=$(echo "$entry" | jq -r '.cwd // empty')
+    [[ -z "$cwd" ]] && cwd=$(resolve_cwd "$session_id")
+    old_pane=$(echo "$entry" | jq -r '.pane_id // empty')        # older snapshots: none of these
+    worker=$(echo "$entry" | jq -r '.swarm_worker // empty')
+    todo=$(echo "$entry" | jq -r '.todo // empty')
+    orchestrator=$(echo "$entry" | jq -r '.notify_orchestrator // empty')
+    swarm_quiet=$(echo "$entry" | jq -r '.swarm_quiet // empty')
+    notify_quiet=$(echo "$entry" | jq -r '.notify_quiet // empty')
+    nvim=$(echo "$entry" | jq -c '.nvim // empty')
+
+    if ! resume="$(resume_cmd_for "$runtime" "$session_id")"; then
+        info "SKIP ${session_id:0:8} — unknown runtime '$runtime'"
+        failed=$((failed + 1))
+        continue
+    fi
+
+    # Strategy 1: exact position (session:window_index.pane_index)
+    target="${tmux_session}:${window_index}.${pane_index}"
+    actual_name=$(tmux display-message -t "$target" -p '#{window_name}' 2>/dev/null) || actual_name=""
+
+    if [[ "$actual_name" != "$window_name" ]]; then
+        # Strategy 2: find window by name, use same pane index
+        if [[ -n "${current_windows[$window_name]:-}" ]]; then
+            target="${current_windows[$window_name]}.${pane_index}"
+            actual_name=$(tmux display-message -t "$target" -p '#{window_name}' 2>/dev/null) || actual_name=""
+        fi
+    fi
+
+    if [[ "$actual_name" != "$window_name" ]]; then
+        info "SKIP ${session_id:0:8} — window '$window_name' not found"
+        failed=$((failed + 1))
+        continue
+    fi
+
+    # Check pane is ready (shell prompt, not already running something)
+    fg_cmd=$(tmux display-message -t "$target" -p '#{pane_current_command}' 2>/dev/null) || fg_cmd=""
+    case "$fg_cmd" in
+        bash|zsh|sh|fish) ;;
+        *)
+            info "SKIP ${session_id:0:8} — pane $target running '$fg_cmd', not a shell"
+            failed=$((failed + 1))
+            continue
+            ;;
+    esac
+    # A swarm worker's launcher is a bash running the agent as its child (one process
+    # group): tmux reports bash, but what we type lands in the agent's composer.
+    engine=$(agent_pane_engine "$target")
+    if [[ -n "$engine" && "$engine" != unknown ]]; then
+        info "SKIP ${session_id:0:8} — pane $target runs $engine (under '$fg_cmd'), not a shell"
+        failed=$((failed + 1))
+        continue
+    fi
+
+    if $DRY_RUN; then
+        info "  would resume ${session_id:0:8} ($runtime) in $target ($window_name:$pane_index) [was: $status]$([ "$is_unread" = "true" ] && echo " (unread)")$([ -n "$cwd" ] && echo " cwd=$cwd")$([ -n "$worker" ] && echo " worker=$worker")$([ -n "$todo" ] && echo " todo=$todo")"
+    elif ! cert_ready; then
+        tell_deferred "$target" "${session_id:0:8} ($runtime)"
+        deferred=$((deferred + 1))
+    else
+        pane=$(tmux display-message -t "$target" -p '#{pane_id}')
+        via=""
+        if [[ -n "$worker" ]] && swarm_resume_into "$pane" "$worker" "$session_id"; then
+            via=" through swarm-resume"
+        elif [[ -n "$cwd" && -d "$cwd" ]]; then
+            tmux send-keys -t "$pane" "cd $(printf '%q' "$cwd") && $resume" Enter
+        else
+            tmux send-keys -t "$pane" "$resume" Enter
+            [[ -n "$cwd" ]] && info "    (cwd $cwd no longer exists, resuming from current dir)"
+        fi
+        info "  resuming $window_name:$pane_index → ${session_id:0:8} ($runtime) [was: $status]$([ -n "$cwd" ] && echo " cwd=$cwd")$via"
+        resumed+=("$pane") resumed_what+=("$window_name:$pane_index → ${session_id:0:8} ($runtime)")
+        resumed_nvim+=("$nvim") resumed_worker+=("${via:+$worker $session_id}")
+        # after swarm-resume: the same tag and card again; its panes.txt line names this pane
+        # already, so the old one's rewrite finds nothing
+        restore_pane_options "$pane" "$old_pane" "$worker" "$todo" "$orchestrator" "$swarm_quiet" "$notify_quiet" || info "    (its pane options not restored)"
+
+        # the mark is the new pane's id: the frozen one died with the old server
+        if [[ "$is_unread" == "true" ]]; then
+            unread_new+=("$pane")
+        fi
+
+        restored=$((restored + 1))
+
+        if $STAGGER && [[ $restored -lt $session_count ]]; then
+            sleep "$DELAY"
+        fi
+    fi
+done < <(echo "$sessions" | jq -c '.[]')
+
+if [[ $deferred -gt 0 ]]; then
+    # Nothing typed, nothing set: the snapshot stays for the run named
+    why="deferred: $deferred session(s) not resumed, no user certificate after $CERT_WAIT s ($cert); once logged in, run: agent-thaw --from $snap_name"
+    info "$why"
+    deadletter thaw - "$why"
+    exit 3
+fi
+
+if ! $DRY_RUN; then
+    # Restore unread state
+    if [[ ${#unread_new[@]} -gt 0 ]]; then
+        unread_edit --argjson new "$(printf '%s\n' "${unread_new[@]}" | jq -R . | jq -s .)" '$new'
+        info "restored ${#unread_new[@]} unread markers"
+    fi
+    # prefix u's protections last until you leave the window, and a restart is leaving it;
+    # kept, their pane ids (the old server's) could protect a new pane that reuses one
+    unread_edit --protected '[]'
+
+    # ✓ only for an agent still up a little after its resume, one wait for them all: an agent
+    # that can't start (no user certificate: 2026-12-05) dies within seconds. Its pane keeps its
+    # card, tag and unread mark: it's still that session's place, for the run that resumes it again.
+    died=0 running=()
+    if [[ $restored -gt 0 ]]; then
+        sleep "$ALIVE_AFTER"
+        for i in "${!resumed[@]}"; do
+            engine=$(agent_pane_engine "${resumed[$i]}")
+            if [[ -n "$engine" && "$engine" != unknown ]]; then
+                info "  ✓ ${resumed_what[$i]} running"
+                running[$i]=1
+            elif [[ -n "${resumed_worker[$i]}" ]] && ! tmux list-panes -a -F '#{pane_id}' | grep -qxF "${resumed[$i]}"; then
+                # its launcher ended with its agent, and its pane with it
+                read -r worker session_id <<< "${resumed_worker[$i]}"
+                info "  ✗ ${resumed_what[$i]} not running $ALIVE_AFTER s after its resume; its pane closed: its launcher left its last lines in $(swarm_dir "${worker%/*}")/error-${worker#*/}.md; swarm-resume --id ${worker%/*} --name ${worker#*/} --session $session_id brings it back"
+                died=$((died + 1))
+            else
+                info "  ✗ ${resumed_what[$i]} not running $ALIVE_AFTER s after its resume; its pane's last lines:"
+                { tmux capture-pane -p -t "${resumed[$i]}" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -n 4 | sed 's/^/      /' >&2; } || true
+                died=$((died + 1))
+            fi
+        done
+    fi
+
+    # Each running agent's nvim card pane back (nvc's stale files cleaned after, once)
+    cards=0 unshown=0
+    for i in "${!resumed[@]}"; do
+        [[ -n "${resumed_nvim[$i]}" ]] || continue
+        cards=$((cards + 1))
+        if [[ -z "${running[$i]:-}" ]]; then
+            info "  nvim beside ${resumed_what[$i]}: not reopened, its agent isn't running"
+            unshown=$((unshown + 1))
+        elif ! reopen_nvim "${resumed[$i]}" "${resumed_nvim[$i]}" "${resumed_what[$i]}"; then
+            unshown=$((unshown + 1))
+        fi
+    done
+    # nvc clean takes a pane tmux doesn't list for dead: only when tmux lists panes (one it can't
+    # reach would cost every pairing file on the host). It reads no TMUX_PANE.
+    if $nvc_ran; then
+        if [[ -n "$(tmux list-panes -a -F '#{pane_id}' 2>/dev/null)" ]]; then
+            env -u TMUX_PANE nvc clean >/dev/null 2>&1 || true
+        else
+            info "  nvc clean skipped: tmux listed no pane (it would have taken every nvim's pairing for dead)"
+        fi
+    fi
+
+    # Snapshot is kept (history) — do NOT remove it; next freeze adds new ones
+    # and agent-freeze prunes to KEEP_N.
+
+    info "done: $((restored - died)) resumed$([ $died -gt 0 ] && echo ", $died not running"), $failed skipped$([ $unshown -gt 0 ] && echo "; nvim: $unshown of $cards files not shown")"
+    if [[ $died -gt 0 ]]; then
+        why="$died resumed agent(s) not running: once the cause is fixed, agent-thaw --from $snap_name resumes them again (it skips a pane whose agent runs)"
+        info "$why"
+        deadletter thaw - "$why"
+        exit 2
+    fi
+    if [[ $restored -gt 0 ]]; then
+        info "sessions are starting — give them ~30s to initialize"
+    fi
+else
+    info "DRY RUN — $((session_count - failed)) would resume, $failed would skip"
+    if [[ -n "$cert" && ! -e "$cert" ]]; then
+        info "no user certificate yet ($cert): a real run waits for it, up to $CERT_WAIT s"
+    fi
+fi

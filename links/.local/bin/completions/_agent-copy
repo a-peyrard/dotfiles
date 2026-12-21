@@ -1,0 +1,13 @@
+#compdef agent-copy
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '1:action:((pick\:"a menu of the pane'\''s inline code" at\:"copy the inline code under a cell" list\:"the inline code, newest first" copy\:"copy an item of the last menu" hints\:"label the pane'\''s items to copy, paste or open one" overlay\:"what the hints popup runs" labels\:"the items hints labels, with their labels"))' \
+    '--pane[the pane]:pane:_agent_panes' \
+    '--client[the tmux client the binding passes]:client:' \
+    '--file[a saved screen, with its colours]:file:_files' \
+    '--width[the saved screen'\''s width]:columns:' \
+    '--x[the cell'\''s column, from 0]:column:' \
+    '--y[the cell'\''s row, from 0]:row:' \
+    '--index[the menu item, from 0]:index:' \
+    '--window[every pane of the window (hints, overlay, labels)]'

@@ -1,0 +1,845 @@
+#!/usr/bin/env bash
+# agent-freeze-test — crash recovery captures the right sessions, and the state GC (F3)
+# Covers: agent-freeze
+#
+# Usage: agent-freeze-test              Run all scenarios
+#        agent-freeze-test <name>       Run a specific scenario
+#        agent-freeze-test --list       List available scenarios
+#
+# The fixture reproduces the real collision shapes (N1): seven state files for one
+# agent pane, a shell pane with old files, a gone pane, dead-server pid dirs, a
+# reused pid. It runs on a sandbox HOME and a private tmux server whose panes run
+# fake agents (sleep, named claude or muse).
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-freeze-test
+# agent-thaw has no user certificate to wait for (no agent-site-lib), and checks the agents it
+# resumed 2 s after the last
+export AGENT_SITE_LIB=/nonexistent/agent-site-lib AGENT_THAW_ALIVE_AFTER=2
+unset AGENT_THAW_CERT
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+
+# state <dir> <session_id> <pane> <age: now|10m|2h> [runtime] — one state file, aged
+state() {
+    local dir="$1" sid="$2" pane="$3" age="$4" rt="${5:-}" when
+    mkdir -p "$dir"
+    case "$age" in now) when=now ;; 10m) when="10 minutes ago" ;; 2h) when="2 hours ago" ;; esac
+    jq -n --arg s "$sid" --arg p "$pane" --arg rt "$rt" --arg ss "$(date -u -d "$when" +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: $s, pane_id: $p, status: "waiting", status_since: $ss, current_tool: null}
+         + (if $rt == "" then {} else {runtime: $rt} end)' > "$dir/$sid.json"
+    touch -d "$when" "$dir/$sid.json"
+}
+
+# a pid with no process at all
+dead_pid() { local p=3999999; while [ -e "/proc/$p" ]; do p=$((p - 1)); done; echo "$p"; }
+
+# spawn_agent <window> <comm> — a window whose pane process parents a fake agent; prints the pane
+spawn_agent() {
+    local pane pane_pid
+    pane=$(tmux new-window -d -t main: -n "$1" -P -F '#{pane_id}' "bash -c '\"$T/agents/$2\" 600; true'")
+    pane_pid=$(tmux display-message -t "$pane" -p '#{pane_pid}')
+    # wait for *this* pane's child: the host may run real agents too
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"$2\"' | grep -q ." 30 || true
+    echo "$pane"
+}
+
+A="" B="" C="" TPID="" LIVE="" DEAD="" DEAD2="" REUSED=""
+fixture() {
+    suite_teardown
+    private_tmux_reset
+    T="$(mktemp -d)"
+    mkdir -p "$T/home" "$T/agents" "$T/nvc"
+    # nvc's pairing files: the sandbox's, never /tmp's (the live server's panes have the same ids)
+    export NVC_TMPDIR="$T/nvc"
+    ln -s "$(command -v sleep)" "$T/agents/claude"
+    ln -s "$(command -v sleep)" "$T/agents/muse"
+
+    tmux new-session -d -s main -x 150 -y 40
+    A=$(spawn_agent w-claude claude)
+    C=$(spawn_agent w-muse muse)
+    B=$(tmux new-window -d -t main: -n w-shell -P -F '#{pane_id}' bash)
+    # thaw only types into a pane at a shell: wait until it is one (a new pane can take ~1 s
+    # to exec on a dev server)
+    wait_for "[ \"\$(tmux display-message -t '$B' -p '#{pane_current_command}')\" = bash ]" 50 0.1 || true
+    TPID=$(tmux display-message -p '#{pid}')
+
+    local base="$T/home/.agent-sessions/state"
+    LIVE="$base/$TPID"
+    # pane A: seven sessions (muse never sends SessionEnd); a7 is current
+    local i
+    for i in 1 2 3 4 5; do state "$LIVE" "a${i}000000-0000-4000-8000-000000000000" "$A" 2h; done
+    state "$LIVE" a6000000-0000-4000-8000-000000000000 "$A" 10m
+    state "$LIVE" a7000000-0000-4000-8000-000000000000 "$A" now
+    state "$LIVE" c1000000-0000-4000-8000-000000000000 "$C" now muse
+    # pane B runs no agent any more: one old file, one recent (its agent may be restarting)
+    state "$LIVE" b1000000-0000-4000-8000-000000000000 "$B" 2h
+    state "$LIVE" b2000000-0000-4000-8000-000000000000 "$B" 10m
+    # a pane that no longer exists, and a leftover temp file
+    state "$LIVE" g1000000-0000-4000-8000-000000000000 %999 now
+    echo '{}' > "$LIVE/a1000000-0000-4000-8000-000000000000.json.tmp.123"
+    touch -d "2 hours ago" "$LIVE/a1000000-0000-4000-8000-000000000000.json.tmp.123"
+
+    # dead tmux servers: one idle for 2 h, one for 10 min; a live pid that isn't tmux (reused)
+    DEAD=$(dead_pid); DEAD2=$((DEAD - 1)); while [ -e "/proc/$DEAD2" ]; do DEAD2=$((DEAD2 - 1)); done
+    REUSED=$$
+    for i in 1 2 3; do state "$base/$DEAD" "d${i}000000-0000-4000-8000-000000000000" %1 2h; done
+    touch -d "2 hours ago" "$base/$DEAD"
+    state "$base/$DEAD2" e1000000-0000-4000-8000-000000000000 %1 10m
+    touch -d "10 minutes ago" "$base/$DEAD2"
+    state "$base/$REUSED" r1000000-0000-4000-8000-000000000000 %1 2h
+    touch -d "2 hours ago" "$base/$REUSED"
+}
+
+OUT="" RC=0
+run() {  # run <tool> <args...>
+    RC=0
+    OUT=$(HOME="$T/home" "$BIN_DIR/$1" "${@:2}" 2>&1) || RC=$?
+}
+entries() { echo "$OUT" | grep -E '^  main:[0-9]+\.[0-9]+ ' || true; }
+has() { [ -e "$T/home/.agent-sessions/state/$1" ]; }
+
+# ── agent-freeze: membership ────────────────────────────────────────────────
+
+scenario_freeze_captures_one_entry_per_live_agent_pane() {
+    echo "Scenario: 12 state files, 2 live agent panes: the dry run lists exactly those two, newest session each (N1)"
+
+    # given
+    fixture
+
+    # when
+    run agent-freeze --dry-run
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "two entries" '[ "$(entries | wc -l)" -eq 2 ]'
+    check "pane A as its newest session (a7)" 'entries | grep -q "w-claude \[claude/waiting\] a7000000"'
+    check "pane C as muse" 'entries | grep -q "w-muse \[muse/waiting\] c1000000"'
+    check "not the shell pane" '! entries | grep -q w-shell'
+    check "says why it skipped A's older sessions" 'echo "$OUT" | grep -q "a6000000.*older session"'
+    check "says why it skipped the shell pane" 'echo "$OUT" | grep -q "b2000000.*runs no agent"'
+    check "and the gone pane" 'echo "$OUT" | grep -q "g1000000.*pane %999 gone"'
+}
+
+scenario_freeze_a_state_file_without_runtime_is_claude() {
+    echo "Scenario: a state file with no runtime field is claude's, whatever its id (ses_ ids were relic's, a retired runtime)"
+
+    # given: pane A's newest session has a ses_ id and no runtime
+    fixture
+    rm "$LIVE/a7000000-0000-4000-8000-000000000000.json"
+    state "$LIVE" ses_0001 "$A" now
+
+    # when
+    run agent-freeze --dry-run
+
+    # then
+    check "pane A as claude (got: $(entries | grep w-claude))" 'entries | grep -q "w-claude \[claude/waiting\] ses_0001"'
+}
+
+scenario_freeze_captures_a_codex_pane_as_codex() {
+    echo "Scenario: a codex pane (its process parents a codex) with agent-state's file (runtime codex) is frozen as codex, so thaw resumes it with codex resume"
+
+    # given
+    fixture
+    ln -s "$(command -v sleep)" "$T/agents/codex"
+    local x; x=$(spawn_agent w-codex codex)
+    state "$LIVE" x1000000-0000-4000-8000-000000000000 "$x" now codex
+
+    # when
+    run agent-freeze --dry-run
+
+    # then
+    check "the codex pane, as codex (got: $(entries | grep w-codex))" 'entries | grep -q "w-codex \[codex/waiting\] x1000000"'
+}
+
+scenario_freeze_keeps_an_idle_agent_the_last_snapshot_had_at_its_place() {
+    echo "Scenario: an agent pane with no state file (a codex fires its hooks only when a turn starts: resumed idle, it writes none) keeps the last snapshot's entry at its place (workspace, window, pane index) when that entry is the same runtime and worker tag, whatever its old pane id (12-14: four codex workers thawed idle on 12-13 were left out of the next freeze, and a reboot lost them); another worker's entry there is not taken"
+
+    # given: two codex panes without state files, each tagged as a worker; a last snapshot (another
+    # server's pane ids) with an entry at each place: the first one's tag matches, the second's not
+    fixture
+    ln -s "$(command -v sleep)" "$T/agents/codex"
+    local x y
+    x=$(spawn_agent w-codex codex); y=$(spawn_agent w-codex2 codex)
+    tmux set -p -t "$x" @swarm_worker swarm-x/cx
+    tmux set -p -t "$y" @swarm_worker swarm-x/cy
+    mkdir -p "$T/home/.cache/agent-sessions/snapshots"
+    jq -n '{frozen_at: "2026-12-13T19:50:00Z", tmux_pid: 1, sessions: [
+        {session_id: "x2000000-0000-4000-8000-000000000000", runtime: "codex", tmux_session: "main",
+         window_name: "w-codex", window_index: 9, pane_index: 0, pane_id: "%901", status: "waiting",
+         status_since: "2026-12-13T15:43:00Z", unread: false, swarm_worker: "swarm-x/cx"},
+        {session_id: "y2000000-0000-4000-8000-000000000000", runtime: "codex", tmux_session: "main",
+         window_name: "w-codex2", window_index: 10, pane_index: 0, pane_id: "%902", status: "waiting",
+         status_since: "2026-12-13T15:43:00Z", unread: false, swarm_worker: "swarm-x/other"}]}' \
+        > "$T/home/.cache/agent-sessions/snapshots/frozen_old.json"
+    ln -sfn frozen_old.json "$T/home/.cache/agent-sessions/snapshots/last"
+
+    # when
+    run agent-freeze --dry-run
+
+    # then
+    check "the first, with its last session (got: $(entries | grep 'w-codex ' || echo none))" \
+        'entries | grep -q "w-codex \[codex/waiting\] x2000000"'
+    check "the second: another worker's entry, not taken (got: $(entries | grep w-codex2 || echo none))" \
+        '! entries | grep -q "w-codex2"'
+    check "said (got: $(echo "$OUT" | grep -i carr || echo nothing))" 'echo "$OUT" | grep -q "carried x2000000"'
+}
+
+scenario_freeze_manifest_has_one_newest_entry_per_pane() {
+    echo "Scenario: the snapshot holds one entry per live agent pane, the newest, with its status_since"
+
+    # given
+    fixture
+
+    # when
+    run agent-freeze
+
+    # then
+    local snap="$T/home/.cache/agent-sessions/snapshots/last"
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "two sessions" '[ "$(jq ".sessions | length" "$snap")" -eq 2 ]'
+    check "pane A's is a7" '[ "$(jq -r ".sessions[] | select(.window_name == \"w-claude\") | .session_id" "$snap")" = a7000000-0000-4000-8000-000000000000 ]'
+    check "entries carry status_since" 'jqe "all(.sessions[]; .status_since | length > 0)" "$snap"'
+}
+
+scenario_freeze_records_which_panes_were_unread() {
+    echo "Scenario: the snapshot says which agent panes were unread: a pane whose id is among the marks, not the other"
+
+    # given: pane A marked unread (and a pane of no one), pane C not
+    fixture
+    mkdir -p "$T/home/.cache/agent-sessions"
+    jq -nc --arg p "$A" '[$p, "%999"]' > "$T/home/.cache/agent-sessions/unread.json"
+
+    # when
+    run agent-freeze
+
+    # then
+    local snap="$T/home/.cache/agent-sessions/snapshots/last"
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "pane A unread" '[ "$(jq ".sessions[] | select(.window_name == \"w-claude\") | .unread" "$snap")" = true ]'
+    check "pane C not" '[ "$(jq ".sessions[] | select(.window_name == \"w-muse\") | .unread" "$snap")" = false ]'
+}
+
+# ── agent-freeze: GC ────────────────────────────────────────────────────────
+
+scenario_gc_removes_what_nobody_reads() {
+    echo "Scenario: freeze's GC removes dead-server dirs, gone panes, idle leftovers; keeps what's current"
+
+    # given
+    fixture
+
+    # when
+    run agent-freeze
+
+    # then: removed
+    check "dead server idle 2 h: dir gone" '! has "$DEAD"'
+    check "reused pid (not tmux) idle 2 h: dir gone" '! has "$REUSED"'
+    check "gone pane's file gone" '! has "$TPID/g1000000-0000-4000-8000-000000000000.json"'
+    check "A's sessions idle 2 h gone" '! has "$TPID/a1000000-0000-4000-8000-000000000000.json" && ! has "$TPID/a5000000-0000-4000-8000-000000000000.json"'
+    check "shell pane's file idle 2 h gone" '! has "$TPID/b1000000-0000-4000-8000-000000000000.json"'
+    check "temp leftover gone" '! has "$TPID/a1000000-0000-4000-8000-000000000000.json.tmp.123"'
+    # then: kept
+    check "A's newest kept" 'has "$TPID/a7000000-0000-4000-8000-000000000000.json"'
+    check "A's 10-min-old session kept (under an hour)" 'has "$TPID/a6000000-0000-4000-8000-000000000000.json"'
+    check "C's kept" 'has "$TPID/c1000000-0000-4000-8000-000000000000.json"'
+    check "shell pane's 10-min-old file kept" 'has "$TPID/b2000000-0000-4000-8000-000000000000.json"'
+    check "dead server idle 10 min kept" 'has "$DEAD2/e1000000-0000-4000-8000-000000000000.json"'
+    check "logs the counts" 'echo "$OUT" | grep -qE "gc: removed 2 dead-server dir\(s\) \(4 file\(s\)\), 1 file\(s\) of gone panes, 7 idle file\(s\)"'
+}
+
+scenario_gc_dry_run_changes_nothing() {
+    echo "Scenario: --dry-run reports what the GC would remove and removes nothing"
+
+    # given
+    fixture
+    local before
+    before=$(cd "$T/home" && find . | sort)
+
+    # when
+    run agent-freeze --dry-run
+
+    # then
+    check "nothing removed" '[ "$(cd "$T/home" && find . | sort)" = "$before" ]'
+    check "says would remove" 'echo "$OUT" | grep -q "gc: would remove 2 dead-server dir(s)"'
+}
+
+scenario_gc_never_touches_a_live_agent_panes_newest_file() {
+    echo "Scenario: even idle for hours, a live agent pane's only file stays"
+
+    # given: C's only file is 2 h old (an idle session)
+    fixture
+    touch -d "2 hours ago" "$LIVE/c1000000-0000-4000-8000-000000000000.json"
+
+    # when
+    run agent-freeze
+
+    # then
+    check "C's file kept" 'has "$TPID/c1000000-0000-4000-8000-000000000000.json"'
+    check "and frozen" '[ "$(jq -r ".sessions[] | select(.window_name == \"w-muse\") | .session_id" "$T/home/.cache/agent-sessions/snapshots/last")" = c1000000-0000-4000-8000-000000000000 ]'
+}
+
+# swarm_folder <id> <panes.txt line> <days old> — a swarm folder under the suite's SWARM_ROOT, its
+# files and itself last written that many days ago
+swarm_folder() {
+    local d="$SWARM_ROOT/$1"
+    mkdir -p "$d"
+    echo "$2" > "$d/panes.txt"
+    echo "an answer" > "$d/response-w.md"
+    find "$d" -depth -exec touch -d "$3 days ago" {} +
+}
+
+# swarm_gc_fixture — what the swarm GC meets: folders old and recent, with and without a live
+# worker (pane A tagged as old-alive's), a remote worker on a host that doesn't answer, loose
+# files, a tombstone, the legacy root's links
+swarm_gc_fixture() {
+    fixture
+    rm -rf "$SWARM_ROOT" "$LEGACY_SWARM_ROOT"
+    mkdir -p "$SWARM_ROOT" "$LEGACY_SWARM_ROOT"
+    tmux set -p -t "$A" @swarm_worker old-alive/w
+    swarm_folder old-dead "w:local:%999" 15
+    swarm_folder old-alive "w:local:$A" 15
+    swarm_folder old-remote "w:no-such-host:%5" 15
+    swarm_folder recent-dead "w:local:%999" 15
+    echo "round 2" > "$SWARM_ROOT/recent-dead/.turnstart-w"; touch -d "2 days ago" "$SWARM_ROOT/recent-dead/.turnstart-w"
+    echo fyi > "$SWARM_ROOT/fyi-old.md"; touch -d "15 days ago" "$SWARM_ROOT/fyi-old.md"
+    echo fyi > "$SWARM_ROOT/fyi-new.md"
+    touch -d "15 days ago" "$SWARM_ROOT/.cleaned-gone"
+    ln -s "$SWARM_ROOT/old-dead" "$LEGACY_SWARM_ROOT/old-dead"
+    ln -s "$SWARM_ROOT/recent-dead" "$LEGACY_SWARM_ROOT/recent-dead"
+}
+
+scenario_gc_removes_swarm_folders_untouched_for_14_days_with_no_worker_alive() {
+    echo "Scenario: freeze's GC removes a swarm folder untouched for 14 days whose workers are all gone, and its legacy link; keeps a recent one, one with a live worker, one whose host doesn't answer; loose files by age; tombstones are swarm-close's"
+
+    # given
+    swarm_gc_fixture
+
+    # when
+    run agent-freeze
+
+    # then: removed
+    check "old, no worker alive: gone" '[ ! -e "$SWARM_ROOT/old-dead" ]'
+    check "its legacy link gone" '[ ! -L "$LEGACY_SWARM_ROOT/old-dead" ]'
+    check "an old loose file gone" '[ ! -e "$SWARM_ROOT/fyi-old.md" ]'
+    # then: kept
+    check "old, a worker alive: kept" '[ -d "$SWARM_ROOT/old-alive" ]'
+    check "old, its host doesn't answer: kept" '[ -d "$SWARM_ROOT/old-remote" ]'
+    check "written 2 days ago: kept, link too" '[ -d "$SWARM_ROOT/recent-dead" ] && [ -L "$LEGACY_SWARM_ROOT/recent-dead" ]'
+    check "a recent loose file kept" '[ -e "$SWARM_ROOT/fyi-new.md" ]'
+    check "the tombstone left to swarm-close" '[ -e "$SWARM_ROOT/.cleaned-gone" ]'
+    check "logs the counts (got: $(grep "gc:.*swarm" <<< "$OUT"))" \
+        'grep -qF "gc: removed 1 swarm folder(s) and 1 file(s) untouched for 14 days, no worker alive; 1 dangling link(s)" <<< "$OUT"'
+}
+
+scenario_gc_dry_run_leaves_swarm_folders_alone() {
+    echo "Scenario: --dry-run reports the swarm folders the GC would remove and removes none"
+
+    # given
+    swarm_gc_fixture
+    local before
+    before=$(cd "$SWARM_ROOT/.." && find . | sort)
+
+    # when
+    run agent-freeze --dry-run
+
+    # then
+    check "nothing removed" '[ "$(cd "$SWARM_ROOT/.." && find . | sort)" = "$before" ]'
+    check "says would remove (got: $(grep "gc:.*swarm" <<< "$OUT"))" \
+        'grep -qF "gc: would remove 1 swarm folder(s) and 1 file(s)" <<< "$OUT"'
+}
+
+scenario_gc_swarm_age_comes_from_its_env() {
+    echo "Scenario: AGENT_SWARM_GC_DAYS sets the swarm GC's age: at 30 days, a 15-day-old folder stays"
+
+    # given
+    swarm_gc_fixture
+
+    # when
+    RC=0; OUT=$(HOME="$T/home" AGENT_SWARM_GC_DAYS=30 "$BIN_DIR/agent-freeze" 2>&1) || RC=$?
+
+    # then
+    check "old-dead kept" '[ -d "$SWARM_ROOT/old-dead" ]'
+}
+
+scenario_gc_checks_a_worker_named_by_this_host_s_alias_here() {
+    echo "Scenario: freeze's GC checks a worker panes.txt names by this host's alias in this host's tmux, as a local one: the old folder whose worker is gone removed, the one whose worker is live kept, no tmux-remote call taking the alias for another host's (12-15: the swarm tools read panes.txt through swarm_panes)"
+
+    # given: this host is here (tmux-remote's servers); two old folders naming it, one's worker
+    # gone, the other's live (pane A); every tmux-remote call logged
+    fixture
+    rm -rf "$SWARM_ROOT" "$LEGACY_SWARM_ROOT"
+    mkdir -p "$SWARM_ROOT" "$LEGACY_SWARM_ROOT" "$T/fake"
+    tmux set -p -t "$A" @swarm_worker here-alive/w
+    swarm_folder here-dead "w:here:%999" 15
+    swarm_folder here-alive "w:here:$A" 15
+    printf '#!/bin/bash\necho "$*" >> %q\nexec %q "$@"\n' "$T/tr.log" "$BIN_DIR/tmux-remote" > "$T/fake/tmux-remote"
+    chmod +x "$T/fake/tmux-remote"
+
+    # when
+    RC=0; OUT=$(HOME="$T/home" TMUX_REMOTE_SERVERS="here:$(hostname -f)" PATH="$T/fake:$PATH" "$BIN_DIR/agent-freeze" 2>&1) || RC=$?
+
+    # then
+    check "the gone worker's folder removed" '[ ! -e "$SWARM_ROOT/here-dead" ]'
+    check "the live worker's kept" '[ -d "$SWARM_ROOT/here-alive" ]'
+    check "no call taking here for another host's (got: $(grep -v "^resolve-pane " "$T/tr.log" 2>/dev/null | grep -w here | head -2 | tr '\n' ';'))" \
+        '! grep -v "^resolve-pane " "$T/tr.log" 2>/dev/null | grep -qw here'
+
+    rm -rf "$SWARM_ROOT/here-dead" "$SWARM_ROOT/here-alive"
+}
+
+scenario_on_macos_ps_names_agents_and_tmux_servers_are_still_recognised() {
+    echo "Scenario: where ps prints full paths and no 'tmux: server' title (macOS), freeze still sees the agent panes (an idle agent's only file stays and is frozen) and another live tmux server's state folder stays (Mac swarm step 8)"
+
+    # given: C's only file is 2 h old (an idle session); a second live tmux server whose
+    # folder is 2 h old; ps prints names the macOS way
+    fixture
+    touch -d "2 hours ago" "$LIVE/c1000000-0000-4000-8000-000000000000.json"
+    "$REAL_TMUX" -L agent-freeze-test-2 -f /dev/null new-session -d -s other
+    local other; other=$("$REAL_TMUX" -L agent-freeze-test-2 display-message -p '#{pid}')
+    state "$T/home/.agent-sessions/state/$other" o1000000-0000-4000-8000-000000000000 %1 2h
+    touch -d "2 hours ago" "$T/home/.agent-sessions/state/$other"
+    fake_macos_ps "$T/fake"
+
+    # when
+    RC=0; OUT=$(HOME="$T/home" PATH="$T/fake:$PATH" "$BIN_DIR/agent-freeze" 2>&1) || RC=$?
+
+    # then
+    check "C's file kept (its pane runs an agent)" 'has "$TPID/c1000000-0000-4000-8000-000000000000.json"'
+    check "and frozen" '[ "$(jq -r ".sessions[] | select(.window_name == \"w-muse\") | .session_id" "$T/home/.cache/agent-sessions/snapshots/last")" = c1000000-0000-4000-8000-000000000000 ]'
+    check "the other live server's folder kept" 'has "$other/o1000000-0000-4000-8000-000000000000.json"'
+    check "a dead server's folder still goes" '! has "$DEAD"'
+    "$REAL_TMUX" -L agent-freeze-test-2 kill-server 2>/dev/null || true
+}
+
+# ── agent-thaw: dedupe ──────────────────────────────────────────────────────
+
+# manifest <entries-json> — a snapshot for the w-shell window (a shell pane: thaw would type into it)
+manifest() {
+    mkdir -p "$T/home/.cache/agent-sessions/snapshots"
+    jq -n --argjson s "$1" '{frozen_at: "2026-09-29T10:00:00Z", tmux_pid: 1, sessions: $s}' \
+        > "$T/home/.cache/agent-sessions/snapshots/frozen_x.json"
+    ln -sfn frozen_x.json "$T/home/.cache/agent-sessions/snapshots/last"
+}
+entry() {  # entry <session_id> [status_since]
+    jq -n --arg s "$1" --arg ss "${2:-}" '{session_id: $s, runtime: "claude", window_name: "w-shell",
+        window_index: 3, pane_index: 0, tmux_session: "main", status: "waiting", unread: false, cwd: null}
+        + (if $ss == "" then {} else {status_since: $ss} end)'
+}
+
+scenario_thaw_resumes_one_session_per_target() {
+    echo "Scenario: an old manifest with two sessions for one pane: thaw types one resume, the newest (N1)"
+
+    # given
+    fixture
+    manifest "[$(entry older000-0000-4000-8000-000000000000 2026-09-29T09:00:00Z), $(entry newer000-0000-4000-8000-000000000000 2026-09-29T09:30:00Z)]"
+
+    # when
+    run agent-thaw --dry-run
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "one resume" '[ "$(echo "$OUT" | grep -cE "would resume [^ ]+ \\(")" -eq 1 ]'
+    check "the newest" 'echo "$OUT" | grep -q "would resume newer000"'
+}
+
+scenario_thaw_dedupes_a_legacy_manifest_too() {
+    echo "Scenario: entries without status_since (older snapshots) still resume once per pane"
+
+    # given
+    fixture
+    manifest "[$(entry older000-0000-4000-8000-000000000000), $(entry newer000-0000-4000-8000-000000000000)]"
+
+    # when
+    run agent-thaw --dry-run
+
+    # then
+    check "one resume" '[ "$(echo "$OUT" | grep -cE "would resume [^ ]+ \\(")" -eq 1 ]'
+}
+
+scenario_thaw_restores_unread_through_the_lock() {
+    echo "Scenario: thaw restores the frozen unread marker, after waiting for unread.lock (F9), and drops prefix u's protections (they last until you leave the window: a restart is leaving it)"
+
+    # given: an unread session for the shell pane; the pane resolves claude to a fake
+    fixture
+    mkdir -p "$T/fakebin"
+    printf '#!/bin/bash\necho "$*" > %q\nsleep 600\n' "$T/resumed" > "$T/fakebin/claude"; chmod +x "$T/fakebin/claude"
+    tmux send-keys -t "$B" "export PATH=$T/fakebin:\$PATH" Enter
+    manifest "[$(entry older000-0000-4000-8000-000000000000 2026-09-29T09:00:00Z | jq -c '.unread = true')]"
+    mkdir -p "$T/home/.cache/agent-sessions"
+    echo '["%99"]' > "$T/home/.cache/agent-sessions/unread.json"   # a pane of the server before
+    echo '["%99"]' > "$T/home/.cache/agent-sessions/unread-protected.json"   # prefix u's, before
+    ( flock 9; touch "$T/held"; sleep 1.5 ) 9>>"$T/home/.cache/agent-sessions/unread.lock" &
+    wait_for '[ -e "$T/held" ]' 20 0.1
+
+    # when
+    local t0 el
+    t0="${EPOCHREALTIME/[.,]/}"
+    run agent-thaw
+    el=$(( ${EPOCHREALTIME/[.,]/} - t0 ))
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "resumed through the fake" 'wait_for "grep -q \"resume older000\" \"$T/resumed\"" 20'
+    check "waited for the lock (1 s at least)" '[ $el -ge 1000000 ]'
+    check "unread is the restored marker, the shell pane's id ($B)" '[ "$(jq -c . "$T/home/.cache/agent-sessions/unread.json")" = "$(jq -nc --arg p "$B" "[\$p]")" ]'
+    check "no protection left: a restart is leaving the window" '[ "$(jq -c . "$T/home/.cache/agent-sessions/unread-protected.json")" = "[]" ]'
+}
+
+scenario_freeze_records_each_pane_s_number_worker_tag_and_todo() {
+    echo "Scenario: the snapshot keeps each agent pane's number, its swarm worker tag (@swarm_worker), its TODO card (@todo) and an orchestrator's mark (@notify_orchestrator, Q11) and its mutes (a quiet worker's @swarm_quiet, a session's own @notify_quiet), which thaw puts back after a restart (tmux-resurrect restores no pane option); null where a pane has none (an empty tag before a card shifts nothing)"
+
+    # given: pane A tagged as a quiet worker, with a card, marked as an orchestrator's; pane C
+    # with a card, muted
+    fixture
+    tmux set -p -t "$A" @swarm_worker "swarm-x/w"
+    tmux set -p -t "$A" @todo "/somewhere/TODO-w.md"
+    tmux set -p -t "$A" @notify_orchestrator 1
+    tmux set -p -t "$A" @swarm_quiet 1
+    tmux set -p -t "$C" @todo "/elsewhere/TODO-c.md"
+    tmux set -p -t "$C" @notify_quiet 1
+
+    # when
+    run agent-freeze
+
+    # then
+    local snap="$T/home/.cache/agent-sessions/snapshots/last" a c
+    a=$(jq -c '.sessions[] | select(.window_name == "w-claude") | [.pane_id, .swarm_worker, .todo]' "$snap" 2>/dev/null) || true
+    c=$(jq -c '.sessions[] | select(.window_name == "w-muse") | [.pane_id, .swarm_worker, .todo]' "$snap" 2>/dev/null) || true
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "pane A: its number, tag and card (got $a)" \
+        '[ "$a" = "$(jq -nc --arg p "$A" "[\$p, \"swarm-x/w\", \"/somewhere/TODO-w.md\"]")" ]'
+    check "pane C: its number, no tag, its card (got $c)" \
+        '[ "$c" = "$(jq -nc --arg p "$C" "[\$p, null, \"/elsewhere/TODO-c.md\"]")" ]'
+    check "the orchestrator mark: A's, not C's (got $(jq -c "[.sessions[] | [.window_name, .notify_orchestrator]]" "$snap" 2>/dev/null))" \
+        '[ "$(jq -r ".sessions[] | select(.window_name == \"w-claude\") | .notify_orchestrator" "$snap")" = 1 ] &&
+         [ "$(jq -r ".sessions[] | select(.window_name == \"w-muse\") | .notify_orchestrator" "$snap")" = null ]'
+    check "the mutes: A's worker quiet, C's own (got $(jq -c "[.sessions[] | [.window_name, .swarm_quiet, .notify_quiet]]" "$snap" 2>/dev/null))" \
+        '[ "$(jq -c "[.sessions[] | [.window_name, .swarm_quiet, .notify_quiet]] | sort" "$snap")" = "[[\"w-claude\",\"1\",null],[\"w-muse\",null,\"1\"]]" ]'
+}
+
+scenario_freeze_records_each_agent_s_paired_nvim() {
+    echo "Scenario: the snapshot keeps each agent's paired nvim (nvc's pairing: nvc-me-<pane> names the session, whose socket the nvim answers on): its pane, that pane's index in the window and the file:line it shows, asked of the nvim itself within 2 s (never nvc: its calls start an nvim), for thaw to reopen it; null for an nvim that doesn't answer"
+
+    # given: pane A paired with an nvim beside it that shows a card, pane C with one that hangs;
+    # nvim stubbed: it answers what the test left beside the socket, else hangs
+    fixture
+    local nv sock_a sock_c
+    nv=$(tmux split-window -d -t "$A" -P -F '#{pane_id}' "sleep 600")
+    mkdir -p "$T/nvimbin"
+    printf '#!/bin/bash\nif [ -f "$2.answer" ]; then cat "$2.answer"; else exec sleep 30; fi\n' > "$T/nvimbin/nvim"
+    chmod +x "$T/nvimbin/nvim"
+    echo sa > "$NVC_TMPDIR/nvc-me-$A"
+    echo sc > "$NVC_TMPDIR/nvc-me-$C"
+    sock_a="$NVC_TMPDIR/nvim-claude-$USER-sa.sock" sock_c="$NVC_TMPDIR/nvim-claude-$USER-sc.sock"
+    python3 -c 'import socket, sys
+for path in sys.argv[1:]:
+    socket.socket(socket.AF_UNIX).bind(path)' "$sock_a" "$sock_c"
+    echo "$nv /somewhere/card.md:12" > "$sock_a.answer"
+
+    # when
+    local t0=$SECONDS el
+    PATH="$T/nvimbin:$PATH" run agent-freeze
+    el=$((SECONDS - t0))
+
+    # then
+    local snap="$T/home/.cache/agent-sessions/snapshots/last" a c
+    a=$(jq -c '.sessions[] | select(.window_name == "w-claude") | .nvim' "$snap" 2>/dev/null) || true
+    c=$(jq -c '.sessions[] | select(.window_name == "w-muse") | .nvim' "$snap" 2>/dev/null) || true
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "A: its nvim's pane, its index, its file:line (got $a)" \
+        '[ "$a" = "$(jq -nc --arg p "$nv" "{pane: \$p, pane_index: 1, file: \"/somewhere/card.md:12\"}")" ]'
+    check "C, its nvim hung: null (got $c)" '[ "$c" = null ]'
+    check "the hung one cost 2 s, not 30 (took $el s)" '[ $el -lt 20 ]'
+}
+
+scenario_thaw_puts_back_a_pane_s_todo_and_a_worker_s_tag_and_line() {
+    echo "Scenario: thaw puts back what the snapshot kept of a pane: its TODO card (@todo), an orchestrator's mark (@notify_orchestrator), its mutes (@swarm_quiet, @notify_quiet: a Mac session, 12-14: after a reboot its quiet workers came back loud and pinged), and for a swarm worker its tag (@swarm_worker) and its line in its swarm's panes.txt, rewritten from the pane number before the restart to the new one, so its lead reaches it by name again; the swarm's other lines untouched"
+
+    # given: a worker with a card, frozen in the shell pane's place when it was %77; its swarm's
+    # panes.txt names %77; the pane resolves claude to a fake; swarm-resume fails (stubbed), so
+    # thaw types the resume and puts these back itself
+    fixture
+    mkdir -p "$T/fakebin" "$T/stubbin" "$SWARM_ROOT/swarm-x"
+    printf '#!/bin/bash\necho "$*" > %q\nsleep 600\n' "$T/resumed" > "$T/fakebin/claude"; chmod +x "$T/fakebin/claude"
+    printf '#!/bin/bash\necho "swarm-resume: stubbed" >&2; exit 1\n' > "$T/stubbin/swarm-resume"; chmod +x "$T/stubbin/swarm-resume"
+    tmux send-keys -t "$B" "export PATH=$T/fakebin:\$PATH" Enter
+    printf 'w:local:%%77\nother:local:%%78\n' > "$SWARM_ROOT/swarm-x/panes.txt"
+    manifest "[$(entry older000-0000-4000-8000-000000000000 2026-09-29T09:00:00Z |
+        jq -c '. + {pane_id: "%77", swarm_worker: "swarm-x/w", todo: "/somewhere/TODO-w.md", notify_orchestrator: "1",
+                    swarm_quiet: "1", notify_quiet: "1"}')]"
+
+    # when
+    PATH="$T/stubbin:$PATH" run agent-thaw
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "resumed through the fake" 'wait_for "grep -q \"resume older000\" \"$T/resumed\"" 20'
+    check "its card (got: $(tmux show -pv -t "$B" @todo 2>/dev/null))" '[ "$(tmux show -pv -t "$B" @todo)" = /somewhere/TODO-w.md ]'
+    check "its tag" '[ "$(tmux show -pv -t "$B" @swarm_worker)" = swarm-x/w ]'
+    check "its orchestrator mark (got: $(tmux show -pv -t "$B" @notify_orchestrator 2>/dev/null))" \
+        '[ "$(tmux show -pv -t "$B" @notify_orchestrator)" = 1 ]'
+    check "its mutes (got: $(tmux show -pv -t "$B" @swarm_quiet 2>/dev/null) $(tmux show -pv -t "$B" @notify_quiet 2>/dev/null))" \
+        '[ "$(tmux show -pv -t "$B" @swarm_quiet)" = 1 ] && [ "$(tmux show -pv -t "$B" @notify_quiet)" = 1 ]'
+    check "its line names the new pane, $B (got: $(tr "\n" " " < "$SWARM_ROOT/swarm-x/panes.txt"))" \
+        'grep -qxF "w:local:$B" "$SWARM_ROOT/swarm-x/panes.txt"'
+    check "the other worker's line untouched" 'grep -qxF "other:local:%78" "$SWARM_ROOT/swarm-x/panes.txt"'
+
+    rm -rf "$SWARM_ROOT/swarm-x"
+}
+
+scenario_thaw_of_an_older_snapshot_sets_no_pane_option() {
+    echo "Scenario: a snapshot from before the tags and cards (no pane_id, swarm_worker, todo, notify_orchestrator, swarm_quiet, notify_quiet): thaw resumes as before and sets no pane option"
+
+    # given
+    fixture
+    mkdir -p "$T/fakebin"
+    printf '#!/bin/bash\necho "$*" > %q\nsleep 600\n' "$T/resumed" > "$T/fakebin/claude"; chmod +x "$T/fakebin/claude"
+    tmux send-keys -t "$B" "export PATH=$T/fakebin:\$PATH" Enter
+    manifest "[$(entry older000-0000-4000-8000-000000000000 2026-09-29T09:00:00Z)]"
+
+    # when
+    run agent-thaw
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "resumed through the fake" 'wait_for "grep -q \"resume older000\" \"$T/resumed\"" 20'
+    check "no card" '[ -z "$(tmux show -pv -t "$B" @todo 2>/dev/null)" ]'
+    check "no tag" '[ -z "$(tmux show -pv -t "$B" @swarm_worker 2>/dev/null)" ]'
+    check "no orchestrator mark" '[ -z "$(tmux show -pv -t "$B" @notify_orchestrator 2>/dev/null)" ]'
+    check "no mute" '[ -z "$(tmux show -pv -t "$B" @swarm_quiet 2>/dev/null)" ] && [ -z "$(tmux show -pv -t "$B" @notify_quiet 2>/dev/null)" ]'
+}
+
+# ── agent-freeze: the readable manifest, the shutdown guard, the copy ────────
+
+SNAPS="" RES=""
+# resurrect_save <name> — a tmux-resurrect save of main's windows, made resurrect's `last`
+resurrect_save() {
+    RES="$T/home/.local/share/tmux/resurrect"
+    mkdir -p "$RES"
+    printf 'pane\tmain\t1\t1\t:*\t0\t:t\t:%s\t1\tsleep\t:\nwindow\tmain\t1\t:w-claude\t1\t:*\t%s\toff\nwindow\tmain\t2\t:w-muse\t0\t:-\t%s\toff\n' \
+        "$T" "b25f,150x40,0,0{75x40,0,0,1,74x40,76,0,2}" "c0de,150x40,0,0,3" > "$RES/$1"
+    ln -sfn "$1" "$RES/last"
+}
+# earlier_snapshot <n sessions> — the `last` before this freeze, with n sessions
+earlier_snapshot() {
+    SNAPS="$T/home/.cache/agent-sessions/snapshots"
+    mkdir -p "$SNAPS"
+    jq -n --argjson n "$1" '{frozen_at: "2026-12-13T19:40:00Z", tmux_pid: 1, resurrect_file: "'"$RES"'/tmux_resurrect_early.txt",
+        sessions: [range($n) | {session_id: "early\(.)", runtime: "claude", window_name: "w\(.)", window_index: ., pane_index: 0,
+        tmux_session: "main", status: "waiting", unread: false, cwd: null}]}' > "$SNAPS/frozen_20261213T194000Z.json"
+    echo "# the earlier manifest" > "$SNAPS/frozen_20261213T194000Z.md"
+    ln -sfn frozen_20261213T194000Z.json "$SNAPS/last"
+    ln -sfn frozen_20261213T194000Z.md "$SNAPS/last.md"
+}
+# fake <name> <script body> — a fake command first on PATH (fakebin)
+fake() { mkdir -p "$T/fakebin"; printf '#!/bin/bash\n%s\n' "$2" > "$T/fakebin/$1"; chmod +x "$T/fakebin/$1"; }
+deadletters() { cat "$T/home/.cache/agent-sessions/hooks-deadletter.log" 2>/dev/null || true; }
+
+scenario_freeze_writes_a_readable_manifest_beside_its_snapshot() {
+    echo "Scenario: beside frozen_<ts>.json, frozen_<ts>.md and last.md say per session its place, cwd, runtime, id, resume command, card, worker; then each window's layout from the resurrect save it matches"
+
+    # given: pane A a worker with a card, pane C (muse) with a card; resurrect's last save
+    fixture
+    tmux set -p -t "$A" @swarm_worker "swarm-x/w"
+    tmux set -p -t "$C" @todo "/elsewhere/TODO-c.md"
+    resurrect_save tmux_resurrect_20261213T195000.txt
+
+    # when
+    run agent-freeze
+
+    # then
+    local snaps="$T/home/.cache/agent-sessions/snapshots" json md
+    json=$(readlink -f "$snaps/last" 2>/dev/null) || true
+    md="${json%.json}.md"
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "frozen_<ts>.md beside frozen_<ts>.json" '[ -f "$md" ]'
+    check "last.md is it" '[ "$(readlink -f "$snaps/last.md" 2>/dev/null)" = "$md" ]'
+    check "the snapshot names its resurrect save" \
+        '[ "$(jq -r .resurrect_file "$json")" = "$RES/tmux_resurrect_20261213T195000.txt" ]'
+    check "the manifest names it too" 'grep -q "tmux_resurrect_20261213T195000.txt" "$md"'
+    check "pane A: its place" 'grep -q "^## main:1 w-claude, pane 0 ($A)" "$md"'
+    check "pane A: the worker's resume" \
+        'grep -qF "swarm-resume --id swarm-x --name w --session a7000000-0000-4000-8000-000000000000" "$md"'
+    local cwd_c; cwd_c=$(tmux display-message -t "$C" -p "#{pane_current_path}")
+    check "pane C: its runtime, cwd and resume" \
+        'grep -qF "\`cd $cwd_c && muse resume c1000000-0000-4000-8000-000000000000\`" "$md"'
+    check "pane C: its card" 'grep -qF "/elsewhere/TODO-c.md" "$md"'
+    check "the layouts: window 1 as saved" 'grep -qF "main:1 w-claude: \`b25f,150x40,0,0{75x40,0,0,1,74x40,76,0,2}\`" "$md"'
+    check "and window 2" 'grep -qF "main:2 w-muse: \`c0de,150x40,0,0,3\`" "$md"'
+}
+
+scenario_manifest_of_a_given_snapshot_names_each_agent_s_nvim_and_a_codex_resume() {
+    echo "Scenario: agent-freeze --manifest <snapshot> prints the manifest of that snapshot (an older one: no resurrect file named): the nvim card pane's index and file:line, codex's resume verb, unread"
+
+    # given
+    fixture
+    mkdir -p "$T/snaps"
+    jq -n '{frozen_at: "2026-12-13T19:45:00Z", tmux_pid: 1, sessions: [
+        {session_id: "s-claude", runtime: "claude", window_name: "alpha", window_index: 3, pane_index: 0,
+         tmux_session: "side", status: "idle", unread: true, cwd: "/work/alpha", pane_id: "%7",
+         swarm_worker: null, todo: "/cards/TODO-alpha.md", nvim: {pane: "%8", pane_index: 1, file: "/work/alpha/notes.md:3"}},
+        {session_id: "s-codex", runtime: "codex", window_name: "beta", window_index: 4, pane_index: 1,
+         tmux_session: "side", status: "waiting", unread: false, cwd: null}]}' > "$T/snaps/frozen_old.json"
+
+    # when
+    run agent-freeze --manifest "$T/snaps/frozen_old.json"
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "alpha's place" 'echo "$OUT" | grep -q "^## side:3 alpha, pane 0 (%7)"'
+    check "alpha's resume" 'echo "$OUT" | grep -qF "\`cd /work/alpha && claude --resume s-claude\`"'
+    check "alpha's nvim: pane 1, its file:line" 'echo "$OUT" | grep -qF "nvim card pane: pane 1, /work/alpha/notes.md:3"'
+    check "alpha unread" 'echo "$OUT" | grep -q "unread"'
+    check "beta: codex's verb, no cwd" 'echo "$OUT" | grep -qF "\`codex resume s-codex\`"'
+    check "no layouts named: says so" 'echo "$OUT" | grep -qi "no tmux-resurrect save"'
+    check "nothing written beside it" '[ ! -e "$T/snaps/frozen_old.md" ]'
+}
+
+scenario_a_freeze_during_a_shutdown_with_fewer_sessions_keeps_last() {
+    echo "Scenario: at a shutdown the agents die while tmux.service's ExecStop saves (their scopes aren't ordered after it): a freeze then, with fewer sessions than last, is kept as history but last, last.md and resurrect's last stay on the good save"
+
+    # given: last holds 3 sessions; resurrect saved again (its last moved); the user manager stopping
+    fixture
+    resurrect_save tmux_resurrect_early.txt
+    earlier_snapshot 3
+    resurrect_save tmux_resurrect_late.txt
+    fake systemctl '[ "$*" = "--user is-system-running" ] && echo stopping'
+
+    # when
+    PATH="$T/fakebin:$PATH" run agent-freeze
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "the new snapshot kept as history" '[ "$(ls "$SNAPS"/frozen_*.json | wc -l)" -eq 2 ]'
+    check "last still the earlier one" '[ "$(readlink "$SNAPS/last")" = frozen_20261213T194000Z.json ]'
+    check "last.md too" '[ "$(readlink "$SNAPS/last.md")" = frozen_20261213T194000Z.md ]'
+    check "resurrect's last back on the earlier save" '[ "$(readlink "$RES/last")" = tmux_resurrect_early.txt ]'
+    check "says why" 'echo "$OUT" | grep -q "stopping.*2 sessions.*3.*last kept"'
+}
+
+scenario_a_freeze_during_a_shutdown_with_no_session_left_keeps_resurrect_s_last() {
+    echo "Scenario: at a shutdown the agents may all be gone before the save's hook runs (each SessionEnd ~3 s in, the hook ~8 s): a freeze with no session then writes nothing and keeps last, as any empty freeze, and also puts resurrect's last back on the save last holds (its save moved it), saying why"
+
+    # given: last holds 3 sessions; resurrect saved again (its last moved); no agent left; the
+    # user manager stopping
+    fixture
+    resurrect_save tmux_resurrect_early.txt
+    earlier_snapshot 3
+    resurrect_save tmux_resurrect_late.txt
+    tmux kill-pane -t "$A"; tmux kill-pane -t "$C"
+    fake systemctl '[ "$*" = "--user is-system-running" ] && echo stopping'
+
+    # when
+    PATH="$T/fakebin:$PATH" run agent-freeze
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "no new snapshot" '[ "$(ls "$SNAPS"/frozen_*.json | wc -l)" -eq 1 ]'
+    check "last still the earlier one" '[ "$(readlink "$SNAPS/last")" = frozen_20261213T194000Z.json ]'
+    check "resurrect's last back on the earlier save (got: $(readlink "$RES/last"))" '[ "$(readlink "$RES/last")" = tmux_resurrect_early.txt ]'
+    check "says why" 'echo "$OUT" | grep -q "stopping.*0 sessions.*3.*last kept"'
+}
+
+scenario_a_freeze_with_fewer_sessions_outside_a_shutdown_moves_last() {
+    echo "Scenario: agents closed by hand: outside a shutdown a freeze with fewer sessions is the new last"
+
+    # given
+    fixture
+    resurrect_save tmux_resurrect_early.txt
+    earlier_snapshot 3
+    resurrect_save tmux_resurrect_late.txt
+    fake systemctl '[ "$*" = "--user is-system-running" ] && echo running'
+
+    # when
+    PATH="$T/fakebin:$PATH" run agent-freeze
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "last moved" '[ "$(readlink "$SNAPS/last")" != frozen_20261213T194000Z.json ]'
+    check "resurrect's last left alone" '[ "$(readlink "$RES/last")" = tmux_resurrect_late.txt ]'
+}
+
+scenario_freeze_copies_its_snapshot_manifest_and_layouts_verified_keeping_a_few() {
+    echo "Scenario: AGENT_SNAPSHOT_COPY_DIR set, the snapshot, its manifest, its resurrect save and last.md (a file) land in <dir>/<host>/, compared; the folder keeps the newest AGENT_SNAPSHOT_COPY_KEEP"
+
+    # given: 4 older copies there already, keep 3
+    fixture
+    resurrect_save tmux_resurrect_20261213T195000.txt
+    local host i dst
+    host=$(HOME="$T/home" python3 "$BIN_DIR/agent_sessions_common.py" servers --alias 2>/dev/null || hostname -s)
+    dst="$T/drive/$host"
+    mkdir -p "$dst"
+    for i in 1 2 3 4; do
+        echo "{}" > "$dst/frozen_2026121${i}T000000Z.json"; echo "#" > "$dst/frozen_2026121${i}T000000Z.md"
+        touch -d "$i hours ago" "$dst/frozen_2026121${i}T000000Z.json" "$dst/frozen_2026121${i}T000000Z.md"
+    done
+
+    # when
+    AGENT_SNAPSHOT_COPY_DIR="$T/drive" AGENT_SNAPSHOT_COPY_KEEP=3 run agent-freeze
+
+    # then
+    local json; json=$(basename "$(readlink -f "$T/home/.cache/agent-sessions/snapshots/last")")
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "the snapshot copied, same bytes" 'wait_for "cmp -s \"$T/home/.cache/agent-sessions/snapshots/$json\" \"$dst/$json\"" 20 0.2'
+    check "its manifest" 'wait_for "[ -f \"$dst/${json%.json}.md\" ]" 20 0.2'
+    check "last.md a file, the manifest's bytes" 'wait_for "[ -f \"$dst/last.md\" ] && [ ! -L \"$dst/last.md\" ] && cmp -s \"$dst/last.md\" \"$dst/${json%.json}.md\"" 20 0.2'
+    check "its resurrect save" 'wait_for "cmp -s \"$RES/tmux_resurrect_20261213T195000.txt\" \"$dst/tmux_resurrect_20261213T195000.txt\"" 20 0.2'
+    check "3 snapshots kept, the newest" 'wait_for "[ \$(ls \"$dst\"/frozen_*.json | wc -l) -eq 3 ] && [ ! -e \"$dst/frozen_20261213T000000Z.json\" ] && [ ! -e \"$dst/frozen_20261214T000000Z.md\" ]" 20 0.2'
+    check "no temp file left" '[ -z "$(ls -A "$dst" | grep -i tmp)" ]'
+    check "no dead letter" '[ -z "$(deadletters)" ]'
+}
+
+scenario_a_copy_whose_rename_fails_leaves_no_temp_file_and_is_a_dead_letter() {
+    echo "Scenario: the copy's last step, the rename onto the real name, fails (the mount refuses it): its temp file goes, and the dead-letter log says so, as for the copy's other steps"
+
+    # given: an mv that fails into the copy's folder (every other mv works)
+    fixture
+    fake mv 'case "${@: -1}" in */drive/*) exit 1 ;; esac; exec /bin/mv "$@"'
+
+    # when
+    PATH="$T/fakebin:$PATH" AGENT_SNAPSHOT_COPY_DIR="$T/drive" run agent-freeze
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "a dead letter: couldn't rename" 'wait_for "deadletters | grep -q \"rename\"" 20 0.2'
+    check "no temp file left (got: $(ls -A "$T/drive"/* 2>/dev/null | tr '\n' ' '))" '[ -z "$(ls -A "$T/drive"/* 2>/dev/null | grep tmp)" ]'
+}
+
+scenario_a_copy_that_hangs_or_drops_bytes_never_holds_the_freeze_and_is_a_dead_letter() {
+    echo "Scenario: the Drive mount hangs (cp sleeps) or drops a write (cp writes other bytes): agent-freeze returns at once; the copy times out or fails its cmp, leaves nothing at the real name, and says so in the dead letters"
+
+    # given: a cp that hangs 30 s, a 3 s timeout
+    fixture
+    fake cp 'sleep 30'
+    local t0 took
+    t0=$(date +%s%N)
+
+    # when
+    PATH="$T/fakebin:$PATH" AGENT_SNAPSHOT_COPY_DIR="$T/drive" AGENT_SNAPSHOT_COPY_TIMEOUT=3 run agent-freeze
+    took=$(( ($(date +%s%N) - t0) / 1000000 ))
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "back before the copy's timeout ($took ms)" '[ "$took" -lt 2500 ]'
+    check "a dead letter: couldn't copy" 'wait_for "deadletters | grep -q \"copy.*snapshot\"" 20 0.2'
+    check "nothing at the real names" '[ -z "$(ls "$T/drive"/*/frozen_* "$T/drive"/*/last.md 2>/dev/null)" ]'
+
+    # given: a cp that writes other bytes
+    fixture
+    fake cp 'echo garbage > "${@: -1}"'
+
+    # when
+    PATH="$T/fakebin:$PATH" AGENT_SNAPSHOT_COPY_DIR="$T/drive" run agent-freeze
+
+    # then
+    check "exit 0 again" '[ $RC -eq 0 ]'
+    check "a dead letter: the copy differs" 'wait_for "deadletters | grep -q \"differ\"" 20 0.2'
+    check "nothing at the real names again" '[ -z "$(ls "$T/drive"/*/frozen_* "$T/drive"/*/last.md 2>/dev/null)" ]'
+}
+
+run_suite "agent-freeze tests" "$@"

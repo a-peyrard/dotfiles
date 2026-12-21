@@ -1,0 +1,5 @@
+#autoload
+# tmux panes: %N, described by session/window.pane and the window's name
+local -a panes
+panes=(${(f)"$(tmux list-panes -a -F '#{pane_id}:#{session_name}/#{window_index}.#{pane_index} #{window_name}' 2>/dev/null)"})
+_describe -t panes 'tmux pane' panes

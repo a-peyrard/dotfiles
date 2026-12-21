@@ -1,0 +1,525 @@
+#!/usr/bin/env bash
+# tmux-status-share-test — status-right's commands run once a tick for every client
+# Covers: tmux-status-share
+#
+# Usage: tmux-status-share-test              Run all scenarios
+#        tmux-status-share-test <name>       Run a specific scenario
+#        tmux-status-share-test --list       List available scenarios
+#
+# tmux runs a #() command once per client at each status tick, and every run is a fork of the
+# server: on a long-lived server each fork stalled it ~10 ms (latency audit, 2026-12-11).
+# tmux-status-share stays running as each client's #() job (a long-running job's latest line is
+# what tmux shows: no new fork per tick); one of them, the leader, runs the commands once a
+# tick and the others print what it got. Everything runs on a private tmux server (session s,
+# HOME a sandbox) whose clients are panes of a second private server, the viewer: a viewer
+# pane's screen shows the status line as drawn.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux tmux-status-share-test
+
+SHARE_BIN="$BIN_DIR/tmux-status-share"
+VIEWER="$TEST_TMUX_SOCK-viewer"
+T=""
+vt() { "$REAL_TMUX" -L "$VIEWER" -f /dev/null "$@"; }
+suite_teardown() {
+    vt kill-server 2>/dev/null || true
+    if [ -n "$T" ]; then rm -rf "$T"; fi
+}
+
+# fresh <status-interval> — a new private server (HOME: a sandbox) with session s, status-right
+# empty, and $T/count: a command that logs its parent's pid and that one's parent to $T/runs
+# (one line a run: the leader's process, or its python launcher's child) and prints c<runs>
+fresh() {
+    suite_teardown
+    private_tmux_reset
+    T="$(mktemp -d)"
+    mkdir -p "$T/home"
+    printf '#!/bin/bash\necho "$PPID $(ps -o ppid= -p $PPID | tr -d " ")" >> %q\necho "c$(wc -l < %q)"\n' \
+        "$T/runs" "$T/runs" > "$T/count"
+    printf '#!/bin/bash\necho A\n' > "$T/a"
+    chmod +x "$T/count" "$T/a"
+    HOME="$T/home" tmux new-session -d -s s -x 120 -y 10 'sleep 600'
+    tmux set -g status-left ''
+    tmux set -g status-right ''
+    tmux set -g status-right-length 80
+    tmux set -g status-interval "$1"
+}
+
+# share <command>... — status-right runs tmux-status-share with these commands (SHARE: the tool)
+SHARE=""
+share() {
+    local cmd="${SHARE:-$SHARE_BIN}" c
+    for c in "$@"; do cmd+=" $c"; done
+    tmux set -g status-right "#($cmd)"
+}
+
+# attach <name> — a client of s: viewer session <name>
+attach() {
+    local before; before=$(tmux list-clients -t s | wc -l)
+    vt new-session -d -s "$1" -x 120 -y 8 "env -u TMUX $TEST_TMUX_BIN/tmux attach -t s"
+    wait_for "[ \$(tmux list-clients -t s | wc -l) -gt $before ]" 50 0.1 || true
+}
+
+# shown <viewer session> — the status line that client draws
+shown() { vt capture-pane -p -t "$1" | tail -n 1; }
+
+# same_run — clients v1, v2 and v3 show the same run, read back to back (three captures can
+# straddle a tick: each client redraws within half a second of the others)
+same_run() {
+    local a b c
+    a=$(shown v1 | grep -o "c[0-9]*$"); b=$(shown v2 | grep -o "c[0-9]*$"); c=$(shown v3 | grep -o "c[0-9]*$")
+    [ -n "$a" ] && [ "$a" = "$b" ] && [ "$b" = "$c" ]
+}
+
+# runs — how many times $T/count ran; runner — the process that ran the last one (its parent);
+# followers — the server's tmux-status-share children's pids
+# swap_used <percent|none> — the server's jobs read a /proc/meminfo saying that much swap is
+# used ($T/meminfo, AGENT_SWAP_MEMINFO in the server's environment; none: no swap at all)
+swap_used() {
+    fake_meminfo "$T/meminfo" "$1"
+    tmux set-environment -g AGENT_SWAP_MEMINFO "$T/meminfo"
+}
+
+# line_file — the line the leader wrote for the clients, raw (tmux's #[…] colours in it)
+line_file() { cat "$T"/home/.cache/agent-sessions/status-share/*/line 2>/dev/null; }
+
+# fake_notifier — the swap's pings go to $T/pings, one line each ('<message> | <title>'): no real
+# ping (AGENT_SWAP_NOTIFY in the server's environment); pings — how many so far
+fake_notifier() {
+    printf '#!/bin/bash\nprintf "%%s | %%s\\n" "$1" "$2" >> %q\n' "$T/pings" > "$T/notify"
+    chmod +x "$T/notify"
+    tmux set-environment -g AGENT_SWAP_NOTIFY "$T/notify"
+}
+pings() { if [ -f "$T/pings" ]; then wc -l < "$T/pings"; else echo 0; fi; }
+
+# showing <text> — wait until client v1's line ends with A <text> c<n> (a tick has shown it)
+SHOWING=""
+showing() { SHOWING="A ${1}c[0-9]+\$"; wait_for '[[ "$(shown v1)" =~ $SHOWING ]]' 50 0.1; }
+
+runs() { if [ -f "$T/runs" ]; then wc -l < "$T/runs"; else echo 0; fi; }
+runner() { tail -n 1 "$T/runs" | cut -d' ' -f1; }
+server_pid() { tmux display-message -p '#{pid}'; }
+followers() { ps -o pid=,args= --ppid "$(server_pid)" | awk '/tmux-status-share/ { print $1 }' | sort; }
+
+scenario_the_commands_run_once_a_tick_for_every_client() {
+    echo "Scenario: three clients, a 1 s tick: the commands run about once a second (not three times), and every client shows the same line"
+
+    # given
+    fresh 1
+    share "$T/a" "$T/count"
+    attach v1; attach v2; attach v3
+    wait_for '[ "$(runs)" -ge 2 ]' 50 0.1 || true
+
+    # when
+    local before after
+    before=$(runs); sleep 5; after=$(runs)
+
+    # then
+    check "about one run a second over 5 s (got $((after - before)), three clients each running it: ~15)" \
+        '[ $((after - before)) -ge 3 ] && [ $((after - before)) -le 7 ]'
+    check "client 1 shows the joined line (got '$(shown v1)')" '[[ "$(shown v1)" =~ A\ c[0-9]+$ ]]'
+    check "clients 1, 2 and 3 show the same run (within 3 s: the line moves every second)" 'wait_for same_run 30 0.1'
+}
+
+scenario_the_server_forks_nothing_a_tick() {
+    echo "Scenario: three clients over several ticks: the server's own children stay the same three followers (one per client), and no run is the server's child"
+
+    # given
+    fresh 1
+    share "$T/a" "$T/count"
+    attach v1; attach v2; attach v3
+    wait_for '[ "$(followers | wc -l)" -eq 3 ] && [ "$(runs)" -ge 2 ]' 50 0.1 || true
+
+    # when
+    local first; first=$(followers)
+    sleep 4
+
+    # then
+    check "three followers, one per client (got $(followers | wc -l))" '[ "$(followers | wc -l)" -eq 3 ]'
+    check "the same three 4 s later: none forked again" '[ "$(followers)" = "$first" ]'
+    check "no run of the command was a child of the server" \
+        '! awk -v s="$(server_pid)" "\$1 == s" "$T/runs" | grep -q .'
+    check "every run came from a follower (its child, or its launcher's child's)" \
+        '! awk "NR == FNR { f[\$1]; next } !(\$1 in f || \$2 in f)" <(followers) "$T/runs" | grep -q .'
+}
+
+scenario_another_follower_takes_over_when_the_leader_goes() {
+    echo "Scenario: the follower that runs the commands ends (its client detached: tmux ends its job): another follower takes over, the line keeps moving on every client"
+
+    # given: the leader is the process that ran the last run
+    fresh 1
+    share "$T/a" "$T/count"
+    attach v1; attach v2; attach v3
+    wait_for '[ "$(runs)" -ge 2 ]' 50 0.1 || true
+    local leader n
+    leader=$(runner)
+    n=$(runs)
+
+    # when
+    kill "$leader"
+
+    # then
+    check "the runs go on after the leader's end" 'wait_for "[ \$(runs) -ge $((n + 3)) ]" 60 0.1'
+    check "another follower runs them" '[ "$(runner)" != "$leader" ]'
+    local c before
+    for c in v1 v2 v3; do
+        before=$(shown "$c" | grep -o 'c[0-9]*$')
+        check "the line keeps moving on client $c" \
+            "wait_for '[ \"\$(shown $c | grep -o \"c[0-9]*\$\")\" != \"$before\" ]' 40 0.1"
+    done
+}
+
+scenario_a_new_client_shows_the_line_at_once() {
+    echo "Scenario: a 60 s tick, a client attaching after the first run shows that run's line at once (not empty, not 'not ready'), and attaching runs nothing"
+
+    # given
+    fresh 60
+    share "$T/a" "$T/count"
+    attach v1
+    wait_for '[[ "$(shown v1)" =~ A\ c1$ ]]' 50 0.1 || true
+
+    # when
+    attach v2
+
+    # then
+    check "the new client shows A c1 within 3 s" \
+        'wait_for "[[ \"\$(shown v2)\" =~ A\ c1\$ ]]" 30 0.1'
+    check "no second run" '[ "$(runs)" -eq 1 ]'
+    check "never 'not ready'" '! shown v2 | grep -q "not ready"'
+}
+
+scenario_outputs_join_with_a_space_and_a_failed_or_hung_command_keeps_the_others() {
+    echo "Scenario: commands that print nothing, fail, print bytes that aren't UTF-8 or hang past the timeout: the others' lines, joined by one space; the next tick runs again; a hung one is killed with what it started"
+
+    # given
+    fresh 1
+    printf '#!/bin/bash\n' > "$T/empty"
+    printf '#!/bin/bash\necho FAILED; exit 3\n' > "$T/fails"
+    printf '#!/bin/bash\nprintf "raw\\377\\n"\n' > "$T/bytes"
+    printf '#!/bin/bash\nsleep 3017\necho LATE\n' > "$T/hangs"
+    printf '#!/bin/bash\necho first; echo second\n' > "$T/two"
+    chmod +x "$T/empty" "$T/fails" "$T/bytes" "$T/hangs" "$T/two"
+    tmux set-environment -g TMUX_STATUS_SHARE_TIMEOUT 1
+
+    # when
+    share "$T/a" "$T/empty" "$T/fails" "$T/bytes" "$T/hangs" "$T/two" "$T/count"
+    attach v1
+
+    # then
+    check "A FAILED raw… first c<n>: nothing for the empty and the hung one, a failed command's output kept, bad bytes replaced, a command's first line" \
+        'wait_for "[[ \"\$(shown v1)\" =~ A\ FAILED\ raw.*\ first\ c[0-9]+\$ ]]" 60 0.1'
+    local n; n=$(runs)
+    check "the next ticks run again" 'wait_for "[ \$(runs) -ge $((n + 2)) ]" 80 0.1'
+    sleep 3
+    check "each tick's hung command was killed with its sleep at the timeout: this tick's, and the last one's still exiting, at most (got $(pgrep -xfc "sleep 3017"); not killed: one more a tick)" \
+        '[ "$(pgrep -xfc "sleep 3017")" -le 2 ]'
+}
+
+scenario_no_follower_outlives_its_client() {
+    echo "Scenario: every client detached: no follower is left running"
+
+    # given
+    fresh 1
+    share "$T/a" "$T/count"
+    attach v1; attach v2
+    wait_for '[ "$(followers | wc -l)" -eq 2 ]' 50 0.1 || true
+
+    # when
+    vt kill-server
+
+    # then
+    check "no tmux-status-share left for this server" \
+        'wait_for "! pgrep -f \"tmux-status-share $T/a\" >/dev/null" 30 0.1'
+}
+
+scenario_a_changed_tool_restarts_in_place() {
+    echo "Scenario: the tool's file changes under running followers (agent-sync, an edit): each restarts in place, same pid (tmux keeps the job), and runs the new code"
+
+    # given
+    fresh 1
+    mkdir -p "$T/bin"
+    cp "$SHARE_BIN" "$T/bin/tmux-status-share"
+    SHARE="$T/bin/tmux-status-share"
+    share "$T/a" "$T/count"
+    attach v1
+    wait_for '[[ "$(shown v1)" =~ A\ c[0-9]+$ ]]' 50 0.1 || true
+    local pid runner_before; pid=$(followers); runner_before=$(runner)
+
+    # when: the joiner becomes "+", installed the way agent-sync does (a new file renamed over)
+    sed 's/^JOIN = " "$/JOIN = "+"/' "$SHARE" > "$SHARE.new"
+    chmod +x "$SHARE.new"
+    mv "$SHARE.new" "$SHARE"
+
+    # then
+    check "the line is joined the new way" \
+        'wait_for "[[ \"\$(shown v1)\" =~ A\+c[0-9]+\$ ]]" 50 0.1'
+    check "the same job (pid $pid), restarted in place" '[ "$(followers)" = "$pid" ]'
+    check "the same process runs the commands (pid $runner_before), not a new one under it (got $(runner))" \
+        '[ "$(runner)" = "$runner_before" ]'
+
+    # when: its client detaches
+    vt kill-server
+
+    # then
+    check "nothing of it left running, the restarted process included" \
+        'wait_for "! pgrep -f \"$SHARE $T/a\" >/dev/null" 30 0.1'
+    SHARE=""
+}
+
+scenario_followers_retire_when_the_line_no_longer_runs_them() {
+    echo "Scenario: status-right edited (or rolled back) so it no longer runs these commands through tmux-status-share: its followers exit within a tick, the commands stop running; the line back, they come back"
+
+    # given
+    fresh 1
+    share "$T/a" "$T/count"
+    attach v1; attach v2
+    wait_for '[ "$(followers | wc -l)" -eq 2 ] && [ "$(runs)" -ge 2 ]' 50 0.1 || true
+
+    # when
+    tmux set -g status-right 'plain'
+
+    # then
+    check "no follower left (tmux itself would keep them until their clients go)" \
+        'wait_for "! pgrep -f \"tmux-status-share $T/a\" >/dev/null" 50 0.1'
+    local n; n=$(runs); sleep 3
+    check "the commands stopped running (got $(( $(runs) - n )) runs in 3 s)" '[ "$(runs)" -eq "$n" ]'
+
+    # when: the line back
+    share "$T/a" "$T/count"
+
+    # then
+    check "they run again, and every client shows them" \
+        'wait_for "[[ \"\$(shown v1)\" =~ A\ c[0-9]+\$ ]] && [[ \"\$(shown v2)\" =~ A\ c[0-9]+\$ ]] && [ \$(runs) -gt $n ]" 80 0.1'
+}
+
+scenario_no_follower_outlives_its_server() {
+    echo "Scenario: the server exits with clients attached: no follower is left running"
+
+    # given
+    fresh 1
+    share "$T/a" "$T/count"
+    attach v1; attach v2
+    wait_for '[ "$(followers | wc -l)" -eq 2 ]' 50 0.1 || true
+
+    # when
+    tmux kill-server
+
+    # then
+    check "no tmux-status-share left for that server" \
+        'wait_for "! pgrep -f \"tmux-status-share $T/a\" >/dev/null" 30 0.1'
+}
+
+scenario_swap_shows_beside_the_load_from_amber_and_hides_under_it() {
+    echo "Scenario: @swap among the commands, read from /proc/meminfo by the leader itself (no command of that name exists): nothing under 60% or without swap, '⇄ 64%' in the bar's gold from 60%, in its rose from 80%"
+
+    # given
+    fresh 1
+    swap_used 30
+    share "$T/a" @swap "$T/count"
+    attach v1
+
+    # then
+    check "at 30%: no swap segment, nothing between A and the count (got '$(shown v1)')" \
+        'wait_for "[[ \"\$(shown v1)\" =~ A\ c[0-9]+\$ ]]" 50 0.1'
+
+    # when
+    swap_used 64
+
+    # then
+    check "at 64%: A ⇄ 64% c<n>" 'wait_for "[[ \"\$(shown v1)\" =~ A\ ⇄\ 64%\ c[0-9]+\$ ]]" 50 0.1'
+    check "in the bar's gold (got '$(line_file)')" 'line_file | grep -qF "A #[fg=#d4a060]⇄ 64%#[default] c"'
+
+    # when
+    swap_used 85
+
+    # then
+    check "at 85%: in the bar's rose" \
+        'wait_for "line_file | grep -qF \"A #[fg=#c07088]⇄ 85%#[default] c\"" 50 0.1'
+
+    # when
+    swap_used none
+
+    # then
+    check "no swap at all: no segment" 'wait_for "[[ \"\$(shown v1)\" =~ A\ c[0-9]+\$ ]]" 50 0.1'
+}
+
+scenario_swap_thresholds_come_from_the_environment() {
+    echo "Scenario: AGENT_SWAP_AMBER and AGENT_SWAP_RED in the server's environment (a try under the real thresholds): 30% shows in gold over 20, in rose over 25"
+
+    # given
+    fresh 1
+    swap_used 30
+    tmux set-environment -g AGENT_SWAP_AMBER 20
+
+    # when
+    share "$T/a" @swap "$T/count"
+    attach v1
+
+    # then
+    check "at 30% with amber at 20: ⇄ 30% in gold" \
+        'wait_for "line_file | grep -qF \"A #[fg=#d4a060]⇄ 30%#[default] c\"" 50 0.1'
+
+    # when: a new line (new jobs read the environment afresh)
+    tmux set-environment -g AGENT_SWAP_RED 25
+    share "$T/a" @swap "$T/a"
+
+    # then
+    check "with red at 25: in rose" 'wait_for "line_file | grep -qF \"A #[fg=#c07088]⇄ 30%#[default] A\"" 50 0.1'
+}
+
+scenario_swap_shows_the_tmux_server_s_own_swap_from_256m() {
+    echo "Scenario: the tmux server's own memory in swap (VmSwap of its /proc status; AGENT_SWAP_PROC a fake /proc) shows from 256M, the host's swap under amber or not: 'tmux 300M' in gold; with the host's from amber, after it"
+
+    # given: the host's swap at 30%, the server's 100M
+    fresh 1
+    swap_used 30
+    local status="$T/proc/$(server_pid)/status"
+    mkdir -p "${status%/*}"
+    printf 'Name:\ttmux: server\nVmSwap:\t  102400 kB\n' > "$status"
+    tmux set-environment -g AGENT_SWAP_PROC "$T/proc"
+    share "$T/a" @swap "$T/count"
+    attach v1
+
+    # then
+    check "100M: nothing (got '$(shown v1)')" 'showing ""'
+
+    # when
+    printf 'Name:\ttmux: server\nVmSwap:\t  307200 kB\n' > "$status"
+
+    # then
+    check "300M: tmux 300M in gold" 'wait_for "line_file | grep -qF \"A #[fg=#d4a060]⇄ tmux 300M#[default] c\"" 50 0.1'
+
+    # when
+    swap_used 85
+
+    # then
+    check "and the host's 85%: both, in rose" \
+        'wait_for "line_file | grep -qF \"A #[fg=#c07088]⇄ 85% · tmux 300M#[default] c\"" 50 0.1'
+}
+
+scenario_swap_turning_red_pings_once_an_episode() {
+    echo "Scenario: the swap turns red: one ping (a fake notifier), not one a tick; back to amber and red again: the same episode, no ping; under amber it ends, and the next red pings again"
+
+    # given
+    fresh 1
+    fake_notifier
+    swap_used 50
+    share "$T/a" @swap "$T/count"
+    attach v1
+    showing ''
+
+    # when
+    swap_used 85
+
+    # then
+    check "red: shown" "showing '⇄ 85% '"
+    check "one ping" 'wait_for "[ \$(pings) -eq 1 ]" 30 0.1'
+    check "it says how much, and where (got '$(cat "$T/pings" 2>/dev/null)')" \
+        'grep -q "85%.*$(hostname -s)" "$T/pings"'
+
+    # when: amber, red again
+    swap_used 70
+    showing '⇄ 70% ' || true
+    swap_used 90
+    showing '⇄ 90% ' || true
+    sleep 2
+
+    # then
+    check "the same episode: still one ping (got $(pings))" '[ "$(pings)" -eq 1 ]'
+
+    # when: under amber, then red
+    swap_used 50
+    showing '' || true
+    swap_used 85
+
+    # then
+    check "a new episode: a second ping" 'wait_for "[ \$(pings) -eq 2 ]" 30 0.1'
+}
+
+scenario_a_red_episode_outlives_its_leader() {
+    echo "Scenario: red, pinged; the leader goes (its client detached) and another follower takes over while it's still red: no second ping (the episode is in a file, not in the leader)"
+
+    # given
+    fresh 1
+    fake_notifier
+    swap_used 85
+    share "$T/a" @swap "$T/count"
+    attach v1; attach v2
+    wait_for '[ "$(pings)" -eq 1 ] && [ "$(runs)" -ge 2 ]' 50 0.1 || true
+    local leader n
+    leader=$(runner)
+    n=$(runs)
+
+    # when
+    kill "$leader"
+    wait_for "[ \$(runs) -ge $((n + 3)) ] && [ \"\$(runner)\" != $leader ]" 60 0.1 || true
+
+    # then
+    check "another follower leads" '[ "$(runner)" != "$leader" ]'
+    check "still one ping (got $(pings))" '[ "$(pings)" -eq 1 ]'
+}
+
+scenario_swap_red_pings_nothing_when_agent_notify_is_off() {
+    echo "Scenario: agent-notify's mode is off (notify-mode): red is shown, nothing is sent"
+
+    # given
+    fresh 1
+    fake_notifier
+    mkdir -p "$T/home/.config/agent-sessions"
+    echo off > "$T/home/.config/agent-sessions/notify-mode"
+    swap_used 85
+
+    # when
+    share "$T/a" @swap "$T/count"
+    attach v1
+
+    # then
+    check "red: shown" "showing '⇄ 85% '"
+    sleep 2
+    check "no ping (got $(pings))" '[ "$(pings)" -eq 0 ]'
+}
+
+scenario_help_and_usage() {
+    echo "Scenario: --help prints the usage and exits 0; no command is a usage error (exit 2)"
+
+    # when / then
+    check "--help: usage, exit 0" '"$SHARE_BIN" --help | grep -q "^Usage: tmux-status-share"'
+    check "no command: exit 2" '"$SHARE_BIN"; [ $? -eq 2 ]'
+}
+
+scenario_the_devservers_status_right_runs_the_bar_once_a_tick() {
+    echo "Scenario: the status-right line of ~/.tmux.local.conf (TMUX_LOCAL_CONF overrides), three clients: the bar runs about once a tick, and the line shows the load, then the bar"
+
+    # given: its line as tmux reads it; HOME a sandbox with stand-ins for the load and the bar
+    # (continuum's absolute path runs the real script: with no resurrect save path set on this
+    # server it saves nothing)
+    local conf="${TMUX_LOCAL_CONF:-$HOME/.tmux.local.conf}" line
+    if [ ! -f "$conf" ]; then pass "no $conf on this host (the Mac): nothing to check"; return; fi
+    line=$(sed -n "s/^set -g status-right '\(.*\)'\$/\1/p" "$conf" | tail -n 1)
+    fresh 1
+    mkdir -p "$T/home/.bin" "$T/home/.local/bin"
+    printf '#!/bin/bash\necho SYS\n' > "$T/home/.bin/tmux-sysinfo"
+    printf '#!/bin/bash\necho "$PPID" >> %q\necho BAR\n' "$T/runs" > "$T/home/.local/bin/agent-status-bar"
+    chmod +x "$T/home/.bin/tmux-sysinfo" "$T/home/.local/bin/agent-status-bar"
+    ln -s "$SHARE_BIN" "$T/home/.local/bin/tmux-status-share"
+
+    # when
+    tmux set -g status-right "$line"
+    attach v1; attach v2; attach v3
+    wait_for '[ "$(runs)" -ge 2 ]' 50 0.1 || true
+    local before after
+    before=$(runs); sleep 4; after=$(runs)
+
+    # then
+    check "about one bar run a second over 4 s (got $((after - before)); one per client: ~12)" \
+        '[ $((after - before)) -ge 2 ] && [ $((after - before)) -le 6 ]'
+    check "each client shows SYS BAR (got '$(shown v3)')" \
+        '[[ "$(shown v1)" =~ SYS\ BAR$ ]] && [[ "$(shown v2)" =~ SYS\ BAR$ ]] && [[ "$(shown v3)" =~ SYS\ BAR$ ]]'
+    check "continuum's save call is in the line, once (agent-doctor counts it there, N9)" \
+        '[ "$(grep -o continuum_save.sh <<<"$line" | wc -l)" -eq 1 ]'
+}
+
+run_suite "tmux status share tests" "$@"

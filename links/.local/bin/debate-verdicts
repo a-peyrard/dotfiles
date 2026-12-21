@@ -1,9 +1,10 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # debate-verdicts — Extract VERDICT lines from reviewer response files
 # Usage: debate-verdicts <debate-id> <round> [persona1] [persona2] ...
 # If no personas specified, reads all round-N-*.md files
 # Output: one line per persona: <persona> <COLOR>
 
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
 set -euo pipefail
 
 if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
@@ -14,10 +15,14 @@ Extract VERDICT lines from reviewer response files.
 
 Arguments:
   debate-id   Swarm ID for the debate
-  round       Round number (e.g., 1, 2, 3)
+  round       Round number: 1, 2, 3 (or round-1, round-2, ...)
   personas    Optional — if omitted, reads all round-N-*.md files
 
-Looks for files at /tmp/swarm/<debate-id>/round-<round>-<persona>.md
+Exits 1 when the debate dir is missing, or when no personas are given and
+no round-N-*.md file exists (a wrong id or round never prints nothing).
+A listed persona without a file prints TIMEOUT.
+
+Looks for files at ~/.cache/agent-sessions/swarm/<debate-id>/round-<round>-<persona>.md
 Output: one line per persona: <persona> <COLOR>
 
 Example:
@@ -28,22 +33,37 @@ HELP
     exit 0
 fi
 
+usage() { echo "Usage: debate-verdicts <debate-id> <round> [persona1] [persona2] ..." >&2; exit 1; }
+
+[ $# -ge 2 ] || usage
 did="$1"; shift
-round="$1"; shift
+round="${1#round-}"; shift
+[[ "$round" =~ ^[0-9]+$ ]] || usage
+
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # swarm_dir
+dir="$(swarm_dir "$did")"
+if [ ! -d "$dir" ]; then
+  echo "debate-verdicts: no debate dir $dir" >&2
+  exit 1
+fi
 
 if [ $# -gt 0 ]; then
   personas=("$@")
 else
   personas=()
-  for f in /tmp/swarm/$did/round-${round}-*.md; do
+  for f in "$dir"/round-${round}-*.md; do
     [ -f "$f" ] || continue
     name=$(basename "$f" | sed "s/round-${round}-//" | sed 's/\.md$//')
     personas+=("$name")
   done
+  if [ ${#personas[@]} -eq 0 ]; then
+    echo "debate-verdicts: no round-${round}-*.md files in $dir" >&2
+    exit 1
+  fi
 fi
 
 for p in "${personas[@]}"; do
-  f="/tmp/swarm/$did/round-${round}-${p}.md"
+  f="$dir/round-${round}-${p}.md"
   if [ -f "$f" ]; then
     verdict=$(sed -n 's/.*VERDICT:[[:space:]]*\([A-Z]*\).*/\1/p' "$f" 2>/dev/null | tail -1)
     [ -z "$verdict" ] && verdict="NONE"

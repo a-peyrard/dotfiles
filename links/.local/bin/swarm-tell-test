@@ -1,0 +1,898 @@
+#!/usr/bin/env bash
+# swarm-tell-test — agent traffic posted through the receiver's own inbox, not its composer
+# Covers: swarm-tell agent-peer swarm-send
+#
+# Usage: swarm-tell-test              Run all scenarios
+#        swarm-tell-test <name>...    Run those scenarios
+#        swarm-tell-test --list       List available scenarios
+#        AGENT_TEST_LIVE=1 swarm-tell-test live_<name>   a real receiver of each runtime
+#            (a live muse: SWARM_TELL_MUSE_MODEL=<model id>, from a private env file; unset:
+#            muse's default model)
+#
+# The receivers are fakes in a private tmux: a pane runs `sh -c '<T>/agents/<runtime> 600'`, a
+# link to sleep named claude, muse or codex (agent_pane_engine reads the pane's child's name).
+# A claude has a session record and a fake inbox (agent-peer-test-lib); a muse or codex has
+# agent-state's file for its pane (HOME is a sandbox) and fake `muse` / `codex` CLIs on PATH
+# that log what they were asked and answer like the real ones. agent-inject and tmux-remote
+# are fakes too: they log, so a scenario sees any paste or any remote call.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+. "$BIN_DIR/agent-peer-test-lib"
+
+T=""
+INBOX_PID=""
+REAL_HOME="$HOME"
+suite_teardown() {
+    if [ -n "$INBOX_PID" ]; then kill "$INBOX_PID" 2>/dev/null || true; fi
+    if [ -n "$T" ]; then rm -rf "$T"; fi
+}
+
+suite_setup() { private_tmux swarm-tell; tmux new-session -d -s keep "exec sleep 3600"; }
+
+# fresh — the sandbox: HOME, CLAUDE_CONFIG_DIR, fakes first on PATH (muse, codex, agent-inject,
+# tmux-remote: each logs "<args>" and its stdin to $T/<name>.log)
+fresh() {
+    suite_teardown
+    INBOX_PID=""
+    T="$(mktemp -d)"
+    mkdir -p "$T/home" "$T/fake" "$T/agents"
+    export HOME="$T/home" CLAUDE_CONFIG_DIR="$T/claude" SWARM_NAME=tester TMUX_PANE=%99
+    local engine
+    for engine in claude muse codex; do ln -s "$(command -v sleep)" "$T/agents/$engine"; done
+    cat > "$T/fake/muse" <<EOF
+#!/usr/bin/env bash
+{ echo "args: \$*"; echo "stdin: \$(cat)"; } >> "$T/muse.log"
+[ -f "$T/muse.fail" ] && { cat "$T/muse.fail" >&2; exit 1; }
+echo "message m-1 accepted by Session \${4}"
+EOF
+    cat > "$T/fake/codex" <<EOF
+#!/usr/bin/env bash
+printf 'args: %s\n' "\$*" >> "$T/codex.log"
+[ -f "$T/codex.fail" ] && { cat "$T/codex.fail" >&2; exit 1; }
+echo "Queued message q-1 for thread \${3}."
+EOF
+    cat > "$T/fake/agent-inject" <<EOF
+#!/usr/bin/env bash
+{ echo "args: \$*"; echo "text: \$(cat "\$2")"; } >> "$T/agent-inject.log"
+exit \$(cat "$T/agent-inject.rc" 2>/dev/null || echo 0)
+EOF
+    cat > "$T/fake/tmux-remote" <<EOF
+#!/usr/bin/env bash
+{ echo "args: \$*"; echo "stdin: \$(cat)"; } >> "$T/tmux-remote.log"
+exit 0
+EOF
+    chmod +x "$T/fake/"*
+    PATH="$T/fake:$PATH"
+}
+
+# agent_pane <runtime> [--app-server] — a pane whose shell runs a fake agent of <runtime>:
+# PANE, AGENT_PID; --app-server: the pane's own process is then a fake of the app-server codex's
+# launcher runs beside a codex (`app-server --listen unix://$T/rc.sock`, listening there)
+agent_pane() {
+    tmux kill-session -t rx 2>/dev/null || true
+    local run="sh -c '$T/agents/$1 600; :'"
+    if [ "${2:-}" = --app-server ]; then
+        run="sh -c '$T/agents/$1 600 & exec python3 -c \"import socket, sys, time; s = socket.socket(socket.AF_UNIX); s.bind(sys.argv[3][7:]); s.listen(1); time.sleep(600)\" app-server --listen unix://$T/rc.sock'"
+    fi
+    PANE="$(tmux new-session -d -P -F '#{pane_id}' -s rx "$run")"
+    local pane_pid
+    pane_pid="$(tmux display-message -p -t "$PANE" '#{pane_pid}')"
+    wait_for '[ -n "$(pgrep -P "$pane_pid")" ]'
+    AGENT_PID="$(pgrep -P "$pane_pid")"
+}
+
+# state_file <session id> [status] [since] — agent-state's file for $PANE (what our hooks write),
+# its status_since [since] (default: now; older than the agent's start: a dead session's)
+state_file() {
+    local dir="$HOME/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    printf '{"session_id":"%s","pane_id":"%s","status":"%s","status_since":"%s"}\n' \
+        "$1" "$PANE" "${2:-idle}" "${3:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}" > "$dir/$1.json"
+}
+
+tell() { printf 'item 3 done\n' | swarm-tell "$@" -; }
+
+scenario_a_claude_receiver_takes_the_post_and_it_is_observed() {
+    echo "Scenario: to a claude pane, swarm-tell posts into its inbox (priority next) a text that starts with who sent it and from where, waits until its transcript holds the post, exit 0, observed"
+
+    # given
+    fresh
+    agent_pane claude
+    fake_claude_session "$AGENT_PID" lead-a idle auto "$PANE"
+    fake_inbox "$AGENT_PID" observe
+
+    # when
+    local out rc=0
+    out="$(tell --pane "$PANE" 2>&1)" || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ $rc -eq 0 ]'
+    check "it says observed, by whom (got: $out)" '[[ "$out" == *"observed by lead-a (claude"* ]]'
+    check "priority next" '[ "$(inbox_msg priority)" = next ]'
+    check "the first line names the sender and its pane" '[[ "$(inbox_msg message.content | head -1)" == "📨 from tester ("*":%99):"* ]]'
+    check "then the body" '[ "$(inbox_msg message.content | tail -1)" = "item 3 done" ]'
+    check "no paste" '[ ! -e "$T/agent-inject.log" ]'
+}
+
+scenario_a_claude_post_not_observed_is_7_and_never_resent() {
+    echo "Scenario: claude's socket answers nothing, so a post its transcript doesn't show within --wait is uncertain: exit 7, said so, posted once"
+
+    # given
+    fresh
+    agent_pane claude
+    fake_claude_session "$AGENT_PID" lead-b idle auto "$PANE"
+    fake_inbox "$AGENT_PID"
+
+    # when
+    local out rc=0
+    out="$(tell --pane "$PANE" --wait 1 2>&1)" || rc=$?
+    sleep 0.3
+
+    # then
+    check "exit 7 (got $rc: $out)" '[ $rc -eq 7 ]'
+    check "it says uncertain, don't resend (got: $out)" '[[ "$out" == *uncertain* && "$out" == *resend* ]]'
+    check "posted once" '[ "$(wc -l < "$T/inbox.log")" -eq 1 ]'
+}
+
+scenario_a_bypass_claude_is_6_nothing_sent() {
+    echo "Scenario: a claude in bypassPermissions would hold the post for approval: exit 6, nothing posted, nothing pasted, the reason and the way out (--paste, or its crossSessionInbound)"
+
+    # given
+    fresh
+    agent_pane claude
+    fake_claude_session "$AGENT_PID" worker-y idle bypassPermissions "$PANE"
+    fake_inbox "$AGENT_PID"
+
+    # when
+    local out rc=0
+    out="$(tell --pane "$PANE" 2>&1)" || rc=$?
+    sleep 0.3
+
+    # then
+    check "exit 6 (got $rc: $out)" '[ $rc -eq 6 ]'
+    check "nothing posted, nothing pasted" '[ ! -s "$T/inbox.log" ] && [ ! -e "$T/agent-inject.log" ]'
+    check "the way out (got: $out)" '[[ "$out" == *--paste* && "$out" == *crossSessionInbound* ]]'
+}
+
+scenario_two_claude_records_in_one_pane_are_refused() {
+    echo "Scenario: two live claude records whose processes both descend from the pane: the post could pin the wrong session, so nothing is sent, exit 2, said so"
+
+    # given
+    fresh
+    agent_pane claude
+    fake_claude_session "$AGENT_PID" lead-c idle auto "$PANE"
+    fake_inbox "$AGENT_PID"
+    cp "$T/claude/sessions/$AGENT_PID.json" "$T/claude/sessions/$(tmux display-message -p -t "$PANE" '#{pane_pid}').json"
+    sed -i "s/\"pid\":$AGENT_PID/\"pid\":$(tmux display-message -p -t "$PANE" '#{pane_pid}')/" \
+        "$T/claude/sessions/$(tmux display-message -p -t "$PANE" '#{pane_pid}').json"
+
+    # when
+    local out rc=0
+    out="$(tell --pane "$PANE" 2>&1)" || rc=$?
+    sleep 0.3
+
+    # then
+    check "exit 2 (got $rc: $out)" '[ $rc -eq 2 ]'
+    check "it says two sessions (got: $out)" '[[ "$out" == *"2 claude sessions"* ]]'
+    check "nothing posted" '[ ! -s "$T/inbox.log" ]'
+}
+
+scenario_a_codex_receiver_goes_through_codex_queue_by_its_thread_id() {
+    echo "Scenario: to a codex pane, swarm-tell runs codex queue --thread <the thread id agent-state bound to that pane> --message <the text> --remote <its own app-server's socket>; codex's 'Queued message' is its ack: exit 0, accepted"
+
+    # given
+    fresh
+    agent_pane codex --app-server
+    wait_for '[ -S "$T/rc.sock" ]'
+    state_file 01aa-thread busy
+
+    # when
+    local out rc=0
+    out="$(tell --pane "$PANE" 2>&1)" || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ $rc -eq 0 ]'
+    check "it says accepted, codex (got: $out)" '[[ "$out" == *"accepted by 01aa-thread (codex"* ]]'
+    check "codex queue for that thread, the whole text, through its app-server" \
+        'grep -q "^args: queue --thread 01aa-thread --message 📨 from tester (" "$T/codex.log" && grep -qxF "item 3 done --remote unix://$T/rc.sock" "$T/codex.log"'
+    check "no paste" '[ ! -e "$T/agent-inject.log" ]'
+}
+
+scenario_a_muse_receiver_goes_through_session_message_by_its_id() {
+    echo "Scenario: to a muse pane, swarm-tell runs muse session-message send --target <the session id agent-state bound to that pane>, the text on stdin; muse's 'accepted by Session' is its ack: exit 0, accepted"
+
+    # given
+    fresh
+    agent_pane muse
+    state_file 01bb-session
+
+    # when
+    local out rc=0
+    out="$(tell --pane "$PANE" 2>&1)" || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ $rc -eq 0 ]'
+    check "it says accepted, muse (got: $out)" '[[ "$out" == *"accepted by 01bb-session (muse"* ]]'
+    check "session-message send to that id" 'grep -q "^args: session-message send --target 01bb-session$" "$T/muse.log"'
+    check "the text on stdin" 'grep -q "^stdin: 📨 from tester (" "$T/muse.log" && grep -q "^item 3 done$" "$T/muse.log"'
+}
+
+scenario_a_codex_pane_without_a_binding_is_2() {
+    echo "Scenario: a codex pane (with its app-server) agent-state knows nothing about: no thread id bound to that pane, so no post by a guessed name: exit 2, said so, the hint --paste, codex never called"
+
+    # given
+    fresh
+    agent_pane codex --app-server
+    wait_for '[ -S "$T/rc.sock" ]'
+
+    # when
+    local out rc=0
+    out="$(tell --pane "$PANE" 2>&1)" || rc=$?
+
+    # then
+    check "exit 2 (got $rc: $out)" '[ $rc -eq 2 ]'
+    check "no session bound, the hint (got: $out)" '[[ "$out" == *"no codex session bound"* && "$out" == *--paste* ]]'
+    check "codex never called" '[ ! -e "$T/codex.log" ]'
+}
+
+scenario_a_muse_pane_without_a_binding_is_2() {
+    echo "Scenario: a muse pane agent-state knows nothing about: exit 2, said so, muse never called (never --target '')"
+
+    # given
+    fresh
+    agent_pane muse
+
+    # when
+    local out rc=0
+    out="$(tell --pane "$PANE" 2>&1)" || rc=$?
+
+    # then
+    check "exit 2 (got $rc: $out)" '[ $rc -eq 2 ] && [[ "$out" == *"no muse session bound"* ]]'
+    check "muse never called" '[ ! -e "$T/muse.log" ]'
+}
+
+scenario_a_dead_session_s_binding_is_ignored() {
+    echo "Scenario: the pane's only state file is older than the agent running there now (a crashed session's, left behind): not this agent's id, so exit 2, nothing sent"
+
+    # given
+    fresh
+    agent_pane codex --app-server
+    wait_for '[ -S "$T/rc.sock" ]'
+    state_file 01de-dead-thread idle 2026-12-01T00:00:00Z
+
+    # when
+    local out rc=0
+    out="$(tell --pane "$PANE" 2>&1)" || rc=$?
+
+    # then
+    check "exit 2 (got $rc: $out)" '[ $rc -eq 2 ]'
+    check "codex never called" '[ ! -e "$T/codex.log" ]'
+}
+
+scenario_a_codex_without_its_app_server_is_2() {
+    echo "Scenario: a codex bound to its pane but with no app-server of its own (a plain codex queue would wait for its next turn): exit 2, codex never called, the hint --paste"
+
+    # given
+    fresh
+    agent_pane codex
+    state_file 01ac-thread
+
+    # when
+    local out rc=0
+    out="$(tell --pane "$PANE" 2>&1)" || rc=$?
+
+    # then
+    check "exit 2 (got $rc: $out)" '[ $rc -eq 2 ]'
+    check "it names the app-server and --paste (got: $out)" '[[ "$out" == *app-server* && "$out" == *--paste* ]]'
+    check "codex never called" '[ ! -e "$T/codex.log" ]'
+}
+
+scenario_usage_errors_are_exit_1() {
+    echo "Scenario: a usage error (no such file, --wait soon, no target, --server against an alias: prefix) is exit 1 with a message, never 2 (no session) and never a traceback"
+
+    # given
+    fresh
+    agent_pane codex
+
+    # when
+    local o1 o2 o3 o4 r1=0 r2=0 r3=0 r4=0
+    o1="$(swarm-tell --pane "$PANE" "$T/no-such-file" 2>&1)" || r1=$?
+    o2="$(echo hi | swarm-tell --pane "$PANE" --wait soon - 2>&1)" || r2=$?
+    o3="$(echo hi | swarm-tell - 2>&1)" || r3=$?
+    o4="$(echo hi | swarm-tell --pane far:%3 --server near - 2>&1)" || r4=$?
+
+    # then
+    check "all exit 1 (got $r1 $r2 $r3 $r4)" '[ $r1 -eq 1 ] && [ $r2 -eq 1 ] && [ $r3 -eq 1 ] && [ $r4 -eq 1 ]'
+    check "no traceback" '[[ "$o1$o2$o3$o4" != *Traceback* ]]'
+    check "they say why (got: $o1 | $o4)" '[[ "$o1" == *no-such-file* && "$o4" == *disagree* ]]'
+}
+
+scenario_an_empty_message_is_exit_1() {
+    echo "Scenario: a blank message (nothing but whitespace) is exit 1, nothing sent: a post of the header alone tells nothing"
+
+    # given
+    fresh
+    agent_pane codex --app-server
+    wait_for '[ -S "$T/rc.sock" ]'
+    state_file 01ef-thread
+
+    # when
+    local out rc=0
+    out="$(printf ' \n\n' | swarm-tell --pane "$PANE" - 2>&1)" || rc=$?
+
+    # then
+    check "exit 1 (got $rc: $out)" '[ $rc -eq 1 ] && [[ "$out" == *empty* ]]'
+    check "codex never called" '[ ! -e "$T/codex.log" ]'
+}
+
+scenario_a_message_too_long_for_codex_is_3() {
+    echo "Scenario: codex takes the message on its command line: one too long for it (300 KB: E2BIG) is exit 3, nothing sent, said so, never a traceback"
+
+    # given
+    fresh
+    agent_pane codex --app-server
+    wait_for '[ -S "$T/rc.sock" ]'
+    state_file 01fa-thread
+
+    # when
+    local out rc=0
+    out="$(head -c 300000 /dev/zero | tr '\0' x | swarm-tell --pane "$PANE" - 2>&1)" || rc=$?
+
+    # then
+    check "exit 3 (got $rc)" '[ $rc -eq 3 ]'
+    check "no traceback, a reason (got: ${out:0:120})" '[[ "$out" != *Traceback* && "$out" == *"nothing sent"* ]]'
+}
+
+scenario_a_remote_tell_waits_long_enough_and_its_timeout_is_uncertain() {
+    echo "Scenario: tmux-remote exec gets a timeout past the wait (--wait 10 → --timeout 30): its 124 (cut off, the post may have gone) is exit 7; its 127 (no swarm-tell there) is exit 3, naming agent-sync"
+
+    # given
+    fresh
+    cat > "$T/fake/tmux-remote" <<EOF2
+#!/usr/bin/env bash
+echo "args: \$*" >> "$T/tmux-remote.log"; cat > /dev/null
+exit \$(cat "$T/remote.rc")
+EOF2
+    chmod +x "$T/fake/tmux-remote"
+
+    # when
+    local r1=0 r2=0 o2
+    echo 124 > "$T/remote.rc"; tell --pane far:%7 >/dev/null 2>&1 || r1=$?
+    echo 127 > "$T/remote.rc"; o2="$(tell --pane far:%7 2>&1)" || r2=$?
+
+    # then
+    check "a timeout past the wait" 'grep -q "^args: --timeout 30 exec far swarm-tell --here --pane %7 --wait 10 " "$T/tmux-remote.log"'
+    check "124 → 7, 127 → 3 (got $r1, $r2)" '[ $r1 -eq 7 ] && [ $r2 -eq 3 ]'
+    check "127 names agent-sync (got: $o2)" '[[ "$o2" == *"agent-sync far"* ]]'
+}
+
+scenario_a_laptop_pane_is_3() {
+    echo "Scenario: a pane on the laptop (servers.toml's laptop entry): nothing reaches it from here (v1 has no inbox lane for it): exit 3, nothing sent, said so"
+
+    # given
+    fresh
+    mkdir -p "$HOME/.config/agent-sessions"
+    printf 'default = "main"\n\n[servers.main]\nhost = "main.invalid"\n\n[servers.lap]\nhost = "lap.invalid"\nlaptop = true\n' \
+        > "$HOME/.config/agent-sessions/servers.toml"
+
+    # when
+    local out rc=0
+    out="$(tell --pane lap:%3 2>&1)" || rc=$?
+
+    # then
+    check "exit 3 (got $rc: $out)" '[ $rc -eq 3 ] && [[ "$out" == *laptop* ]]'
+    check "no tmux-remote" '[ ! -e "$T/tmux-remote.log" ]'
+}
+
+scenario_an_unknown_runtime_gets_nothing() {
+    echo "Scenario: a pane running no agent we can name (a shell): exit 2, nothing sent, nothing pasted, even with --paste"
+
+    # given
+    fresh
+    tmux kill-session -t rx 2>/dev/null || true
+    PANE="$(tmux new-session -d -P -F '#{pane_id}' -s rx "exec sleep 600")"
+
+    # when
+    local rc=0 rc2=0
+    tell --pane "$PANE" >/dev/null 2>&1 || rc=$?
+    tell --pane "$PANE" --paste >/dev/null 2>&1 || rc2=$?
+
+    # then
+    check "exit 2, both (got $rc, $rc2)" '[ $rc -eq 2 ] && [ $rc2 -eq 2 ]'
+    check "nothing pasted" '[ ! -e "$T/agent-inject.log" ]'
+}
+
+scenario_paste_is_a_lane_he_picks() {
+    echo "Scenario: --paste picks the paste lane: agent-inject <pane> <file> --if-composer-empty with the same text; its exits mapped into the outcome set: 5 (his text there) and 4 (a dialog) → 3, nothing went; 3 (pasted, not submitted) → 7, don't resend"
+
+    # given
+    fresh
+    agent_pane codex
+    state_file 01cc-thread
+    echo 5 > "$T/agent-inject.rc"
+
+    # when
+    local rc=0 rc4=0 rc3=0
+    tell --pane "$PANE" --paste >/dev/null 2>&1 || rc=$?
+    echo 4 > "$T/agent-inject.rc"; tell --pane "$PANE" --paste >/dev/null 2>&1 || rc4=$?
+    echo 3 > "$T/agent-inject.rc"; tell --pane "$PANE" --paste >/dev/null 2>&1 || rc3=$?
+
+    # then
+    check "5 and 4 → 3 (got $rc, $rc4)" '[ $rc -eq 3 ] && [ $rc4 -eq 3 ]'
+    check "3 → 7 (got $rc3)" '[ $rc3 -eq 7 ]'
+    check "to that pane, only if its composer is empty" 'grep -q "^args: $PANE .* --if-composer-empty$" "$T/agent-inject.log"'
+    check "the same text" 'grep -q "^text: 📨 from tester (" "$T/agent-inject.log"'
+    check "no codex queue" '[ ! -e "$T/codex.log" ]'
+}
+
+scenario_a_failed_native_post_never_pastes() {
+    echo "Scenario: codex refuses before queuing (No active session found): unreachable, exit 3 (safe to resend), and no paste instead"
+
+    # given
+    fresh
+    agent_pane codex --app-server
+    wait_for '[ -S "$T/rc.sock" ]'
+    state_file 01dd-thread
+    echo "Error: No active session found matching '01dd-thread'." > "$T/codex.fail"
+
+    # when
+    local out rc=0
+    out="$(tell --pane "$PANE" 2>&1)" || rc=$?
+
+    # then
+    check "exit 3 (got $rc: $out)" '[ $rc -eq 3 ]'
+    check "codex's reason (got: $out)" '[[ "$out" == *"No active session found"* ]]'
+    check "no paste" '[ ! -e "$T/agent-inject.log" ]'
+}
+
+scenario_an_unknown_native_failure_is_uncertain() {
+    echo "Scenario: muse fails with an error that doesn't say nothing went: uncertain, exit 7, not resent"
+
+    # given
+    fresh
+    agent_pane muse
+    state_file 01ee-session
+    echo "connection reset" > "$T/muse.fail"
+
+    # when
+    local rc=0
+    tell --pane "$PANE" >/dev/null 2>&1 || rc=$?
+
+    # then
+    check "exit 7 (got $rc)" '[ $rc -eq 7 ]'
+    check "called once" '[ "$(grep -c "^args:" "$T/muse.log")" -eq 1 ]'
+}
+
+scenario_a_swarm_worker_by_name() {
+    echo "Scenario: --id/--name finds the worker's pane in its swarm's panes.txt (tagged, as swarm-spawn leaves it) and posts there"
+
+    # given
+    fresh
+    agent_pane codex --app-server
+    wait_for '[ -S "$T/rc.sock" ]'
+    state_file 01ff-thread
+    mkdir -p "$SWARM_ROOT/swarm-1"
+    record_worker "$SWARM_ROOT/swarm-1/panes.txt" swarm-1 worker-1 local "$PANE"
+
+    # when
+    local rc=0
+    tell --id swarm-1 --name worker-1 >/dev/null 2>&1 || rc=$?
+
+    # then
+    check "exit 0 (got $rc)" '[ $rc -eq 0 ]'
+    check "codex queue for its thread" 'grep -q "^args: queue --thread 01ff-thread " "$T/codex.log"'
+}
+
+scenario_a_swarm_worker_named_by_this_host_s_alias_is_checked_here() {
+    echo "Scenario: --id/--name on a worker panes.txt names by this host's alias: checked in this host's tmux and posted there, no tmux-remote call taking the alias for another host's (12-15: the swarm tools read panes.txt through swarm_panes)"
+
+    # given: this host is this-host (tmux-remote's servers); the worker's line names it; every
+    # tmux-remote call logged, the real one run
+    fresh
+    printf '#!/bin/bash\necho "$*" >> %q\nexec %q "$@"\n' "$T/tr.log" "$BIN_DIR/tmux-remote" > "$T/fake/tmux-remote"
+    agent_pane codex --app-server
+    wait_for '[ -S "$T/rc.sock" ]'
+    state_file 02ff-thread
+    mkdir -p "$SWARM_ROOT/swarm-3"
+    record_worker "$SWARM_ROOT/swarm-3/panes.txt" swarm-3 worker-1 this-host "$PANE"
+
+    # when
+    local rc=0
+    TMUX_REMOTE_SERVERS="this-host:$(hostname -f)" tell --id swarm-3 --name worker-1 >/dev/null 2>&1 || rc=$?
+
+    # then
+    check "exit 0 (got $rc)" '[ $rc -eq 0 ]'
+    check "codex queue for its thread" 'grep -q "^args: queue --thread 02ff-thread " "$T/codex.log"'
+    check "no call taking this-host for another host's (got: $(grep -v "^resolve-pane " "$T/tr.log" 2>/dev/null | grep -w this-host | head -2 | tr '\n' ';'))" \
+        '! grep -v "^resolve-pane " "$T/tr.log" 2>/dev/null | grep -qw this-host'
+}
+
+scenario_a_gone_worker_is_2() {
+    echo "Scenario: --id/--name whose pane isn't the worker any more (no tag: it exited, or tmux restarted): exit 2, nothing sent"
+
+    # given
+    fresh
+    agent_pane codex
+    state_file 01ab-thread
+    mkdir -p "$SWARM_ROOT/swarm-2"
+    echo "gone:local:$PANE" > "$SWARM_ROOT/swarm-2/panes.txt"
+
+    # when
+    local out rc=0
+    out="$(tell --id swarm-2 --name gone 2>&1)" || rc=$?
+
+    # then
+    check "exit 2 (got $rc: $out)" '[ $rc -eq 2 ]'
+    check "codex never called" '[ ! -e "$T/codex.log" ]'
+}
+
+scenario_a_pane_on_another_host_takes_the_post_there() {
+    echo "Scenario: --pane far:%N runs swarm-tell on far (tmux-remote exec, the text on its stdin, the sender named from here), which posts into the inbox of far's claude in that pane: exit 0 observed, as for a local one"
+
+    # given
+    fresh
+    fake_remote far
+    PATH="$FAR_ROOT/bin:$PATH"
+    local far_pane far_pid
+    far_pane="$("$FAR_TMUX" new-window -d -P -F '#{pane_id}' -t main "sh -c '$T/agents/claude 600; :'")"
+    wait_for '[ -n "$(pgrep -P "$("$FAR_TMUX" display-message -p -t "$far_pane" "#{pane_pid}")")" ]'
+    far_pid="$(pgrep -P "$("$FAR_TMUX" display-message -p -t "$far_pane" '#{pane_pid}')")"
+    fake_claude_session "$far_pid" far-lead idle auto "$far_pane"
+    fake_inbox "$far_pid" observe
+
+    # when
+    local out rc=0
+    out="$(tell --pane "far:$far_pane" --wait 5 2>&1)" || rc=$?
+
+    # then
+    check "exit 0, observed by far's session (got $rc: $out)" '[ $rc -eq 0 ] && [[ "$out" == *"observed by far-lead (claude"* ]]'
+    check "the text, with the sender named from here" \
+        '[[ "$(inbox_msg message.content | head -1)" == "📨 from tester ("*":%99):" ]] && [ "$(inbox_msg message.content | tail -1)" = "item 3 done" ]'
+    rm -rf "$FAR_ROOT"
+}
+
+# --- swarm-send --lane auto: a prompt through the receiver's own inbox where it's a prompt there
+
+scenario_send_lane_auto_posts_a_prompt_to_a_claude() {
+    echo "Scenario: swarm-send --lane auto to a claude pane posts the prompt into its inbox (swarm-tell --prompt), no paste: exit 0, said so"
+
+    # given
+    fresh
+    agent_pane claude
+    fake_claude_session "$AGENT_PID" worker-a idle auto "$PANE"
+    fake_inbox "$AGENT_PID" observe
+    printf 'Fix the flaky test, then swarm-respond.\n' > "$T/prompt.md"
+
+    # when
+    local out rc=0
+    out="$(swarm-send "$T/prompt.md" --pane "$PANE" --lane auto 2>&1)" || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ $rc -eq 0 ]'
+    check "it says through its inbox (got: $out)" '[[ "$out" == *"through its inbox"* ]]'
+    check "the prompt in its inbox" '[ "$(inbox_msg message.content | tail -1)" = "Fix the flaky test, then swarm-respond." ]'
+    check "no paste" '[ ! -e "$T/agent-inject.log" ]'
+}
+
+scenario_send_lane_auto_queues_a_prompt_to_a_codex() {
+    echo "Scenario: swarm-send --lane auto to a codex pane runs codex queue through its app-server (a queued post is a plain prompt in codex): exit 0, no paste"
+
+    # given
+    fresh
+    agent_pane codex --app-server
+    wait_for '[ -S "$T/rc.sock" ]'
+    state_file 02aa-thread
+    printf 'Fix the flaky test.\n' > "$T/prompt.md"
+
+    # when
+    local rc=0
+    swarm-send "$T/prompt.md" --pane "$PANE" --lane auto >/dev/null 2>&1 || rc=$?
+
+    # then
+    check "exit 0 (got $rc)" '[ $rc -eq 0 ]'
+    check "codex queue for its thread" 'grep -q "^args: queue --thread 02aa-thread " "$T/codex.log"'
+    check "no paste" '[ ! -e "$T/agent-inject.log" ]'
+}
+
+scenario_send_lane_auto_pastes_a_prompt_to_a_muse() {
+    echo "Scenario: swarm-send --lane auto to a muse pane pastes, as today: muse won't obey a post (seen 12-09), so swarm-tell --prompt refuses it and nothing went"
+
+    # given
+    fresh
+    agent_pane muse
+    state_file 02bb-session
+    printf 'Fix the flaky test.\n' > "$T/prompt.md"
+
+    # when
+    local rc=0
+    swarm-send "$T/prompt.md" --pane "$PANE" --lane auto >/dev/null 2>&1 || rc=$?
+
+    # then
+    check "exit 0 (got $rc)" '[ $rc -eq 0 ]'
+    check "muse never asked" '[ ! -e "$T/muse.log" ]'
+    check "pasted, only into an empty composer" 'grep -q "^args: $PANE .* --if-composer-empty" "$T/agent-inject.log"'
+}
+
+scenario_send_lane_auto_falls_back_to_paste_when_nothing_went() {
+    echo "Scenario: swarm-send --lane auto falls back to the paste when the post surely didn't go: a bypass claude (held, 6), a codex with no binding (2)"
+
+    # given
+    fresh
+    agent_pane claude
+    fake_claude_session "$AGENT_PID" worker-y idle bypassPermissions "$PANE"
+    fake_inbox "$AGENT_PID"
+    printf 'Fix it.\n' > "$T/prompt.md"
+
+    # when
+    local r1=0 r2=0
+    swarm-send "$T/prompt.md" --pane "$PANE" --lane auto >/dev/null 2>&1 || r1=$?
+    agent_pane codex --app-server
+    swarm-send "$T/prompt.md" --pane "$PANE" --lane auto >/dev/null 2>&1 || r2=$?
+
+    # then
+    check "both exit 0 (got $r1, $r2)" '[ $r1 -eq 0 ] && [ $r2 -eq 0 ]'
+    check "nothing in the bypass claude's inbox" '[ ! -s "$T/inbox.log" ]'
+    check "two pastes" '[ "$(grep -c "^args:" "$T/agent-inject.log")" -eq 2 ]'
+}
+
+scenario_send_lane_auto_never_pastes_after_a_post_that_may_have_gone() {
+    echo "Scenario: swarm-send --lane auto never pastes after an uncertain post (claude busy: not in its transcript yet): exit 0 like a prompt queued to a busy agent, said so; swarm-wait tells the rest"
+
+    # given
+    fresh
+    agent_pane claude
+    fake_claude_session "$AGENT_PID" worker-b busy auto "$PANE"
+    fake_inbox "$AGENT_PID"
+    printf 'Fix it.\n' > "$T/prompt.md"
+
+    # when
+    local out rc=0
+    out="$(env SWARM_SEND_WAIT=1 swarm-send "$T/prompt.md" --pane "$PANE" --lane auto 2>&1)" || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ $rc -eq 0 ] && [[ "$out" == *queued* ]]'
+    check "posted once, no paste" '[ "$(wc -l < "$T/inbox.log")" -eq 1 ] && [ ! -e "$T/agent-inject.log" ]'
+}
+
+scenario_send_lane_defaults_to_paste_unless_asked() {
+    echo "Scenario: without --lane, swarm-send pastes as today, even to a claude; SWARM_SEND_LANE=auto makes auto the default (to try it on one workspace)"
+
+    # given
+    fresh
+    agent_pane claude
+    fake_claude_session "$AGENT_PID" worker-c idle auto "$PANE"
+    fake_inbox "$AGENT_PID" observe
+    printf 'Fix it.\n' > "$T/prompt.md"
+
+    # when
+    swarm-send "$T/prompt.md" --pane "$PANE" >/dev/null 2>&1 || true
+    local pastes posts
+    pastes="$(grep -c "^args:" "$T/agent-inject.log" 2>/dev/null || true)"
+    posts="$(grep -c . "$T/inbox.log" 2>/dev/null || true)"
+    env SWARM_SEND_LANE=auto swarm-send "$T/prompt.md" --pane "$PANE" >/dev/null 2>&1 || true
+
+    # then
+    check "pasted without --lane (pastes $pastes, posts $posts)" '[ "$pastes" = 1 ] && [ "${posts:-0}" = 0 ]'
+    check "posted with SWARM_SEND_LANE=auto, no second paste" \
+        '[ "$(grep -c . "$T/inbox.log")" -eq 1 ] && [ "$(grep -c "^args:" "$T/agent-inject.log")" -eq 1 ]'
+}
+
+scenario_send_lane_auto_by_name_starts_the_round() {
+    echo "Scenario: swarm-send --lane auto by --id/--name starts the round as today (the turn-start stamp swarm-wait reads) before posting"
+
+    # given
+    fresh
+    agent_pane codex --app-server
+    wait_for '[ -S "$T/rc.sock" ]'
+    state_file 02cc-thread
+    mkdir -p "$SWARM_ROOT/swarm-9"
+    record_worker "$SWARM_ROOT/swarm-9/panes.txt" swarm-9 worker-1 local "$PANE"
+    printf 'Fix it.\n' > "$T/prompt.md"
+
+    # when
+    local rc=0
+    swarm-send "$T/prompt.md" --id swarm-9 --name worker-1 --lane auto >/dev/null 2>&1 || rc=$?
+
+    # then
+    check "exit 0 (got $rc)" '[ $rc -eq 0 ]'
+    check "the round's turn-start stamp" '[ -s "$SWARM_ROOT/swarm-9/.turnstart-worker-1" ]'
+    check "codex queue for its thread" 'grep -q "^args: queue --thread 02cc-thread " "$T/codex.log"'
+}
+
+# live_receiver <session> [--hooks] <command...> — a real agent in the private tmux, quiet, our
+# hooks off (--hooks: on, so agent-state binds its session to its pane, as for a live one):
+# LIVE_PANE; in ~/workstreams' realpath (claude and codex trust it); the real CLIs, not fresh's fakes
+live_receiver() {
+    local session="$1" hooks="AGENT_SESSIONS_HOOKS=0"; shift
+    if [ "$1" = --hooks ]; then hooks=""; shift; fi
+    export HOME="$REAL_HOME"; unset CLAUDE_CONFIG_DIR
+    LIVE_PANE="$(tmux new-session -d -P -F '#{pane_id}' -s "$session" -x 160 -y 40 -c "$(realpath "$HOME/workstreams")" \
+        "env PATH='${PATH#"$T/fake:"}' SWARM_QUIET=1 $hooks $*")"  # the real CLIs (see real)
+    tmux set -p -t "$LIVE_PANE" @swarm_quiet 1
+}
+
+# live_muse — LIVE_MUSE, the muse a live scenario runs: --model "$SWARM_TELL_MUSE_MODEL" when set
+# (the model id lives in a private env file, never here), else muse's own default (said)
+live_muse() {
+    LIVE_MUSE=(muse --yolo)
+    if [ -n "${SWARM_TELL_MUSE_MODEL:-}" ]; then
+        LIVE_MUSE+=(--model "$SWARM_TELL_MUSE_MODEL")
+    else
+        echo "  (SWARM_TELL_MUSE_MODEL unset: muse's default model)"
+    fi
+}
+
+# live_type <text> — type a prompt into LIVE_PANE and submit it (Enter apart: a burst is a paste)
+live_type() { tmux send-keys -t "$LIVE_PANE" -l "$1"; sleep 1; tmux send-keys -t "$LIVE_PANE" Enter; }
+
+# real <command...> — the real CLI, not fresh's fakes (muse, codex, agent-inject, tmux-remote)
+real() { env PATH="${PATH#"$T/fake:"}" "$@"; }
+
+live_screen() { tmux capture-pane -p -t "${1:-$LIVE_PANE}" | sed 's/\xc2\xa0/ /g'; }
+
+live_exit() {
+    tmux send-keys -t "$LIVE_PANE" C-u; tmux send-keys -t "$LIVE_PANE" -l /exit; sleep 0.4
+    tmux send-keys -t "$LIVE_PANE" Enter; sleep 8; tmux kill-session -t "$1" 2>/dev/null || true
+    if [ -n "${LIVE_STATE_DIR:-}" ]; then rm -rf "$LIVE_STATE_DIR"; fi
+}
+
+# live_bind <session id> — what agent-state's hooks would write for LIVE_PANE (they're off
+# here): under the private tmux server's pid, which no live tool reads; removed with the sandbox
+live_bind() {
+    local dir="$REAL_HOME/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    LIVE_STATE_DIR="$dir"
+    mkdir -p "$dir"
+    printf '{"session_id":"%s","pane_id":"%s","status":"idle","status_since":"%s"}\n' \
+        "$1" "$LIVE_PANE" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$dir/$1.json"
+}
+
+scenario_live_a_real_claude_takes_a_tell() {
+    echo "Scenario (live): a real claude (haiku) takes a swarm-tell: exit 0 observed, it answers, his half-typed text stays in its composer"
+
+    # given
+    fresh
+    live_receiver live-claude claude --model haiku --name "swarm-tell-live-$$"
+    wait_for 'live_screen | grep -q "auto mode on"' 90 1
+    tmux send-keys -t "$LIVE_PANE" -l 'half-typed text'
+
+    # when
+    local out rc=0
+    out="$(echo 'A test (no reply needed): answer with the single word PONG.' | real swarm-tell --pane "$LIVE_PANE" --wait 60 - 2>&1)" || rc=$?
+
+    # then
+    check "exit 0, observed (got $rc: $out)" '[ $rc -eq 0 ] && [[ "$out" == *observed* ]]'
+    check "it answered" 'wait_for "live_screen | grep -q PONG" 60 1'
+    check "his text still in the composer" 'live_screen | grep -q "❯ half-typed text"'
+    live_exit live-claude
+}
+
+scenario_live_a_real_codex_takes_a_tell() {
+    echo "Scenario (live): a real codex with our hooks on (quiet): agent-state binds its thread to its pane, and it takes a swarm-tell through codex queue: exit 0 accepted, it answers, his half-typed text stays"
+
+    # given
+    fresh
+    local thread
+    live_receiver live-codex --hooks codex
+    wait_for 'live_screen | grep -q "Ask Codex"' 90 1 || { echo "  (no codex prompt:)"; live_screen | tail -8; }
+    live_type 'Say hi in one word.'
+    wait_for 'live_screen | grep -q "Worked for"' 90 1 || { echo "  (no first turn:)"; live_screen | tail -8; }
+    LIVE_STATE_DIR="$REAL_HOME/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    wait_for 'grep -lq "\"pane_id\": *\"$LIVE_PANE\"" "$LIVE_STATE_DIR"/*.json' 20 0.5 || true
+    thread="$(HOME="$REAL_HOME" python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import agent_peer; print(agent_peer.pane_bound_session(sys.argv[2]))' "$BIN_DIR" "$LIVE_PANE")"
+    tmux send-keys -t "$LIVE_PANE" -l 'half-typed text'
+
+    # when
+    local out rc=0
+    out="$(echo 'A test (no reply needed): answer with the single word PONG.' | real swarm-tell --pane "$LIVE_PANE" - 2>&1)" || rc=$?
+
+    # then
+    check "agent-state bound its thread to its pane ($thread)" '[ -n "$thread" ]'
+    check "exit 0, accepted (got $rc: $out)" '[ $rc -eq 0 ] && [[ "$out" == *accepted* ]]'
+    check "it answered" 'wait_for "live_screen | grep -q \"• PONG\"" 60 1'
+    live_screen | grep -q "• PONG" || { echo "  (its screen:)"; live_screen | grep -v '^\s*$' | tail -10; }
+    check "his text still in the composer" 'live_screen | grep -q "› half-typed text"'
+    live_exit live-codex
+}
+
+scenario_live_a_real_muse_takes_a_tell() {
+    echo "Scenario (live): a real muse, its session bound to its pane, takes a swarm-tell through muse session-message: exit 0 accepted, it shows 'Received message from external agent', his half-typed text stays"
+
+    # given
+    fresh
+    local name="swarm-tell-live-$$" sid
+    live_muse; live_receiver live-muse "${LIVE_MUSE[@]}"
+    wait_for 'live_screen | grep -q YOLO' 90 1 || { echo "  (no muse prompt:)"; live_screen | tail -8; }
+    live_type "/name $name"
+    wait_for 'real muse sessions --json 2>/dev/null | grep -q "$name"' 30 1 || { echo "  (not named:)"; live_screen | tail -8; }
+    sid="$(real muse sessions --json 2>/dev/null | jq -r --arg n "$name" '.sessions[] | select(.name == $n) | .sessionId')"
+    live_bind "$sid"
+    tmux send-keys -t "$LIVE_PANE" -l 'half-typed text'
+
+    # when
+    local out rc=0
+    out="$(echo 'A test FYI: lead-a finished item 3. No reply needed.' | real swarm-tell --pane "$LIVE_PANE" - 2>&1)" || rc=$?
+
+    # then
+    check "a session found ($sid)" '[ -n "$sid" ]'
+    check "exit 0, accepted (got $rc: $out)" '[ $rc -eq 0 ] && [[ "$out" == *accepted* ]]'
+    check "it shows the message" 'wait_for "live_screen | grep -q \"Received message from external agent\"" 30 1'
+    check "his text still in the composer" 'live_screen | grep -q "❯ half-typed text"'
+    live_exit live-muse
+}
+
+# live_agent_tells_claude <runtime> <session> <ready mark> <command...> — a real claude (haiku)
+# with text half-typed in its composer, and a real <runtime> agent told to run swarm-tell to it:
+# the claude takes the post (in its transcript, from the sender's pane), his text stays
+live_agent_tells_claude() {
+    local runtime="$1" session="$2" ready="$3" rx; shift 3
+
+    # given
+    fresh
+    live_receiver live-rx claude --model haiku --name "swarm-tell-rx-$$"
+    rx="$LIVE_PANE"
+    wait_for 'live_screen "$rx" | grep -q "auto mode on"' 90 1
+    tmux send-keys -t "$rx" -l 'half-typed text'
+    live_receiver "$session" "$@"
+    wait_for 'live_screen | grep -q "$ready"' 90 1 || { echo "  (no $runtime prompt:)"; live_screen | tail -8; }
+
+    # when
+    live_type "Run exactly this shell command, then tell me its exit code: printf 'gpu-$runtime: item 3 done, no reply needed.\\n' | $BIN_DIR/swarm-tell --pane $rx --wait 90 -"
+
+    # then
+    check "the claude took the post from the $runtime pane" \
+        'wait_for "real agent-peer find --pane $rx | jq -r .transcript | xargs grep -q \"gpu-$runtime: item 3 done\"" 120 1'
+    check "its first line names the sender's pane" \
+        'real agent-peer find --pane "$rx" | jq -r .transcript | xargs grep -q "📨 from [^\\]*:$LIVE_PANE):"'
+    check "his text still in the claude's composer" 'live_screen "$rx" | grep -q "❯ half-typed text"'
+    live_exit "$session"
+    LIVE_PANE="$rx"; live_exit live-rx
+}
+
+scenario_live_a_codex_agent_tells_a_claude() {
+    echo "Scenario (live): a real codex agent runs swarm-tell to a real claude (heterogeneous, codex → claude): the claude takes it in its inbox, his half-typed text stays"
+    live_agent_tells_claude codex live-codex "Ask Codex" codex
+}
+
+scenario_live_a_muse_agent_tells_a_claude() {
+    echo "Scenario (live): a real muse agent runs swarm-tell to a real claude (heterogeneous, muse → claude): the claude takes it in its inbox, his half-typed text stays"
+    live_muse; live_agent_tells_claude muse live-muse YOLO "${LIVE_MUSE[@]}"
+}
+
+# live_send_auto <runtime label> — swarm-send --lane auto gives LIVE_PANE's agent a task (write a
+# file): it does it, and his half-typed text stays
+live_send_auto() {
+    tmux send-keys -t "$LIVE_PANE" -l 'half-typed text'
+    printf 'Write the single word PONG into the file %s/pong.txt, nothing else, then stop.\n' "$T" > "$T/prompt.md"
+    local out rc=0
+    out="$(real swarm-send "$T/prompt.md" --pane "$LIVE_PANE" --lane auto 2>&1)" || rc=$?
+    check "exit 0, through its inbox (got $rc: $out)" '[ $rc -eq 0 ] && [[ "$out" == *"through its inbox"* ]]'
+    check "the $1 did the task" 'wait_for "grep -q PONG $T/pong.txt 2>/dev/null" 120 1'
+    check "his text still in the composer" 'live_screen | grep -q "[❯›] half-typed text"'
+}
+
+scenario_live_send_lane_auto_gives_a_claude_a_task() {
+    echo "Scenario (live): swarm-send --lane auto gives a real claude (haiku) a task through its inbox: it does it (as a peer's request), his half-typed text stays"
+    fresh
+    live_receiver live-claude claude --model haiku --name "send-auto-live-$$"
+    wait_for 'live_screen | grep -q "auto mode on"' 90 1
+    live_send_auto claude
+    live_exit live-claude
+}
+
+scenario_live_send_lane_auto_gives_a_codex_a_task() {
+    echo "Scenario (live): swarm-send --lane auto gives a real codex (our hooks on, quiet) a task through codex queue: it does it, his half-typed text stays"
+    fresh
+    live_receiver live-codex --hooks codex
+    wait_for 'live_screen | grep -q "Ask Codex"' 90 1
+    live_type 'Say hi in one word.'
+    wait_for 'live_screen | grep -q "Worked for"' 90 1
+    LIVE_STATE_DIR="$REAL_HOME/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    wait_for 'grep -lq "\"pane_id\": *\"$LIVE_PANE\"" "$LIVE_STATE_DIR"/*.json' 20 0.5 || true
+    live_send_auto codex
+    live_exit live-codex
+}
+
+run_suite "swarm-tell tests" "$@"

@@ -1,0 +1,664 @@
+#!/usr/bin/env bash
+# agent-sessions-test-test — tests for the suite runner (agent-sessions-test)
+#
+# Usage: agent-sessions-test-test              Run all scenarios
+#        agent-sessions-test-test <name>       Run a specific scenario
+#        agent-sessions-test-test --list       List available scenarios
+#
+# The runner is pointed at a temp dir of fake suites and a temp manifest
+# (AGENT_TEST_BIN, AGENT_SYNC_MANIFEST); tmux-remote and agent-sync are fakes.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+RUNNER="$BIN_DIR/agent-sessions-test"
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+
+# sandbox — fresh $T with an empty manifest, a fake-suite dir and a fake bin.
+sandbox() {
+    suite_teardown
+    T="$(mktemp -d)"
+    mkdir -p "$T/suites" "$T/fakebin"
+    printf '# test manifest\n.local/bin/agent-sessions-test\n' > "$T/manifest"
+}
+
+# fake_suite <name> <passed> <failed> [in-manifest=yes] — a suite printing the
+# harness summary line; records its env in $T/<name>.env.
+fake_suite() {
+    local name="$1" p="$2" f="$3"
+    cat > "$T/suites/$name" <<EOF
+#!/bin/bash
+if [ "\${1:-}" = --check-host ]; then
+    if [ -e "$T/$name.notready" ]; then cat "$T/$name.notready" >&2; exit 1; fi
+    echo ready; exit 0
+fi
+echo "AGENT_TEST_LIVE=\${AGENT_TEST_LIVE:-}" > "$T/$name.env"
+echo "AGENT_TEST_COLOR=\${AGENT_TEST_COLOR:-}" >> "$T/$name.env"
+echo "STDIN_TTY=\$([ -t 0 ] && echo yes || echo no)" >> "$T/$name.env"
+echo "$name tests"
+if [ $f -eq 0 ]; then echo "All $p tests passed ✓"; else echo "$((p))/$((p + f)) passed, $f failed ✗"; fi
+exit $f
+EOF
+    chmod +x "$T/suites/$name"
+    [ "${4:-yes}" = yes ] && echo ".local/bin/$name" >> "$T/manifest"
+    return 0
+}
+
+# isolated <name> — the fake suite calls private_tmux (after its exit: never run), as a
+# local extra must
+isolated() { echo "private_tmux $1" >> "$T/suites/$1"; }
+
+OUT="" RC=0
+runner() { RC=0; OUT=$(env -u AGENT_TEST_LIVE AGENT_TEST_RECORD="$T/TESTED" AGENT_TEST_BIN="$T/suites" AGENT_SYNC_MANIFEST="$T/manifest" PATH="$T/fakebin:$PATH" "$RUNNER" "$@" 2>&1) || RC=$?; }
+# tty_runner [args] — the runner on a terminal (script's pty); NO_COLOR=1 with TTY_NO_COLOR=1
+tty_runner() {
+    RC=0
+    OUT=$(env -u AGENT_TEST_LIVE -u NO_COLOR ${TTY_NO_COLOR:+NO_COLOR=1} AGENT_TEST_RECORD="$T/TESTED" AGENT_TEST_BIN="$T/suites" \
+        AGENT_SYNC_MANIFEST="$T/manifest" PATH="$T/fakebin:$PATH" \
+        script -qec "$(printf '%q ' "$RUNNER" "$@")" /dev/null 2>&1) || RC=$?
+}
+ESC=$'\e' G=$'\e[32m✓\e[0m' R=$'\e[31m✗\e[0m'
+
+
+scenario_runs_every_manifest_suite() {
+    echo "Scenario: no arguments runs every *-test in the manifest, one line each, exit 0"
+
+    # given
+    sandbox
+    fake_suite a-test 3 0
+    fake_suite b-test 5 0
+    echo ".local/bin/not-a-suite" >> "$T/manifest"
+
+    # when
+    runner
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "a line for a-test with its count" 'echo "$OUT" | grep -qE "✓ a-test +3/3"'
+    check "a line for b-test with its count" 'echo "$OUT" | grep -qE "✓ b-test +5/5"'
+    check "total" 'echo "$OUT" | grep -q "2/2 suites passed"'
+    check "and the tests of all suites" 'echo "$OUT" | tail -1 | grep -q "suites passed, 8/8 tests "'
+    check "the runner doesn't run itself (listed in the manifest too)" '! echo "$OUT" | grep -q "agent-sessions-test "'
+}
+
+scenario_failing_suite_fails_the_run() {
+    echo "Scenario: a failing suite makes the run exit 1 and points at its log"
+
+    # given
+    sandbox
+    fake_suite good-test 2 0
+    fake_suite bad-test 4 1
+
+    # when
+    runner
+
+    # then
+    check "exit 1" '[ $RC -eq 1 ]'
+    check "bad-test marked failed with counts" 'echo "$OUT" | grep -qE "✗ bad-test +4/5"'
+    local log
+    log=$(echo "$OUT" | grep "✗ bad-test" | grep -oE "/[^ ]+\.log" || true)
+    check "its log exists and holds the suite output" '[ -f "$log" ] && grep -q "1 failed" "$log"'
+    check "total says 1 of 2 failed" 'echo "$OUT" | grep -q "1/2 suites passed"'
+    check "and 6 of 7 tests passed" 'echo "$OUT" | tail -1 | grep -q "suites passed, 6/7 tests "'
+}
+
+scenario_a_suite_without_a_count() {
+    echo "Scenario: a suite that dies before its summary: the test total says it's incomplete"
+
+    # given
+    sandbox
+    fake_suite good-test 2 0
+    printf '#!/bin/bash\necho "crashed"\nexit 2\n' > "$T/suites/crash-test"
+    chmod +x "$T/suites/crash-test"; echo ".local/bin/crash-test" >> "$T/manifest"
+
+    # when
+    runner
+
+    # then
+    check "exit 1" '[ $RC -eq 1 ]'
+    check "the total counts what it knows and names the gap" \
+        'echo "$OUT" | tail -1 | grep -q "suites passed, 2/2 tests + 1 suite uncounted "'
+}
+
+scenario_named_suites_and_list() {
+    echo "Scenario: named suites run alone; --list lists; an unknown suite exits 1"
+
+    # given
+    sandbox
+    fake_suite a-test 1 0
+    fake_suite b-test 1 0
+
+    # when/then
+    runner b-test
+    check "only b-test ran" '[ -f "$T/b-test.env" ] && [ ! -f "$T/a-test.env" ]'
+    runner --list
+    check "--list shows both" 'echo "$OUT" | grep -qx "a-test" && echo "$OUT" | grep -qx "b-test"'
+    runner nope-test
+    check "unknown suite exits 1" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "nope-test"'
+}
+
+scenario_a_worktree_s_runner_reads_its_own_manifest() {
+    echo "Scenario: without AGENT_SYNC_MANIFEST, the runner reads the manifest next to it, not ~/.local/bin's: run from a worktree, it runs that worktree's new suite (the 'mac swarm' report, 2026-10-27)"
+
+    # given: a worktree's bin (the runner, its manifest, a new suite); the live manifest lacks the suite
+    sandbox
+    fake_suite new-test 2 0
+    cp "$RUNNER" "$T/suites/agent-sessions-test"
+    cp "$T/manifest" "$T/suites/agent-tooling.manifest"
+    mkdir -p "$T/home/.local/bin"
+    printf '# the live manifest\n.local/bin/agent-sessions-test\n' > "$T/home/.local/bin/agent-tooling.manifest"
+
+    # when: the worktree's runner, as typed, with no override
+    RC=0
+    OUT=$(env -u AGENT_TEST_LIVE -u AGENT_TEST_BIN -u AGENT_SYNC_MANIFEST HOME="$T/home" PATH="$T/fakebin:$PATH" \
+        "$T/suites/agent-sessions-test" 2>&1) || RC=$?
+
+    # then
+    check "the worktree's new suite ran" '[ -f "$T/new-test.env" ]'
+    check "with its line and count" 'echo "$OUT" | grep -qE "✓ new-test +2/2"'
+    check "exit 0" '[ $RC -eq 0 ]'
+}
+
+scenario_the_live_flag() {
+    echo "Scenario: --live runs the suites with AGENT_TEST_LIVE=1"
+
+    # given
+    sandbox
+    fake_suite a-test 1 0
+
+    # when/then
+    runner
+    check "off by default" 'grep -qx "AGENT_TEST_LIVE=" "$T/a-test.env"'
+    runner --live
+    check "on with --live" 'grep -qx "AGENT_TEST_LIVE=1" "$T/a-test.env"'
+}
+
+scenario_verbose_streams_each_suite_s_checks() {
+    echo "Scenario: -v streams each suite's own output (indented) before its line; without it, only the lines"
+
+    # given
+    sandbox
+    fake_suite a-test 2 0
+    fake_suite b-test 1 1
+
+    # when/then
+    runner -v
+    check "a's own output, indented" 'echo "$OUT" | grep -qx "    a-test tests" && echo "$OUT" | grep -qx "    All 2 tests passed ✓"'
+    check "then a's line" '[ "$(echo "$OUT" | grep -n "All 2 tests passed" | head -1 | cut -d: -f1)" -lt "$(echo "$OUT" | grep -n "✓ a-test" | cut -d: -f1)" ]'
+    check "b's failure shows, and the exit code still counts" 'echo "$OUT" | grep -q "    1/2 passed, 1 failed" && [ $RC -eq 1 ]'
+    check "the log still has it" 'grep -q "All 2 tests passed" "$(echo "$OUT" | sed -n "s/.*logs: \(.*\))$/\1/p")/a-test.log"'
+    runner
+    check "without -v: no suite output" '! echo "$OUT" | grep -q "    a-test tests"'
+}
+
+scenario_local_extras_only_when_present() {
+    echo "Scenario: local-only suites (not in the manifest) run when present: tmux-hooks-test, nvc-test"
+
+    # given: both exist here, on a private server, but aren't shipped
+    sandbox
+    fake_suite a-test 1 0
+    fake_suite tmux-hooks-test 4 0 no; isolated tmux-hooks-test
+    fake_suite nvc-test 5 0 no; isolated nvc-test
+
+    # when
+    runner
+
+    # then
+    check "tmux-hooks-test ran" 'echo "$OUT" | grep -qE "✓ tmux-hooks-test +4/4"'
+    check "nvc-test ran" 'echo "$OUT" | grep -qE "✓ nvc-test +5/5"'
+    check "3 suites" 'echo "$OUT" | grep -q "^3/3 suites passed"'
+}
+
+scenario_local_extra_off_a_private_server_is_skipped() {
+    echo "Scenario: a local extra that doesn't call private_tmux (an old copy on another host) is skipped, and says so"
+
+    # given: nvc-test here, but a version that would use the real tmux server (it only
+    # mentions private_tmux in a comment)
+    sandbox
+    fake_suite a-test 1 0
+    fake_suite nvc-test 5 0 no
+    echo "# a later version calls private_tmux" >> "$T/suites/nvc-test"
+
+    # when/then
+    runner
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "it didn't run" '[ ! -e "$T/nvc-test.env" ]'
+    check "a line says why" 'echo "$OUT" | grep -qE "^- nvc-test +skipped: no private_tmux"'
+    check "not counted" 'echo "$OUT" | grep -q "^1/1 suites passed"'
+    runner --list
+    check "--list leaves it out" '! echo "$OUT" | grep -qx nvc-test'
+    runner nvc-test
+    check "named, it runs (your call), with no skip line" \
+        'echo "$OUT" | grep -qE "✓ nvc-test +5/5" && ! echo "$OUT" | grep -q skipped'
+}
+
+scenario_local_extra_on_an_unready_host_is_skipped() {
+    echo "Scenario: a local extra whose --check-host says not ready is skipped with its reason; named, it runs"
+
+    # given: nvc-test here, on a private server, but this host lacks what it needs
+    sandbox
+    fake_suite a-test 1 0
+    fake_suite nvc-test 5 0 no; isolated nvc-test
+    echo "not ready: missing nvim plugins; treesitter python parser" > "$T/nvc-test.notready"
+
+    # when/then
+    runner
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "it didn't run" '[ ! -e "$T/nvc-test.env" ]'
+    check "the skip line carries its reason" \
+        'echo "$OUT" | grep -qE "^- nvc-test +skipped: not ready: missing nvim plugins; treesitter python parser$"'
+    check "not counted" 'echo "$OUT" | grep -q "^1/1 suites passed"'
+    runner --list
+    check "--list leaves it out" '! echo "$OUT" | grep -qx nvc-test'
+    runner nvc-test
+    check "named, it runs" 'echo "$OUT" | grep -qE "✓ nvc-test +5/5"'
+
+    # when: the host gets ready
+    rm "$T/nvc-test.notready"
+    runner
+
+    # then
+    check "ready: it runs" 'echo "$OUT" | grep -qE "✓ nvc-test +5/5" && ! echo "$OUT" | grep -q skipped'
+}
+
+scenario_colour_on_a_terminal() {
+    echo "Scenario: on a terminal the ✓/✗ and the total are coloured, -v asks the suites for colour; piped or with NO_COLOR, plain"
+
+    # given
+    sandbox
+    fake_suite good-test 2 0
+    fake_suite bad-test 1 1
+
+    # when/then: piped
+    runner -v
+    check "piped: no colour" '[[ "$OUT" != *"$ESC"* ]]'
+    check "and the suites aren't asked" 'grep -qx "AGENT_TEST_COLOR=" "$T/good-test.env"'
+
+    # when/then: on a terminal
+    tty_runner
+    check "a green ✓ for the passing suite" '[[ "$OUT" == *"$G good-test "* ]]'
+    check "a red ✗ for the failing one" '[[ "$OUT" == *"$R bad-test "* ]]'
+    check "a red total" '[[ "$OUT" == *"${ESC}[31m1/2 suites passed"* ]]'
+    check "the exit code is kept" '[ $RC -eq 1 ]'
+    check "without -v the suites aren't asked (their logs stay plain)" 'grep -qx "AGENT_TEST_COLOR=" "$T/good-test.env"'
+    tty_runner -v
+    check "-v asks them" 'grep -qx "AGENT_TEST_COLOR=1" "$T/good-test.env"'
+    tty_runner good-test
+    check "all passed: a green total" '[[ "$OUT" == *"${ESC}[32m1/1 suites passed"* ]]'
+
+    # when/then: asked by a --remote caller (piped, over ssh), without -v
+    AGENT_TEST_COLOR=1 runner
+    check "asked: a coloured total" '[[ "$OUT" == *"${ESC}[31m1/2 suites passed"* ]]'
+    check "but the ask isn't passed on to the suites" 'grep -qx "AGENT_TEST_COLOR=" "$T/good-test.env"'
+
+    # when/then: NO_COLOR
+    TTY_NO_COLOR=1 tty_runner -v
+    check "NO_COLOR: plain" '[[ "$OUT" != *"$ESC"* ]]'
+    check "and the suites aren't asked" 'grep -qx "AGENT_TEST_COLOR=" "$T/good-test.env"'
+}
+
+scenario_suites_never_get_the_terminal() {
+    echo "Scenario: run from a terminal, the suites' stdin is /dev/null, with or without -v (nvc-test's nvim takes a terminal over otherwise)"
+
+    # given
+    sandbox
+    fake_suite a-test 1 0
+
+    # when/then
+    tty_runner
+    check "not the terminal" 'grep -qx "STDIN_TTY=no" "$T/a-test.env"'
+    tty_runner -v
+    check "-v: not the terminal either" 'grep -qx "STDIN_TTY=no" "$T/a-test.env"'
+}
+
+# tool <name> [covers...] — an executable tool in the fake bin dir, listed in the manifest
+tool() { printf '#!/bin/bash\n' > "$T/suites/$1"; chmod +x "$T/suites/$1"; echo ".local/bin/$1" >> "$T/manifest"; }
+
+scenario_coverage_maps_each_shipped_tool_to_its_suites() {
+    echo "Scenario: --coverage: each shipped tool (manifest; executable, not a link, dir, lib, .py or suite) with the suites whose '# Covers:' names it; a gap or a stale claim exits 1 (F19)"
+
+    # given: three tools; a link, a dir, a lib, a .py, a non-executable, all shipped; a local-only
+    # tool; two suites covering two of the tools
+    sandbox
+    tool agent-foo; tool swarm-bar; tool tmux-remote
+    ln -s agent-foo "$T/suites/agent-old"; echo ".local/bin/agent-old" >> "$T/manifest"
+    mkdir "$T/suites/agent-fixtures"; echo ".local/bin/agent-fixtures/" >> "$T/manifest"
+    tool agent-hooks-lib; tool agent_mod.py
+    printf 'x\n' > "$T/suites/agent-notes"; echo ".local/bin/agent-notes" >> "$T/manifest"
+    printf '#!/bin/bash\n' > "$T/suites/agent-local"; chmod +x "$T/suites/agent-local"
+    fake_suite a-test 1 0; sed -i '2i # Covers: agent-foo tmux-remote' "$T/suites/a-test"
+    fake_suite b-test 1 0; sed -i '2i # Covers: agent-foo' "$T/suites/b-test"
+
+    # when
+    runner --coverage
+
+    # then
+    check "a row per tool, with its suites" \
+        'echo "$OUT" | grep -qx "| agent-foo | a-test b-test |" && echo "$OUT" | grep -qx "| tmux-remote | a-test |"'
+    check "the uncovered tool: a gap, exit 1" '[ $RC -eq 1 ] && echo "$OUT" | grep -qxF "| swarm-bar | **none** |"'
+    check "no row for links, dirs, libs, .py, non-executables, local-only tools, suites" \
+        '! echo "$OUT" | grep -qE "^\| (agent-old|agent-fixtures|agent-hooks-lib|agent_mod.py|agent-notes|agent-local|a-test) "'
+
+    # when: the gap is covered, and a suite claims a tool that doesn't exist
+    sed -i '2i # Covers: swarm-bar agent-gone' "$T/suites/b-test"
+    runner --coverage
+
+    # then
+    check "a stale claim: exit 1, named" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "b-test covers agent-gone, which isn.t a shipped tool"'
+
+    # when: all honest, each tool and suite with a completion
+    sed -i 's/ agent-gone//' "$T/suites/b-test"
+    completion agent-foo; completion swarm-bar; completion tmux-remote; completion a-test b-test
+    runner --coverage
+
+    # then
+    check "no gaps: exit 0, said" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "^No gaps\."'
+}
+
+scenario_coverage_reads_the_private_site_list_too() {
+    echo "Scenario: --coverage: a file listed only in agent-tooling.private-files.site (the private companion list, for private files whose names are internal; 2026-11-14, the Mac's pre-push scan) is private too: no finding for it; one listed nowhere still is"
+
+    # given: two public tools naming a site name; one listed in the companion only
+    sandbox
+    printf 'SITE_INTERNAL_NAMES=%q\n' '\bAcme\b' > "$T/suites/agent-site-lib"
+    tool agent-foo; echo '# Acme only' >> "$T/suites/agent-foo"
+    tool agent-bar; echo '# Acme only' >> "$T/suites/agent-bar"
+    fake_suite a-test 1 0; sed -i '2i # Covers: agent-foo agent-bar' "$T/suites/a-test"
+    printf '# private files\n' > "$T/agent-tooling.private-files"
+    printf '# private files whose names are internal\n.local/bin/agent-bar\n' > "$T/agent-tooling.private-files.site"
+
+    # when
+    runner --coverage
+
+    # then
+    check "agent-foo still named (got: $(echo "$OUT" | grep "internal" | head -2))" 'echo "$OUT" | grep -qF "agent-foo:2 names an internal tool"'
+    check "not agent-bar: the companion lists it" '! echo "$OUT" | grep -qF "agent-bar:2 names"'
+}
+
+scenario_coverage_checks_the_public_files_for_internal_names() {
+    echo "Scenario: --coverage: a public file agent-sync ships (a manifest .local/bin entry, a directory's files, minus agent-tooling.private-files's) naming one of the site's internal tools (agent-site-lib's SITE_INTERNAL_NAMES, private) exits 1 and says where; a private file may; without the site's list, it says it didn't check (Augustin, 2026-11-10: the Mac pulls the public files into the public dotfiles)"
+
+    # given: the site's names (made up here); a public tool and a public completion that name
+    # one, a private tool that does too, a clean public tool
+    sandbox
+    printf 'SITE_INTERNAL_NAMES=%q\n' '\bAcme\b|acmectl' > "$T/suites/agent-site-lib"
+    tool agent-foo; echo '# syncs with acmectl push' >> "$T/suites/agent-foo"
+    tool agent-bar; echo '# Acme only' >> "$T/suites/agent-bar"
+    tool agent-baz; echo '# acme-free, Acmeish' >> "$T/suites/agent-baz"
+    mkdir -p "$T/suites/completions"; echo ".local/bin/completions/" >> "$T/manifest"
+    fake_suite a-test 1 0; sed -i '2i # Covers: agent-foo agent-bar agent-baz' "$T/suites/a-test"
+    completion agent-bar; completion agent-baz; completion a-test
+    printf "#compdef agent-foo\n# the Acme way\n_arguments '(- *)'{-h,--help}'[show the help]'\n" > "$T/suites/completions/_agent-foo"
+    printf '# private files\n.local/bin/agent-bar\n' > "$T/agent-tooling.private-files"
+
+    # when
+    runner --coverage
+
+    # then
+    check "exit 1 (got $RC)" '[ $RC -eq 1 ]'
+    check "the public tool's line, named (got: $(echo "$OUT" | grep "internal" | head -3))" \
+        'echo "$OUT" | grep -qF "agent-foo:2 names an internal tool: # syncs with acmectl push"'
+    check "the completion's too" 'echo "$OUT" | grep -qF "completions/_agent-foo:2 names an internal tool: # the Acme way"'
+    check "not the private tool, nor the clean one" '! echo "$OUT" | grep -qE "agent-(bar|baz):[0-9]+ names"'
+
+    # when: both lines worded without the names
+    sed -i '$d' "$T/suites/agent-foo"; sed -i '2d' "$T/suites/completions/_agent-foo"
+    runner --coverage
+
+    # then
+    check "clean: exit 0, no gaps (got $RC: $(echo "$OUT" | tail -2 | paste -sd " "))" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "^No gaps\."'
+
+    # when: no site list
+    rm "$T/suites/agent-site-lib"
+    runner --coverage
+
+    # then
+    check "it says it didn't check (got: $(echo "$OUT" | grep -i "internal"))" \
+        'echo "$OUT" | grep -qF "no agent-site-lib with SITE_INTERNAL_NAMES: the public files weren'"'"'t checked for internal names"'
+    check "and no file is named" '! echo "$OUT" | grep -q "names an internal tool"'
+}
+
+# completion <command>... — completions/_<first>: a #compdef line naming the commands, offering
+# only -h/--help (every completion must)
+completion() {
+    mkdir -p "$T/suites/completions"
+    printf "#compdef %s\n_arguments '(- *)'{-h,--help}'[show the help]'\n" "$*" > "$T/suites/completions/_$1"
+}
+
+scenario_coverage_requires_a_completion_per_tool_and_suite() {
+    echo "Scenario: --coverage: every shipped tool and every manifest suite (this runner too) is named on a '#compdef' line in completions/; a gap exits 1, named (finding 22)"
+
+    # given: a tool and a suite, both covered, neither with a completion
+    sandbox
+    tool agent-foo
+    fake_suite a-test 1 0; sed -i '2i # Covers: agent-foo' "$T/suites/a-test"
+
+    # when
+    runner --coverage
+
+    # then
+    check "exit 1, the tool named (got: $(echo "$OUT" | grep completion | head -2 | tr '\n' ' '))" \
+        '[ $RC -eq 1 ] && echo "$OUT" | grep -qx "agent-foo has no completion"'
+    check "the suite named" 'echo "$OUT" | grep -qx "a-test has no completion"'
+
+    # when: one file for the tool, one for every suite
+    completion agent-foo; completion a-test
+    runner --coverage
+
+    # then
+    check "no gaps: exit 0 (got: $(echo "$OUT" | grep completion | head -2 | tr '\n' ' '))" '[ $RC -eq 0 ]'
+}
+
+scenario_coverage_refuses_a_completion_flag_the_help_lacks() {
+    echo "Scenario: --coverage: a flag a completion offers must show in its command's --help (run in a scratch dir); one it doesn't exits 1, named; -h/--help pass (finding 22)"
+
+    # given: agent-foo's --help shows --json and -v; its completion offers those, --help, and --bogus
+    sandbox
+    printf '#!/bin/bash\necho "Usage: agent-foo [-v] [--json]"; pwd > %q\n' "$T/help-cwd" > "$T/suites/agent-foo"
+    chmod +x "$T/suites/agent-foo"; echo ".local/bin/agent-foo" >> "$T/manifest"
+    fake_suite a-test 1 0; sed -i '2i # Covers: agent-foo' "$T/suites/a-test"; completion a-test
+    mkdir -p "$T/suites/completions"
+    cat > "$T/suites/completions/_agent-foo" <<'EOF'
+#compdef agent-foo
+_arguments \
+    '(-v --verbose)'{-v,--verbose}'[more]' \
+    '--json[as JSON]' \
+    '(- *)'{-h,--help}'[help]' \
+    '--bogus[not in the help]' \
+    '(--json)--nope[behind an exclusion group]'
+EOF
+
+    # when
+    runner --coverage
+
+    # then
+    check "exit 1, the flags its --help lacks named (got: $(echo "$OUT" | grep offers | tr '\n' ' '))" \
+        '[ $RC -eq 1 ] && echo "$OUT" | grep -qx "_agent-foo offers --bogus, which agent-foo --help doesn.t show" \
+         && echo "$OUT" | grep -qx "_agent-foo offers --verbose, which agent-foo --help doesn.t show" \
+         && echo "$OUT" | grep -qx "_agent-foo offers --nope, which agent-foo --help doesn.t show"'
+    check "-v, --json and --help pass" '! echo "$OUT" | grep -qE "offers (-v|--json|--help),"'
+    check "--help ran in a scratch dir, not here" '[ -s "$T/help-cwd" ] && [ "$(cat "$T/help-cwd")" != "$PWD" ]'
+
+    # when: the completion offers what the help shows
+    sed -i "/--bogus/d; /--nope/d; s/'(-v --verbose)'{-v,--verbose}'\[more\]'/'-v[more]'/; s/'--json\[as JSON\]' \\\\/'--json[as JSON]'/" "$T/suites/completions/_agent-foo"
+    runner --coverage
+
+    # then
+    check "exit 0 (got: $(echo "$OUT" | grep offers | tr '\n' ' '))" '[ $RC -eq 0 ]'
+}
+
+scenario_coverage_refuses_a_command_two_completions_claim() {
+    echo "Scenario: --coverage: a command named on the #compdef lines of two completions is a gap, both files named (the suites' file claimed agent-sessions-test too, so the gate checked the runner's flags against the suites' file, never its own)"
+
+    # given: a tool with its own completion, also claimed by another file
+    sandbox
+    tool agent-foo
+    fake_suite a-test 1 0; sed -i '2i # Covers: agent-foo' "$T/suites/a-test"
+    completion agent-foo; completion a-test agent-foo
+
+    # when
+    runner --coverage
+
+    # then
+    check "exit 1, both files named (got: $(echo "$OUT" | grep claim))" \
+        '[ $RC -eq 1 ] && echo "$OUT" | grep -qx "agent-foo is claimed by two completions: _a-test and _agent-foo"'
+
+    # when: one file each
+    completion a-test
+    runner --coverage
+
+    # then
+    check "exit 0 (got $RC: $(echo "$OUT" | grep -E "claim|completion" | tr '\n' ' '))" '[ $RC -eq 0 ]'
+}
+
+scenario_coverage_requires_help_in_every_completion() {
+    echo "Scenario: --coverage: every completion offers -h and --help (Augustin, 2026-11-15: agent-notify --he<Tab> gave nothing): one that doesn't exits 1, named once even when it covers several commands"
+
+    # given: a tool and two suites, covered; the tool's completion offers --json only, the
+    # suites' (one file for both) nothing
+    sandbox
+    printf '#!/bin/bash\necho "Usage: agent-foo [--json]"\n' > "$T/suites/agent-foo"
+    chmod +x "$T/suites/agent-foo"; echo ".local/bin/agent-foo" >> "$T/manifest"
+    fake_suite a-test 1 0; sed -i '2i # Covers: agent-foo' "$T/suites/a-test"
+    fake_suite b-test 1 0
+    mkdir -p "$T/suites/completions"
+    printf "#compdef agent-foo\n_arguments '--json[as JSON]'\n" > "$T/suites/completions/_agent-foo"
+    printf '#compdef a-test b-test\n_arguments\n' > "$T/suites/completions/_suites"
+
+    # when
+    runner --coverage
+
+    # then
+    check "exit 1, each file named once (got: $(echo "$OUT" | grep "doesn't offer" | tr '\n' ' '))" \
+        '[ $RC -eq 1 ] && echo "$OUT" | grep -qx "_agent-foo doesn.t offer -h and --help" \
+         && [ "$(echo "$OUT" | grep -cx "_suites doesn.t offer -h and --help")" -eq 1 ]'
+
+    # when: --help alone (no -h)
+    sed -i "s/^_arguments /_arguments '--help[show the help]' /" "$T/suites/completions/_agent-foo"
+    runner --coverage
+
+    # then
+    check "--help alone isn't enough" 'echo "$OUT" | grep -qx "_agent-foo doesn.t offer -h and --help"'
+
+    # when: both offer -h and --help
+    sed -i "s/'--help\[show the help\]'/'(- *)'{-h,--help}'[show the help]'/" "$T/suites/completions/_agent-foo"
+    sed -i "s/^_arguments\$/_arguments '(- *)'{-h,--help}'[show the help]'/" "$T/suites/completions/_suites"
+    runner --coverage
+
+    # then
+    check "exit 0 (got $RC: $(echo "$OUT" | grep -E "offer|completion" | tr '\n' ' '))" '[ $RC -eq 0 ]'
+}
+
+scenario_a_full_run_writes_coverage_md() {
+    echo "Scenario: a full run (no suites named) writes tests/COVERAGE.md next to the bin dir; a partial run doesn't (F19)"
+
+    # given
+    sandbox
+    tool agent-foo
+    fake_suite a-test 1 0; sed -i '2i # Covers: agent-foo' "$T/suites/a-test"
+
+    # when/then
+    runner a-test
+    check "named suites: no file" '[ ! -e "$T/tests/COVERAGE.md" ]'
+    runner
+    check "a full run: the matrix" 'grep -qx "| agent-foo | a-test |" "$T/tests/COVERAGE.md"'
+}
+
+scenario_every_shipped_tool_here_has_a_suite() {
+    echo "Scenario: the gate: every tool this host ships has a suite that says it covers it (F19), and a zsh completion whose flags its --help shows (finding 22)"
+
+    # when
+    local out rc=0
+    out=$(AGENT_TEST_BIN="$BIN_DIR" AGENT_SYNC_MANIFEST="$BIN_DIR/agent-tooling.manifest" "$RUNNER" --coverage 2>&1) || rc=$?
+
+    # then
+    check "no gaps, no stale claims (gaps: $(echo "$out" | grep -F '**none**' | cut -d' ' -f2 | tr '\n' ' '))" \
+        '! echo "$out" | grep -qF "**none**" && ! echo "$out" | grep -q "which isn.t a shipped tool"'
+    check "every tool and suite has a completion (missing: $(echo "$out" | grep -c "has no completion"))" \
+        '! echo "$out" | grep -q "has no completion"'
+    check "no completion offers a flag its --help lacks ($(echo "$out" | grep -m3 " offers " | tr '\n' ' '))" \
+        '! echo "$out" | grep -q " offers "'
+    check "exit 0" '[ $rc -eq 0 ]'
+    check "and it saw the tools (> 30 rows)" '[ "$(echo "$out" | grep -c "^| [a-z]")" -gt 30 ]'
+}
+
+# fake_python <x.y.z> — python3 on the runner's PATH says it is that version (to sys.version_info)
+fake_python() {
+    printf '#!/bin/bash\ncase "$*" in *version_info*) echo %s ;; *) exec %q "$@" ;; esac\n' "$1" "$(command -v python3)" > "$T/fakebin/python3"
+    chmod +x "$T/fakebin/python3"
+}
+
+scenario_a_green_full_run_records_the_python_it_ran_on() {
+    echo "Scenario: a full run that passes records the python3 it ran on, and when (AGENT_TEST_RECORD; the doctor's python check compares tmux's with it); a run naming its suites, or a failing one, leaves the record alone"
+
+    # given
+    sandbox
+    fake_suite a-test 3 0
+    fake_python 3.12.11
+
+    # when
+    runner
+
+    # then
+    local v="" d=""
+    { read -r v d < "$T/TESTED"; } 2>/dev/null || true
+    check "3.12.11, today (got: $(cat "$T/TESTED" 2>/dev/null || true))" '[ "$v" = 3.12.11 ] && [ "${d:0:10}" = "$(date +%F)" ]'
+
+    # when: python3 moves on; a named run, then a full one failing
+    fake_python 3.13.1
+    runner a-test
+    fake_suite b-test 1 1
+    runner
+
+    # then
+    check "still 3.12.11 (got: $(cat "$T/TESTED" 2>/dev/null || true))" '[ "$(cut -d" " -f1 "$T/TESTED" 2>/dev/null)" = 3.12.11 ]'
+}
+
+scenario_remote_checks_sync_then_runs_there() {
+    echo "Scenario: --remote checks the tooling is in sync, then runs the runner on that host"
+
+    # given: fakes recording their calls
+    sandbox
+    fake_suite a-test 1 0
+    cat > "$T/fakebin/agent-sync" <<EOF
+#!/bin/bash
+echo "agent-sync \$*" >> "$T/calls"; exit \$(cat "$T/sync-rc" 2>/dev/null || echo 0)
+EOF
+    cat > "$T/fakebin/tmux-remote" <<EOF
+#!/bin/bash
+echo "tmux-remote \$*" >> "$T/calls"; echo "remote output"; exit 1
+EOF
+    chmod +x "$T/fakebin/agent-sync" "$T/fakebin/tmux-remote"
+
+    # when
+    runner --remote far --live a-test
+
+    # then
+    check "checked the sync first" 'head -1 "$T/calls" | grep -qx "agent-sync --check far"'
+    check "ran the runner there with the flags and suites" \
+        'grep -q "^tmux-remote .*exec far .*agent-sessions-test --live a-test" "$T/calls"'
+    check "remote exit code kept" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "remote output"'
+
+    # when: the remote has drifted
+    : > "$T/calls"; echo 1 > "$T/sync-rc"
+    runner --remote far
+
+    # then: nothing runs there
+    check "drift stops the run" '[ $RC -ne 0 ] && ! grep -q "^tmux-remote" "$T/calls"'
+    check "says to sync" 'echo "$OUT" | grep -q "agent-sync far"'
+
+    # when: on a terminal, in sync
+    : > "$T/calls"; echo 0 > "$T/sync-rc"
+    tty_runner --remote far
+
+    # then
+    check "asks the remote runner for colour" 'grep -q "^tmux-remote .*exec far AGENT_TEST_COLOR=1 agent-sessions-test" "$T/calls"'
+    : > "$T/calls"
+    runner --remote far
+    check "piped: doesn't" 'grep -q "^tmux-remote .*exec far agent-sessions-test" "$T/calls"'
+}
+
+run_suite "agent-sessions-test tests" "$@"

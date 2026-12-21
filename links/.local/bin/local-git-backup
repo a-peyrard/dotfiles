@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# local-git-backup — bundle a git repo's whole history (every branch) to a file, verified
+#
+# Usage: local-git-backup [--repo <dir>] <destination file>
+#        local-git-backup -h | --help
+#
+# Bundles every ref of <dir> (~/.local by default) with `git bundle create --all` into a scratch
+# file on local disk and verifies it, copies it to <destination>.new, checks the copy byte for
+# byte, then renames it over <destination>: the bundle already there is replaced only by a good
+# one. One line per run, for a cron log: the time, ok or FAILED, the commit count, the size, the
+# head, the destination. Restore: `git clone <destination> <dir>` (every branch comes along).
+# Why: ~/.local's git history lives on one dev server only (the nightly dev server backup skips
+# ~/.local, 2026-12-06): a lost disk or a move would lose it. Run daily by cron there:
+#   23 4 * * * $HOME/.local/bin/local-git-backup <destination> >> $HOME/.cache/local-git-backup.log 2>&1
+# Exit: 0 ok, 1 failed (the destination left as it was), 2 usage error.
+
+set -euo pipefail
+
+usage() { sed -n '2,/^$/{/^$/d;s/^# \{0,1\}//;p}' "$0"; }
+
+repo="$HOME/.local"
+dest=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --repo)
+            [ -n "${2:-}" ] || { echo "local-git-backup: --repo takes a folder" >&2; exit 2; }
+            repo="$2"; shift 2 ;;
+        -*) echo "local-git-backup: unknown argument $1 (see --help)" >&2; exit 2 ;;
+        *)
+            [ -z "$dest" ] || { echo "local-git-backup: one destination only (see --help)" >&2; exit 2; }
+            dest="$1"; shift ;;
+    esac
+done
+[ -n "$dest" ] || { echo "local-git-backup: no destination file (see --help)" >&2; exit 2; }
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/local-git-backup-XXXXXX")
+trap 'rm -rf "$scratch"; rm -f "$dest.new"' EXIT
+
+# failed <why> — the run's FAILED line; the destination stays as it was
+failed() { echo "$(date '+%F %T %Z') FAILED: $1 ($repo → $dest)"; exit 1; }
+
+bundle="$scratch/repo.bundle"
+git -C "$repo" bundle create --quiet "$bundle" --all 2>"$scratch/err" \
+    || failed "git bundle create: $(head -c 300 "$scratch/err" | tr '\n' ' ')"
+git -C "$repo" bundle verify --quiet "$bundle" 2>"$scratch/err" \
+    || failed "git bundle verify: $(head -c 300 "$scratch/err" | tr '\n' ' ')"
+
+# The copy is checked before it replaces the old bundle: some mounts (~/gdrive) can write short
+cp "$bundle" "$dest.new" 2>"$scratch/err" || failed "copy: $(head -c 300 "$scratch/err" | tr '\n' ' ')"
+cmp -s "$bundle" "$dest.new" || failed "the copy at $dest.new differs from the bundle"
+mv -f "$dest.new" "$dest" || failed "rename over the destination"
+
+commits=$(git -C "$repo" rev-list --all --count)
+size=$(du -k "$dest" | awk '{ printf "%.1f MB", $1 / 1024 }')
+head=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null || echo none)
+echo "$(date '+%F %T %Z') ok: $commits commits, $size, HEAD $head → $dest"

@@ -1,0 +1,1158 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.9"
+# ///
+"""
+Operator-centric agent status (claude, muse, codex) for tmux status bar.
+
+Per-tab: colored ● dot next to window name (highest-priority agent state).
+Right-side: reverse-video badge counters per state category.
+
+States (priority order):
+  rose ●   = agent needs input (a permission prompt, a question, a dialog)
+  gold ●   = agent finished work, you haven't looked yet (unread)
+  sage ●   = agent is actively working
+  dim sage ◐ = agent is idle and read, a background job still running (a claude's shell, codex's
+             terminal: item 7)
+  (no dot) = agent is idle and read
+
+Each pane's state is agent_sessions_common.pane_status (its state file, checked against its
+screen), the one way every tool decides it; muse's and codex's panes also get their context on
+a bottom border line. A window whose agent passed 60% of its context gets a quiet 🧠 in its
+label, the cue for a session refresh (no ping).
+
+Unread tracking: detects WORKING→IDLE transitions, shares state with the TUI
+via ~/.cache/agent-sessions/unread.json. Auto-read when viewing a window. The marks, and
+this bar's own files, are keyed by pane id: a mark stays with its pane when its window moves.
+
+State files from the agent-state hooks (read-only dependency).
+
+Integration:
+  - Sets @agent per-window (read by window-status-format via #{E:#{@agent}})
+  - Stdout = right-side counters (read by status-right via #())
+"""
+
+import fcntl
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
+    print("Usage: agent-status-bar")
+    print()
+    print("Operator-centric agent status (claude, muse, codex) for tmux status bar.")
+    print()
+    print("Per-tab: colored dot next to window name (highest-priority state).")
+    print("Right-side: reverse-video badge counters per state category.")
+    print()
+    print("States (priority order):")
+    print("  rose   = agent needs input (a permission prompt, a question, a dialog)")
+    print("  gold   = agent finished, you haven't looked yet (unread)")
+    print("  sage   = agent is actively working")
+    print("  dim sage ◐ = agent idle and read, a background job still running")
+    print("  (none) = agent is idle and read")
+    print()
+    print("muse's and codex's panes show their context on a bottom border line.")
+    print("🧠 on a tab: an agent there passed 60% of its context (a cue for /session-refresh).")
+    print()
+    print("Reads state files from agent-state hook. Stdout is consumed by")
+    print("tmux status-right via #(agent-status-bar).")
+    sys.exit(0)
+from collections import defaultdict
+from typing import NamedTuple
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+# tmux runs us with its server's PATH: tmux.service's (systemd's) has no ~/.local/bin, so our
+# siblings (tmux-remote) are found here last; a PATH that has them (or a test's fakes) wins.
+os.environ["PATH"] = os.pathsep.join([os.environ.get("PATH", os.defpath), os.path.dirname(os.path.realpath(__file__))])
+from agent_detect import NEEDS_INPUT, hook_status
+from agent_switch import switch_rows
+from agent_sessions_common import MEMBER_COMMS, SCREENS_FILE, UNREAD_PROTECTED_FILE, agent_panes, append_event, claude_context_pct, claude_native_status, claude_usage, codex_context_pct, codex_context_text, codex_usage, laptop_alias, status_rows, shown_status, laptop_tunnels, local_fqdn, WRAPPER_CONFIG, large_window_models, local_port_answers, muse_context_limits, muse_context_pct, muse_context_text, muse_transcript, muse_usage, newest_state_by_pane, pane_statuses, servers, unread_panes, update_unread
+
+CACHE_DIR = Path.home() / ".cache" / "agent-sessions"
+# Keyed by pane id, as the marks are (prefix u and prefix N join this file with them)
+UNREAD_DWELL_FILE = CACHE_DIR / "unread-dwell.json"         # pane → when you started looking
+UNREAD_STALE_FILE = CACHE_DIR / "unread-stale-misses.json"  # pane → polls its mark's pane was missing
+PREV_STATE_FILE = CACHE_DIR / "statusbar-prev.json"         # pane → its status at the last poll
+LAST_OUTPUT_FILE = CACHE_DIR / "statusbar-last.json"   # {output, at}: the last good poll's (finding 25)
+# A skipped poll prints the last good output; past this age, with its age in front
+LAST_OUTPUT_FRESH_SECONDS = 10
+DOTS_FILE = CACHE_DIR / "statusbar-dots.json"   # pane → {dot, since, notified, kind} at the last poll (F12, F11)
+# A dot red this long makes the bar ask agent-notify for a needs_input ping (F11): muse's
+# approvals fire no hook, and claude's dialogs without a Notification (N4) neither.
+NEEDS_INPUT_AFTER = float(os.environ.get("AGENT_NOTIFY_NEEDS_INPUT_AFTER") or 30)
+
+STALE_MISS_THRESHOLD = 3
+
+DWELL_SECONDS = 2.0
+# A client with no input for this long watches nothing (agent-notify's is_focused): an idle
+# terminal, on another host or a closed laptop, must not read your unread marks
+CLIENT_AWAY_SECONDS = 120
+LOG_FILE = CACHE_DIR / "unread.log"
+
+# Per-server remote counters (cross-devserver). Cache is refreshed in the
+# background so status-bar rendering never blocks on SSH.
+REMOTE_TTL_SECONDS = 10
+REMOTE_REFRESH_DEBOUNCE = 8  # don't relaunch a refresh more often than this
+
+# Self-heal: a failed probe makes the refresher reopen the master with
+# `tmux-remote connect --batch` (live ssh agent, never prompts), backing off
+# exponentially so an unreachable host isn't hammered (herdr's reconnect policy).
+RECONNECT_MIN_SECONDS = float(os.environ.get("AGENT_STATUS_RECONNECT_MIN", "15"))
+RECONNECT_MAX_SECONDS = float(os.environ.get("AGENT_STATUS_RECONNECT_MAX", "120"))
+CONNECT_AUTH_NEEDED = 3  # tmux-remote connect's exit code: no live agent / key rejected
+
+# The inbox (Mac swarm step 7): on the laptop, the count call to each server also hands over the
+# laptop's counts and agent panes and says how many requests wait there (agent-inbox pull);
+# pastes it follows are in inbox-pending.json (agent-inbox watch).
+LOCAL_COUNTS_FILE = CACHE_DIR / "statusbar-counts.json"   # this poll's local counts, for that call
+INBOX_PENDING_FILE = CACHE_DIR / "inbox-pending.json"
+INBOX_OUTBOX_FILE = CACHE_DIR / "inbox-outbox.json"   # copies for a server that didn't get there yet
+INBOX_WATCH_LOCK = CACHE_DIR / "inbox-watch.lock"
+INBOX_WATCH_DEBOUNCE = 4   # s between watches (one can take a few: its 2 s grace)
+LAPTOP_STALE_SECONDS = 30   # a devserver greys the laptop's box once its last check is this old
+
+
+def remote_state_file(alias):
+    return CACHE_DIR / f"remote-state-{alias}.json"
+
+
+def remote_rows_file(alias):
+    return CACHE_DIR / f"remote-rows-{alias}.json"   # its rows, for the switcher (agent_switch)
+
+
+def remote_refresh_lock(alias):
+    return CACHE_DIR / f"remote-refresh-{alias}.lock"
+
+
+_active_win_for_log = "?"
+
+
+def _log(msg: str) -> None:
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FILE, "a") as f:
+            f.write(f"{time.strftime('%H:%M:%S')} [win={_active_win_for_log}] {msg}\n")
+        # Rotate: keep last 200 lines. Bytes that aren't UTF-8 (two ticks rotating at once can cut
+        # a line mid-character) are read as U+FFFD: the log must never stop the bar.
+        lines = LOG_FILE.read_text(errors="replace").splitlines()
+        if len(lines) > 200:
+            LOG_FILE.write_text("\n".join(lines[-200:]) + "\n")
+    except (OSError, ValueError):
+        pass
+
+GREEN = "#88c088"
+ORANGE = "#d4a060"
+RED = "#c07088"
+GREY = "#a09880"
+DIM_SAGE = "#5f7f5f"
+
+PRIORITY = {"background": -1, "green": 0, "orange": 1, "red": 2}
+SHOWN_COLOR = {"needs_input": "red", "unread": "orange", "working": "green", "background": "background", "idle": "grey"}
+COLOR_MAP = {"green": GREEN, "orange": ORANGE, "red": RED, "background": DIM_SAGE, "grey": GREY}
+GLYPH = {"background": "◐"}   # a window's dot and its counter box; the others: ●, a bare number
+
+class Client(NamedTuple):
+    activity: int   # its last input (epoch s)
+    session: str    # the workspace (tmux session) it shows; "" when tmux didn't say
+    window: str     # its current window's id
+    group: str
+
+
+def tmux_clients():
+    """The clients attached to this server; [] when tmux doesn't answer."""
+    try:
+        out = subprocess.run(
+            ["tmux", "list-clients", "-F", "#{client_activity}\t#{session_name}\t#{window_id}\t#{session_group}"],
+            capture_output=True, text=True, check=True, timeout=2).stdout
+    except Exception:
+        return []
+    clients = []
+    for line in out.splitlines():
+        fields = line.split("\t")
+        if fields[0].isdigit():
+            session, window, group = (fields[1:] + ["", "", ""])[:3]
+            clients.append(Client(int(fields[0]), session, window, group))
+    return clients
+
+
+def get_tmux_info():
+    """(session, server pid, window id, session group) you see: the client with the latest
+    input's. Not tmux's own current client, which without one is the newest workspace, viewed
+    by nobody (the wren move, 2026-11-18: its orchestrator's window read as yours, its mark
+    gone 2 s later); no client: tmux's pick. Raises when tmux doesn't answer."""
+    result = subprocess.run(
+        [
+            "tmux", "display-message", "-p",
+            "#{session_name}\t#{pid}\t#{window_id}\t#{session_group}",
+        ],
+        capture_output=True, text=True, check=True, timeout=2,
+    )
+    parts = result.stdout.strip().split("\t")
+    session, window, group = parts[0], parts[2], parts[3] if len(parts) > 3 else ""
+    latest = max((c for c in tmux_clients() if c.session), key=lambda c: c.activity, default=None)
+    if latest:
+        session, window, group = latest.session, latest.window, latest.group
+    return session, int(parts[1]), window, group or None
+
+
+def client_at_keyboard():
+    """True if a client attached to this server had input in the last CLIENT_AWAY_SECONDS."""
+    activity = [c.activity for c in tmux_clients()]
+    return bool(activity) and time.time() - max(activity) <= CLIENT_AWAY_SECONDS
+
+
+def get_session_group_members(session_group):
+    if not session_group:
+        return set()
+    try:
+        result = subprocess.run(
+            ["tmux", "list-sessions", "-F", "#{session_name}\t#{session_group}"],
+            capture_output=True, text=True, check=True, timeout=2,
+        )
+        return {
+            parts[0]
+            for line in result.stdout.strip().split("\n")
+            if line
+            for parts in [line.split("\t")]
+            if len(parts) >= 2 and parts[1] == session_group
+        }
+    except Exception:
+        return set()
+
+
+def get_live_panes():
+    """The live panes, their windows and targets, the quiet panes: muted (agent-notify quiet:
+    @notify_quiet) or a quiet swarm worker (swarm-spawn --quiet: @swarm_quiet), whose pings
+    agent-notify skips alike; and the snoozed ones' @snooze_until (agent-notify snooze: the
+    epoch it wakes), run out or not."""
+    try:
+        result = subprocess.run(
+            [
+                "tmux", "list-panes", "-a", "-F",
+                "#{pane_id}\t#{window_id}\t#{session_name}:#{window_index}.#{pane_index}"
+                "\t#{@notify_quiet}\t#{@swarm_quiet}\t#{@snooze_until}",
+            ],
+            capture_output=True, text=True, check=True, timeout=2,
+        )
+        live = set()
+        pane_to_window = {}
+        pane_to_target = {}
+        quiet_panes = set()
+        snooze_until = {}
+        for line in result.stdout.strip().split("\n"):
+            if not line:
+                continue
+            parts = line.split("\t")
+            if len(parts) >= 3:
+                pane_id, window_id, target = parts[0], parts[1], parts[2]
+                live.add(pane_id)
+                pane_to_window[pane_id] = window_id
+                pane_to_target[pane_id] = target
+                if "1" in parts[3:5]:
+                    quiet_panes.add(pane_id)
+                if len(parts) > 5 and parts[5].isdigit():
+                    snooze_until[pane_id] = int(parts[5])
+        return live, pane_to_window, pane_to_target, quiet_panes, snooze_until
+    except Exception as e:
+        _log(f"ERR get_live_panes failed: {e}")
+        return set(), {}, {}, set(), {}
+
+
+def get_all_windows():
+    """{window id: True if we gave it a context border line (@agent_border: muse's, codex's)},
+    every window of every session. Windows are keyed by id, not index: an agent in window 0 of
+    a swarm worker's session must not light yours (N15)."""
+    try:
+        result = subprocess.run(
+            ["tmux", "list-windows", "-a", "-F", "#{window_id}\t#{@agent_border}"],
+            capture_output=True, text=True, check=True, timeout=2,
+        )
+        out = {}
+        for line in result.stdout.strip().split("\n"):
+            wid, _, ours = line.partition("\t")
+            if wid:
+                out[wid] = ours == "1"
+        return out
+    except Exception:
+        return {}
+
+
+def load_json(path):
+    try:
+        return json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
+def save_json(path, data):
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, str(path))
+
+
+def current_marks():
+    """What the windows and panes show now: ({window id: its @agent}, {pane id: its @agent_ctx}),
+    so a run writes only what changed (an option write redraws every client, even with the same
+    value: the cursor blinked ~10 times a second on a dev server, 2026-12-02)."""
+    def read(cmd, fmt):
+        try:
+            out = subprocess.run(["tmux", cmd, "-a", "-F", fmt], capture_output=True, text=True,
+                                 check=True, timeout=2).stdout
+        except Exception:
+            return {}
+        return dict(line.split("\t", 1) for line in out.splitlines() if "\t" in line)
+    return (read("list-windows", "#{window_id}\t#{@agent}"),
+            read("list-panes", "#{pane_id}\t#{@agent_ctx}"))
+
+
+def tmux_quote(val):
+    """val as a double-quoted tmux config string."""
+    return '"' + val.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace("`", "\\`") + '"'
+
+
+# Muse and codex panes show their context (@agent_ctx) on a bottom border line (F13, README
+# step 13); the other panes of their window get a bare line (Augustin, 2026-11-10: tmux's usual
+# number and title there were noise).
+CONTEXT_BORDER_FORMAT = f'#{{?#{{@agent_ctx}},#[fg={GREY}] #{{@agent_ctx}} #[default],}}'
+
+# tmux-status-lines wraps the window list by label width, and a dot widens a label: a pack when
+# the windows with a dot aren't those it last packed with (@status_lines_dots), where it's
+# installed (@status_lines). tmux checks it: nothing runs while they stay the same.
+# A quiet window's key carries a q, a snoozed one's a z, one with the context mark a c
+# (CONTEXT_MARK): each mark widens its label too.
+STATUS_LINES_CHANGED = "#{{&&:#{{@status_lines}},#{{!=:#{{@status_lines_dots}},{dots}}}}}"
+STATUS_LINES_PACK = "run-shell -b '#{@status_lines_pack}'"
+
+# A window whose agent passed CONTEXT_MARK_PCT of its context: CONTEXT_MARK in its label, his cue
+# for a session refresh (Augustin's Q28 (a), 12-12; the session-refresh skill). Quiet: no ping,
+# no agent talk (his 12-07 rule: no handoff talk below 70%). Its key in the status lines' dots: c.
+CONTEXT_MARK, CONTEXT_MARK_PCT = "🧠", 60
+
+
+# A workspace's marks for its terminal tab's title (item 6, 2026-12-12): its agents needing input,
+# then its unread ones, then its snoozed ones (item 4), in this order, a zero left out, a space
+# between a mark and its count (Augustin, 12-13) (" 🔴 2 🔸 1 💤 1"; none: ""). A set-titles-string
+# puts #{AGENT_MARKS} after the tab's title: a hidden environment variable of the workspace
+# (set-environment -h), not an @option, whose every write repaints every client (tmux 3.7b and
+# 3.8a, even an unchanged value; measured 2026-12-12); the title follows at the
+# next status redraw (≤ status-interval). The Mac's tab matchers take a title starting with
+# its base and " 🔴" / " 🔸" / " 💤" as that tab (the Mac tools' owner's half). No working mark: it would
+# change the title at every turn. Unread is 🔸, small and orange like the bar's unread dot (a tab
+# title can't carry #d4a060; Augustin, 12-14; 🟡 before).
+TITLE_MARKS = (("needs_input", "🔴"), ("unread", "🔸"), ("snoozed", "💤"))
+# tmux compares the marks itself (no fork, no read of the old value): a write only on a change
+MARKS_CHANGED = "#{{!=:x#{{AGENT_MARKS}},x{marks}}}"
+
+
+def workspace_marks(shown_by_pane, pane_to_target):
+    """{workspace: its title marks} for every workspace holding a live pane. shown_by_pane: a
+    pane's shown status (needs_input, working, unread, background, idle) or snoozed;
+    pane_to_target: session:w.p."""
+    counts = {target.partition(":")[0]: defaultdict(int) for target in pane_to_target.values()}
+    for pane, shown in shown_by_pane.items():
+        workspace = pane_to_target.get(pane, "").partition(":")[0]
+        if workspace in counts:
+            counts[workspace][shown] += 1
+
+    return {workspace: "".join(f" {glyph} {n[status]}" for status, glyph in TITLE_MARKS if n[status])
+            for workspace, n in counts.items()}
+
+
+def set_window_options(window_states, all_windows, pane_ctx=None, pane_to_window=None,
+                       quiet_windows=frozenset(), snoozed_windows=frozenset(), snooze_run_out=frozenset(),
+                       marks=None, full_windows=frozenset()):
+    """The dots (@agent) on every window, a 🔕 on a window with a quiet pane, a 💤 instead of
+    the dot on a window whose agents are snoozed, CONTEXT_MARK after them on a window whose agent
+    passed CONTEXT_MARK_PCT of its context (full_windows); muse's and codex's context (F13): @agent_ctx
+    on their panes, a border line in their windows (marked @agent_border), taken away from
+    windows we marked once they hold no context; other windows' borders are never touched; a
+    pack of the status lines when the windows with a dot, a 🔕, a 💤 or the mark change
+    (tmux-status-lines). A snooze run out is unset (once: then it's gone). Each workspace's
+    title marks (marks: workspace_marks), set or unset only when they change."""
+    pane_ctx, pane_to_window, marks = pane_ctx or {}, pane_to_window or {}, marks or {}
+    border = {pane_to_window[p] for p in pane_ctx if p in pane_to_window}
+    shown_marks, shown_ctx = current_marks()
+    temp_path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".conf", delete=False
+        ) as f:
+            for wid in all_windows:
+                state = window_states.get(wid)
+                mark = f" #[fg={COLOR_MAP[state]}]{GLYPH.get(state, '●')}#[default]" if state else ""
+                if wid in snoozed_windows:
+                    mark = " 💤"
+                elif wid in quiet_windows:
+                    mark += " 🔕"
+                if wid in full_windows:
+                    mark += f" {CONTEXT_MARK}"
+                if shown_marks.get(wid) != mark:
+                    f.write(f"set-window-option -t {wid} @agent {tmux_quote(mark)}\n")
+            for pane in snooze_run_out:
+                f.write(f"set-option -p -u -t {pane} @snooze_until\n")
+            for pane, text in pane_ctx.items():
+                if shown_ctx.get(pane) != text:
+                    f.write(f"set-option -p -t {pane} @agent_ctx {tmux_quote(text)}\n")
+            for pane, wid in pane_to_window.items():
+                if pane not in pane_ctx and shown_ctx.get(pane) and (wid in border or all_windows.get(wid)):
+                    f.write(f"set-option -p -u -t {pane} @agent_ctx\n")
+            for wid, ours in all_windows.items():
+                if wid in border and ours:
+                    continue
+                if wid in border:
+                    f.write(f"set-window-option -t {wid} pane-border-status bottom\n"
+                            f"set-window-option -t {wid} pane-border-format {tmux_quote(CONTEXT_BORDER_FORMAT)}\n"
+                            f"set-window-option -t {wid} @agent_border 1\n")
+                elif ours:
+                    f.write(f"set-window-option -u -t {wid} pane-border-status\n"
+                            f"set-window-option -u -t {wid} pane-border-format\n"
+                            f"set-window-option -u -t {wid} @agent_border\n")
+            for workspace, text in marks.items():
+                target = tmux_quote(f"={workspace}:")
+                write = (f"set-environment -h -t {target} AGENT_MARKS {tmux_quote(text)}" if text
+                         else f"set-environment -u -t {target} AGENT_MARKS")
+                f.write(f"if-shell -F -t {target} {tmux_quote(MARKS_CHANGED.format(marks=text))} "
+                        f"{tmux_quote(write)}\n")
+            dots = "".join(sorted(wid + ("z" if wid in snoozed_windows else "q" if wid in quiet_windows else "")
+                                  + ("c" if wid in full_windows else "")
+                                  for wid in set(window_states) | quiet_windows | snoozed_windows | full_windows
+                                  if wid in all_windows))
+            f.write(f"if-shell -F {tmux_quote(STATUS_LINES_CHANGED.format(dots=dots))} "
+                    f"{tmux_quote(STATUS_LINES_PACK)}\n")
+            temp_path = f.name
+
+        subprocess.run(
+            ["tmux", "source-file", temp_path],
+            capture_output=True, check=False, timeout=2,
+        )
+    except Exception:
+        pass
+    finally:
+        if temp_path:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
+def _state_boxes(pairs):
+    """Render reverse-video count boxes. pairs: [(n, color), ...], or (n, color, glyph) for a box
+    whose number has a glyph before it; zero skipped."""
+    return " ".join(
+        f"#[fg=#1a1a1a,bg={color},bold] {glyph[0] if glyph else ''}{n} #[default]"
+        for n, color, *glyph in pairs
+        if n > 0
+    )
+
+
+def format_counters(counts):
+    """The four boxes, then the snoozed sessions (counted in none of them): 💤N."""
+    boxes = _state_boxes([
+        (counts.get("red", 0), RED),
+        (counts.get("orange", 0), ORANGE),
+        (counts.get("green", 0), GREEN),
+        (counts.get("background", 0), DIM_SAGE, GLYPH["background"]),
+        (counts.get("grey", 0), GREY),
+    ])
+    asleep = f"#[fg={GREY}]💤{counts['snoozed']}#[default]" if counts.get("snoozed") else ""
+    return " ".join(part for part in (boxes, asleep) if part)
+
+
+def file_age(path, now):
+    try:
+        return now - path.stat().st_mtime
+    except OSError:
+        return float("inf")
+
+
+TRANSCRIPT_USAGE_FILE = CACHE_DIR / "transcript-usage.json"
+# its entry for the claude wrapper's 1M-window models (wrapper_models), beside the transcripts'
+WRAPPER_KEY = "claude-wrapper-config"
+
+
+def wrapper_models(cache):
+    """(large_window_models(), its usage-cache entry): kept under WRAPPER_KEY while the wrapper's
+    config keeps its time (its 263 KB parse was 1.8 ms of a tick's 3.1 ms reading contexts)."""
+    try:
+        mtime = WRAPPER_CONFIG.stat().st_mtime if WRAPPER_CONFIG else None
+    except OSError:
+        mtime = None
+    kept = cache.get(WRAPPER_KEY) or {}
+    if "models" in kept and kept.get("mtime") == mtime:
+        return set(kept["models"]), kept
+    models = large_window_models()
+    return models, {"mtime": mtime, "models": sorted(models)}
+
+
+def transcript_contexts(pane_latest):
+    """({pane: context text}, {pane: context used, in %}) for the agent panes whose state names a
+    transcript: the text for muse's and codex's border line (F13; codex: the rollout its hooks
+    send, README step 13; claude shows its own), the % for the 60% mark, claude's too. Each
+    transcript is read from where the last poll stopped (transcript-usage.json); a claude's
+    first read, from its last TRANSCRIPT_TAIL bytes."""
+    cache = load_json(TRANSCRIPT_USAGE_FILE) or {}
+    fresh, texts, pcts, limits, large = {}, {}, {}, None, None
+    for pane, (engine, found) in pane_latest.items():
+        state = found[0] if found else {}
+        if engine == "claude":
+            path = state.get("transcript_path")
+            usage = claude_usage(path, cache.get(path)) if path else None
+            if usage and large is None:
+                large, fresh[WRAPPER_KEY] = wrapper_models(cache)
+            text, pct = "", claude_context_pct(usage, large) if usage else None
+        elif engine == "muse":
+            path = muse_transcript(state) if state else None
+            usage = muse_usage(path, cache.get(path)) if path else None
+            if usage and limits is None:
+                limits = muse_context_limits()
+            text = muse_context_text(usage, limits) if usage else ""
+            pct = muse_context_pct(usage, limits) if usage else None
+        elif engine == "codex":
+            path = state.get("transcript_path")
+            usage = codex_usage(path, cache.get(path)) if path else None
+            text = codex_context_text(usage) if usage else ""
+            pct = codex_context_pct(usage) if usage else None
+        else:
+            continue
+        if usage:
+            fresh[path] = usage
+        if text:
+            texts[pane] = text
+        if pct is not None:
+            pcts[pane] = pct
+    if fresh != cache:
+        save_json(TRANSCRIPT_USAGE_FILE, fresh)
+    return texts, pcts
+
+
+def spawn_remote_refresh(alias):
+    """Fire-and-forget background refresh of one server's counters.
+    Debounced so repeated renders don't pile up refreshers."""
+    lock = remote_refresh_lock(alias)
+    now = time.time()
+    try:
+        if lock.exists() and (now - lock.stat().st_mtime) < REMOTE_REFRESH_DEBOUNCE:
+            return
+    except OSError:
+        pass
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        lock.write_text(str(now))
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "--refresh-remote", alias],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except Exception:
+        pass
+
+
+# Counts a server's agents in ONE round-trip, the one way every tool decides a status: the
+# host's own agent_sessions_common.status_rows (its panes, state files, screens, the bar's
+# screen history and unread marks there), found on PATH (~/.local/bin, which tmux-remote exec
+# puts first). Prints "ni w u i q", after {"rows": [...]}: those rows with since and their
+# cards' Now lines (agent_switch.switch_rows, read there), for the switcher here
+# (remote-rows-<alias>.json); a host without agent_switch (older tooling), or whose rows fail,
+# prints the counts alone. Run by the laptop with its alias as the argument, it also
+# writes what comes on stdin (laptop_payload) to laptop-<alias>.json there, and q counts the
+# requests waiting for it (agent-inbox). A host whose tmux doesn't answer prints "tmux <why>";
+# one that can't run the shared code (older tooling) "tooling <why>": no count of its own.
+# No single quotes inside: it travels in single quotes.
+REMOTE_COUNT_SCRIPT = r'''python3 -c '
+import json,os,glob,subprocess,sys
+laptop=sys.argv[1] if len(sys.argv)>1 else ""
+cache=os.path.expanduser("~/.cache/agent-sessions")
+q=0
+if laptop:
+    data=sys.stdin.read()
+    if data:
+        os.makedirs(cache,exist_ok=True)
+        tmp=os.path.join(cache,".laptop-%s.json.%d" % (laptop,os.getpid()))
+        open(tmp,"w").write(data); os.replace(tmp,os.path.join(cache,"laptop-%s.json" % laptop))
+    for f in glob.glob(os.path.join(cache,"requests","*.json")):
+        try: q+=json.load(open(f)).get("to")==laptop
+        except Exception: pass
+lp=subprocess.run(["tmux","list-panes","-a","-F","#{pane_id}"],capture_output=True,text=True)
+if lp.returncode:
+    print("tmux",(lp.stderr.strip().splitlines() or ["exit %d" % lp.returncode])[0]); raise SystemExit
+try:
+    sys.path[:0]=[d for d in os.environ.get("PATH","").split(os.pathsep) if os.path.isfile(os.path.join(d,"agent_sessions_common.py"))][:1]
+    from agent_sessions_common import status_rows
+except Exception as e:
+    print("tooling","no status_rows here (%s): agent-sync this host" % type(e).__name__); raise SystemExit
+rows=status_rows()
+try:
+    from agent_switch import switch_rows
+    print(json.dumps({"rows":switch_rows(rows)}))
+except Exception: pass
+n={"needs_input":0,"working":0,"unread":0,"idle":0}
+for r in rows: n[r["status"]]+=not r.get("snoozed")
+print(n["needs_input"],n["working"],n["unread"],n["idle"],q)'
+'''.rstrip()
+# rstrip: one command line, so the laptop's alias appended after it is its argument (with the
+# trailing newline the shell ran the alias as a second command: exit 127, the call failed)
+
+
+def probe_remote(alias, laptop=None, payload=""):
+    """((ni, w, u, i, q), None, rows) from the remote, rows its switcher rows (None from a host
+    that sends none: older tooling); (None, (reason, why), None) when the host answers but can't
+    count: reason "tmux" (its tmux doesn't answer: none running, or refusing clients, finding 2)
+    or "tooling" (it can't run the shared code: older tooling); (None, None, None) when
+    unreachable (dead ControlMaster) or the output is garbled. laptop: this laptop's alias, when
+    it is the one asking (payload, its state, goes on stdin; q: its waiting requests)."""
+    script = REMOTE_COUNT_SCRIPT + (f" {shlex.quote(laptop)}" if laptop else "")
+    proc = subprocess.run(
+        ["tmux-remote", "--timeout", "2", "exec", alias, script],
+        input=payload, capture_output=True, text=True, timeout=8,
+    )
+    if proc.returncode != 0 or not proc.stdout.strip():
+        return None, None, None
+    lines = proc.stdout.strip().splitlines()
+    last = lines[-1]
+    for reason in ("tmux", "tooling"):
+        if last.startswith(reason + " "):
+            return None, (reason, last[len(reason) + 1:]), None
+    parts = last.split()
+    if len(parts) != 5:
+        return None, None, None
+    return tuple(int(x) for x in parts), None, sent_rows(lines[:-1])
+
+
+def sent_rows(lines):
+    """The rows the count script printed before its counts ({"rows": [...]}), None without."""
+    for line in lines:
+        if line.startswith('{"rows"'):
+            try:
+                rows = json.loads(line)["rows"]
+            except (ValueError, KeyError):
+                return None
+            return rows if isinstance(rows, list) else None
+    return None
+
+
+def laptop_payload():
+    """What the laptop's count call leaves on a server (JSON): this poll's counts, for the
+    laptop box there, and its agent panes with their statuses (status_rows: swarm-sessions
+    --rows), for swarm-sessions --all there, each with since and its card's Now line
+    (switch_rows), for the switcher there."""
+    counts = load_json(LOCAL_COUNTS_FILE) or {}
+    return json.dumps({"ts": time.time(), "rows": switch_rows(status_rows()),
+                       "counts": {"ni": counts.get("red", 0), "u": counts.get("orange", 0),
+                                  "w": counts.get("green", 0),
+                                  "i": counts.get("grey", 0) + counts.get("background", 0)}})
+
+
+def try_connect(alias):
+    """Reopen alias's master without prompting. None on success, else why not:
+    'auth' (needs you: prefix C) or 'unreachable'."""
+    try:
+        rc = subprocess.run(
+            ["tmux-remote", "connect", "--batch", alias],
+            capture_output=True, timeout=30,
+        ).returncode
+    except Exception:
+        return "unreachable"
+    if rc == 0:
+        return None
+    return "auth" if rc == CONNECT_AUTH_NEEDED else "unreachable"
+
+
+def refresh_remote(alias):
+    """Fetch one server's live agent counts and write the cache. Runs detached.
+    On failure, try to reconnect (with backoff) and keep the last known counts
+    so the bar can show them as stale. See REMOTE_COUNT_SCRIPT for the
+    scoping/dedup rationale."""
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(remote_refresh_lock(alias), "a") as lock:
+            # A reconnect makes a refresh slow enough to overlap the next one.
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return
+            _refresh_remote_locked(alias)
+    except Exception:
+        pass
+
+
+def _refresh_remote_locked(alias):
+    prev = load_json(remote_state_file(alias)) or {}
+    now = time.time()
+    reason = prev.get("reason", "unreachable")
+    attempts = prev.get("connect_attempts", 0)
+    next_connect_ts = prev.get("next_connect_ts", 0)
+
+    laptop = laptop_alias() if laptop_tunnels() is not None else None   # this host is the laptop
+    payload = laptop_payload() if laptop else ""
+    counts, problem, rows = probe_remote(alias, laptop, payload)
+    if counts is None and problem is None and now >= next_connect_ts:
+        reason = try_connect(alias)
+        if reason is None:
+            counts, problem, rows = probe_remote(alias, laptop, payload)
+            reason = "unreachable"
+        if counts is None and problem is None:
+            attempts += 1
+            next_connect_ts = now + min(
+                RECONNECT_MAX_SECONDS, RECONNECT_MIN_SECONDS * 2 ** (attempts - 1))
+
+    if counts is not None:
+        ni, w, u, i, waiting = counts
+        save_json(remote_state_file(alias), {
+            "ts": now, "ok": True, "ni": ni, "w": w, "u": u, "i": i, "last_ok_ts": now,
+        })
+        if rows is not None:
+            save_json(remote_rows_file(alias), {"ts": now, "rows": rows})
+        outbox = load_json(INBOX_OUTBOX_FILE) or []
+        if laptop and (waiting or any(isinstance(i, dict) and i.get("server") == alias for i in outbox)):
+            # Requests wait there for this laptop, or copies for that server wait here: take,
+            # paste and send them (Augustin's choice 5)
+            subprocess.run(["agent-inbox", "pull", alias], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=120)
+        return
+
+    # Down: '?' rather than a misleading 0. Last known counts ride along.
+    last = {k: prev[k] for k in ("ni", "w", "u", "i") if k in prev}
+    if problem is not None:
+        # The host answers but can't count (its tmux, or its tooling): not "no agents", and
+        # nothing to reconnect.
+        save_json(remote_state_file(alias), {
+            "ts": now, "ok": False, "reason": problem[0], "detail": problem[1],
+            "last_ok_ts": prev.get("last_ok_ts"), **last,
+        })
+        return
+    save_json(remote_state_file(alias), {
+        "ts": now, "ok": False, "reason": reason, "last_ok_ts": prev.get("last_ok_ts"),
+        "connect_attempts": attempts, "next_connect_ts": next_connect_ts, **last,
+    })
+
+
+def _stale_counts(data):
+    """A down server's last known counts: dim and un-boxed, so they read as old."""
+    parts = [
+        f"#[fg={color},dim]{data[k]}"
+        for k, color in (("ni", RED), ("u", ORANGE), ("w", GREEN), ("i", GREY))
+        if data.get(k)
+    ]
+    return f" {' '.join(parts)}#[default]" if parts else ""
+
+
+def remote_summary(alias):
+    """A remote server as a dim label + count boxes (needs-input|unread|working|idle
+    → red|orange|green|grey), matching the local boxes. When down: '<alias> ?'
+    (needs you: press prefix C), '<alias> ✗' (unreachable, auto-retrying) or a gold
+    '<alias> !' (reachable, but it can't count: its tmux doesn't answer, or its tooling is
+    older), followed by the last known
+    counts, dimmed. Triggers a background refresh when
+    the cache is missing or older than the TTL."""
+    data = load_json(remote_state_file(alias))
+    # A down server is re-probed as often as the debounce allows, so a reconnect
+    # (attach hook, prefix C) shows up within seconds. Probing a dead master is a
+    # local `ssh -O check`; reconnect attempts have their own backoff.
+    ttl = REMOTE_TTL_SECONDS if data and data.get("ok") else REMOTE_REFRESH_DEBOUNCE
+    stale = (not data) or (time.time() - data.get("ts", 0)) > ttl
+    if stale:
+        spawn_remote_refresh(alias)
+    if not data:
+        return f"#[fg={RED}]{alias} ?#[default]"
+    if not data.get("ok"):
+        if data.get("reason") == "unreachable":
+            return f"#[fg={GREY}]{alias} ✗#[default]{_stale_counts(data)}"
+        if data.get("reason") in ("tmux", "tooling"):
+            return f"#[fg={ORANGE}]{alias} !#[default]{_stale_counts(data)}"
+        return f"#[fg={RED}]{alias} ?#[default]{_stale_counts(data)}"
+    return f"#[fg={GREY}]{alias}#[default] {_count_boxes(data)}"
+
+
+def _count_boxes(data):
+    """Another host's counts as boxes (needs-input|unread|working|idle); none: an idle 0."""
+    boxes = _state_boxes([
+        (data.get("ni", 0), RED),
+        (data.get("u", 0), ORANGE),
+        (data.get("w", 0), GREEN),
+        (data.get("i", 0), GREY),
+    ])
+    return boxes or f"#[fg=#1a1a1a,bg={GREY},bold] 0 #[default]"   # reachable, no agents
+
+
+def laptop_summary(alias):
+    """The laptop's box on a devserver, from what its last count call left here
+    (laptop-<alias>.json: nothing reaches the laptop from here): its counts; greyed once
+    LAPTOP_STALE_SECONDS old (asleep, or its tabs closed: ✗, dim counts); '' before it ever
+    checked in."""
+    path = CACHE_DIR / f"laptop-{alias}.json"
+    counts = (load_json(path) or {}).get("counts")
+    if not isinstance(counts, dict):
+        return ""
+    if file_age(path, time.time()) > LAPTOP_STALE_SECONDS:
+        return f"#[fg={GREY}]{alias} ✗#[default]{_stale_counts(counts)}"
+    return f"#[fg={GREY}]{alias}#[default] {_count_boxes(counts)}"
+
+
+def spawn_inbox_watch():
+    """On the laptop, while pastes are pending (inbox-pending.json), run agent-inbox watch in
+    the background, at most every INBOX_WATCH_DEBOUNCE s."""
+    pending = load_json(INBOX_PENDING_FILE)
+    if not pending:
+        return
+    now = time.time()
+    try:
+        if now - INBOX_WATCH_LOCK.stat().st_mtime < INBOX_WATCH_DEBOUNCE:
+            return
+    except OSError:
+        pass
+    try:
+        INBOX_WATCH_LOCK.write_text(str(now))
+        subprocess.Popen(["agent-inbox", "watch"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except Exception:
+        pass
+
+
+def build_server_summary():
+    """Remote servers as labeled count boxes. Local is omitted — it's already
+    shown by format_counters (the unlabeled boxes). On the laptop, only the servers
+    whose tunnel answers (their devs tab is open); on a devserver, the laptop's box
+    after the others (laptop_summary). '' when no remotes."""
+    me = local_fqdn()
+    tunnels = laptop_tunnels()
+    remotes = [a for a, h, _ in servers() if h != me
+               and (tunnels is None or (h in tunnels and local_port_answers(tunnels[h])))]
+    laptop = laptop_alias() if tunnels is None else None   # a devserver: the laptop's box last
+    boxes = [remote_summary(a) for a in remotes] + ([laptop_summary(laptop)] if laptop else [])
+    return "  ".join(b for b in boxes if b)
+
+
+# Session membership is process-based (matches agent-sessions-tui): a pane
+# counts iff its pane process has a child in MEMBER_COMMS (the engine table in
+# agent_sessions_common). State files only supply the *status* of a member pane —
+# never membership — so a stale state file for a pane that no longer runs an agent
+# can't inflate counts, and a state file under a dead tmux-server pid (resurrect)
+# can't hide one.
+def discover_member_panes():
+    """{pane_id: engine} for the panes whose pane process parents an agent (agent_panes), and
+    {pane_id: claude's own status} for its claude panes (claude_native_status)."""
+    try:
+        panes = subprocess.run(
+            ["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}"],
+            capture_output=True, text=True, check=True, timeout=2).stdout
+        ps = subprocess.run(
+            ["ps", "-eo", "pid=,ppid=,comm="],
+            capture_output=True, text=True, check=True, timeout=2).stdout
+    except Exception:
+        return {}, {}
+    pane_pid_of = dict(line.split("\t", 1) for line in panes.splitlines() if "\t" in line)
+    return agent_panes(pane_pid_of, ps), claude_native_status(pane_pid_of, ps)
+
+
+def ask_needs_input_ping(pane_id, engine, state):
+    """Start agent-notify needs-input for a pane whose dot stayed red, detached: the bar
+    never waits. agent-notify's policy decides (quiet, still red, watched, duplicate)."""
+    cmd = [os.path.join(os.path.dirname(os.path.realpath(__file__)), "agent-notify"),
+           "--runtime", engine, "--pane", pane_id, "needs-input"]
+    try:
+        p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        p.stdin.write(json.dumps({"session_id": (state or {}).get("session_id", "")}).encode())
+        p.stdin.close()
+    except OSError as e:
+        _log(f"NOTIFY {pane_id} not started: {e}")
+
+
+def log_dot_changes(agents, pane_latest, pane_to_target, unread, kinds, snoozed=frozenset()):
+    """One transition-log line (F12) per agent pane whose dot changed since the last poll,
+    with what its hook alone said; a pane no longer an agent's is "gone". A dot red for
+    NEEDS_INPUT_AFTER s asks for a needs_input ping, once per episode (F11), not while it is
+    snoozed (it asks once woken, if still red). A red dot keeps what it waits on (kinds:
+    permission or question), for prefix N."""
+    prev = {p: v if isinstance(v, dict) else {"dot": v, "since": time.time()}   # pre-F11 files
+            for p, v in (load_json(DOTS_FILE) or {}).items()}
+    dots = {}
+    now = time.time()
+    for pane_id, classification in agents.items():
+        target = pane_to_target.get(pane_id, pane_id)
+        dot = shown_status(classification, pane_id in unread)
+        engine, found = pane_latest[pane_id]
+        before = prev.get(pane_id) or {}
+        if before.get("dot") == dot:
+            entry = dict(before)
+        else:
+            entry = {"dot": dot, "since": now}
+            append_event(src="dot", pane=pane_id, target=target, engine=engine,
+                         **{"from": before.get("dot"), "to": dot},
+                         hook=hook_status(found[0]) if found else None)
+        if kinds.get(pane_id):
+            entry["kind"] = kinds[pane_id]
+        else:
+            entry.pop("kind", None)
+        if (dot == "needs_input" and not entry.get("notified") and pane_id not in snoozed
+                and now - entry["since"] >= NEEDS_INPUT_AFTER):
+            entry["notified"] = True
+            ask_needs_input_ping(pane_id, engine, found[0] if found else None)
+        dots[pane_id] = entry
+    for pane_id in sorted(prev.keys() - dots.keys()):
+        append_event(src="dot", pane=pane_id, **{"from": prev[pane_id].get("dot"), "to": "gone"})
+    if dots != prev:
+        save_json(DOTS_FILE, dots)
+
+
+def age_text(seconds):
+    seconds = int(seconds)
+    if seconds < 120:
+        return f"{seconds}s"
+    return f"{seconds // 60}m" if seconds < 7200 else f"{seconds // 3600}h"
+
+
+def skip_poll(cause):
+    """A poll that can't see tmux (under load a call times out): print the last good output
+    rather than nothing (tmux would blank the counters until the next good poll), with its
+    age in front once it's past LAST_OUTPUT_FRESH_SECONDS; log the skip."""
+    last = load_json(LAST_OUTPUT_FILE) or {}
+    age = time.time() - last.get("at", 0)
+    _log(f"SKIP poll ({cause})")
+    append_event(src="bar", event="skip", cause=cause, shown_age=round(age, 1) if last else None)
+    output = last.get("output") or ""
+    if output and age > LAST_OUTPUT_FRESH_SECONDS:
+        output = f"#[fg={GREY}]~{age_text(age)}#[default] {output}"
+    if output:
+        print(output, end="")
+
+
+def main():
+    global _active_win_for_log
+    try:
+        session_name, tmux_pid, active_window, session_group = get_tmux_info()
+    except Exception as e:
+        return skip_poll(f"tmux display-message failed: {type(e).__name__}")
+    _active_win_for_log = active_window
+
+    live_panes, pane_to_window, pane_to_target, quiet_panes, snooze_until = get_live_panes()
+    if not live_panes:
+        return skip_poll("tmux list-panes returned no pane")
+    all_windows = get_all_windows()
+
+    # Membership = live agent process; status = newest state file (idle if none).
+    # State-less member panes (a Muse before its first hook fires, or on a
+    # host without its hooks) get screen-scraped instead of defaulting to idle.
+    member_panes, native = discover_member_panes()
+    states_by_pane = newest_state_by_pane()
+    pane_latest = {}   # pane_id -> (engine, (state, mtime) or None)
+    for pane_id, engine in member_panes.items():
+        if pane_id not in live_panes or not re.match(r"^%\d+$", pane_id):
+            continue
+        pane_latest[pane_id] = (engine, states_by_pane.get(pane_id))
+
+    # 🔕 on a window only when every agent pane in it is quiet: nothing there pings (Augustin,
+    # 2026-12-01: a quiet helper beside a loud lead marked the whole window)
+    agents_by_window = {}
+    for pane_id in pane_latest:
+        agents_by_window.setdefault(pane_to_window[pane_id], []).append(pane_id)
+    quiet_windows = {wid for wid, panes in agents_by_window.items()
+                     if all(pane in quiet_panes for pane in panes)}
+    # Snoozed (agent-notify snooze) till @snooze_until: 💤 for the dot of a window whose agents
+    # all are, out of the counts; a snooze run out is ignored, and unset
+    snoozed = {pane for pane, until in snooze_until.items() if until > time.time()}
+    snooze_run_out = set(snooze_until) - snoozed
+    snoozed_windows = {wid for wid, panes in agents_by_window.items()
+                       if all(pane in snoozed for pane in panes)}
+
+    # Load previous states, unread set, and manual-unread protection (all by pane id)
+    prev_states = load_json(PREV_STATE_FILE) or {}
+    unread = unread_panes()
+    unread_loaded = set(unread)
+    protected = unread_panes(UNREAD_PROTECTED_FILE)
+    protected_loaded = set(protected)
+    new_prev_states = {}
+    unread_changed = False
+    protected_changed = False
+
+    # Classify each agent and detect transitions
+    now_ts = time.time()
+    agents = {}
+    kinds = {}
+    screens_prev = load_json(SCREENS_FILE) or {}
+    screens = {}
+    # The hook state, checked against the screen where hooks fall short, claude's own status
+    # first (pane_status); the screens classify asks for in one tmux call (a call apiece was half
+    # a poll's time on a dev server), none for a claude whose own status agrees with its hooks.
+    # This poll's screen hashes go to screens, the history the next poll (and others) read.
+    verdicts = pane_statuses({pane_id: engine for pane_id, (engine, _) in pane_latest.items()},
+                             states_by_pane, now_ts, screens_prev, native, seen=screens)
+    for pane_id, (_, found) in pane_latest.items():
+        state, mtime = found if found else (None, 0.0)
+        classification = verdicts[pane_id].status
+        if state and classification != hook_status(state):
+            claude_said = f", claude says {native[pane_id]}" if pane_id in native else ""
+            _log(f"SCREEN {pane_id} {hook_status(state)}→{classification} (state age {now_ts - mtime:.0f}s{claude_said})")
+        agents[pane_id] = classification
+        if classification == NEEDS_INPUT:
+            kinds[pane_id] = verdicts[pane_id].kind   # what it waits on (prefix N's order)
+
+        target = pane_to_target.get(pane_id, pane_id)   # what the log shows
+        new_prev_states[pane_id] = classification
+
+        # Log agent state transitions
+        prev = prev_states.get(pane_id)
+        if prev and prev != classification:
+            _log(f"STATE {target} {prev}→{classification}")
+
+        # WORKING → IDLE transition = unread
+        if prev == "working" and classification == "idle":
+            unread.add(pane_id)
+            unread_changed = True
+            _log(f"UNREAD+ {target} (working→idle transition)")
+
+    # Auto-read with dwell: only mark read after viewing for DWELL_SECONDS.
+    # Skip protected targets until user leaves the window. Nobody at the keyboard (no
+    # client, or none with recent input): the current window is not being viewed, and
+    # not left either.
+    now = time.time()
+    # pane → when first seen active; a pane gone (or a position, a file from before) dropped
+    dwell_loaded = load_json(UNREAD_DWELL_FILE) or {}
+    dwell = {pane_id: t for pane_id, t in dwell_loaded.items() if pane_id in live_panes}
+    dwell_changed = dwell != dwell_loaded
+    watching = client_at_keyboard()
+
+    for pane_id in agents:
+        target = pane_to_target.get(pane_id, pane_id)   # what the log shows
+        if pane_to_window.get(pane_id) == active_window:
+            if not watching:
+                continue
+            if pane_id in unread:
+                if pane_id in protected:
+                    # Track that user is viewing a protected mark
+                    if pane_id not in dwell:
+                        dwell[pane_id] = now
+                        dwell_changed = True
+                        _log(f"DWELL+ {target} (viewing protected, active_win={active_window})")
+                elif pane_id not in dwell:
+                    dwell[pane_id] = now
+                    dwell_changed = True
+                    _log(f"DWELL+ {target} (started, active_win={active_window})")
+                elif now - dwell[pane_id] >= DWELL_SECONDS:
+                    unread.discard(pane_id)
+                    unread_changed = True
+                    del dwell[pane_id]
+                    dwell_changed = True
+                    _log(f"UNREAD- {target} (dwell {DWELL_SECONDS}s met, auto-read)")
+        else:
+            # User left this window
+            if pane_id in dwell:
+                # Was viewing → left: clear protection (next visit will auto-read)
+                if pane_id in protected:
+                    protected.discard(pane_id)
+                    protected_changed = True
+                    _log(f"PROTECT- {target} (user left window)")
+                del dwell[pane_id]
+                dwell_changed = True
+                _log(f"DWELL- {target} (user left window)")
+
+    # Clean stale marks: only remove unread entries whose pane has been missing
+    # for multiple consecutive polls. A single miss can happen during tmux client
+    # reconnection — require STALE_MISS_THRESHOLD consecutive misses before cleanup.
+    missing_now = unread - live_panes
+    stale_misses = load_json(UNREAD_STALE_FILE) or {}
+    stale_misses_changed = False
+
+    for pane_id in list(stale_misses.keys()):
+        if pane_id not in missing_now:
+            del stale_misses[pane_id]
+            stale_misses_changed = True
+
+    confirmed_stale = set()
+    for pane_id in missing_now:
+        count = stale_misses.get(pane_id, 0) + 1
+        stale_misses[pane_id] = count
+        stale_misses_changed = True
+        if count == 1:
+            _log(f"STALE-MISS {pane_id} (miss 1/{STALE_MISS_THRESHOLD}, live_panes={len(live_panes)})")
+        if count >= STALE_MISS_THRESHOLD:
+            confirmed_stale.add(pane_id)
+
+    if confirmed_stale:
+        unread -= confirmed_stale
+        unread_changed = True
+        for pane_id in confirmed_stale:
+            stale_misses.pop(pane_id, None)
+        _log(f"UNREAD- {confirmed_stale} (pane missing for {STALE_MISS_THRESHOLD}+ polls)")
+
+    if stale_misses_changed:
+        save_json(UNREAD_STALE_FILE, stale_misses)
+
+    # Persist
+    save_json(PREV_STATE_FILE, new_prev_states)
+    if screens != screens_prev:
+        save_json(SCREENS_FILE, screens)
+    if unread_changed:
+        # Only our delta, onto a fresh read: others add markers meanwhile (N5).
+        unread = update_unread(add=unread - unread_loaded, remove=unread_loaded - unread)
+    if protected_changed:
+        # a delta under unread.lock: prefix u may have protected a pane meanwhile
+        update_unread(add=protected - protected_loaded, remove=protected_loaded - protected,
+                      path=UNREAD_PROTECTED_FILE)
+    if dwell_changed:
+        save_json(UNREAD_DWELL_FILE, dwell)
+
+    log_dot_changes(agents, pane_latest, pane_to_target, unread, kinds, snoozed)
+
+    # Build per-window display state
+    window_agents = defaultdict(list)
+    counts = defaultdict(int)
+    shown_by_pane = {}
+
+    for pane_id, classification in agents.items():
+        window_id = pane_to_window.get(pane_id)
+        if window_id is None:
+            continue
+        if pane_id in snoozed:
+            counts["snoozed"] += 1
+            shown_by_pane[pane_id] = "snoozed"   # its title mark: 💤
+            continue   # parked: no dot, in no box
+
+        shown_by_pane[pane_id] = shown_status(classification, pane_id in unread, verdicts[pane_id].background)
+        effective = SHOWN_COLOR[shown_by_pane[pane_id]]
+        if effective == "grey":
+            counts["grey"] += 1
+            continue  # idle + read = no dot
+
+        window_agents[window_id].append(effective)
+        counts[effective] += 1
+
+    # Per-window: take highest priority
+    window_states = {}
+    for wid, states in window_agents.items():
+        best = max(states, key=lambda s: PRIORITY[s])
+        window_states[wid] = best
+
+    contexts, context_pcts = transcript_contexts(pane_latest)
+    full_windows = {pane_to_window[pane] for pane, pct in context_pcts.items()
+                    if pct >= CONTEXT_MARK_PCT and pane in pane_to_window}
+    set_window_options(window_states, all_windows, contexts, pane_to_window, quiet_windows, snoozed_windows,
+                       snooze_run_out, workspace_marks(shown_by_pane, pane_to_target), full_windows)
+
+    output = format_counters(counts)   # local boxes (unlabeled)
+    save_json(LOCAL_COUNTS_FILE, counts)   # for the laptop's count call (laptop_payload)
+    spawn_inbox_watch()
+
+    summary = build_server_summary()   # remote servers as labeled boxes
+    if summary:
+        output = f"{output}  {summary}" if output else summary
+
+    save_json(LAST_OUTPUT_FILE, {"output": output, "at": time.time()})
+    if output:
+        print(output, end="")
+
+
+if __name__ == "__main__":
+    if len(sys.argv) > 2 and sys.argv[1] == "--refresh-remote":
+        refresh_remote(sys.argv[2])
+    else:
+        main()

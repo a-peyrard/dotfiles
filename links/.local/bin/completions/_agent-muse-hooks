@@ -1,0 +1,9 @@
+#compdef agent-muse-hooks
+# agent-muse-hooks — our agent-session hooks into muse's settings.json (from its --help)
+_arguments \
+    '(--apply)--dry-run[print what --apply would change; write nothing]' \
+    '(--dry-run)--apply[write settings.json, the old one kept as a backup]' \
+    '--remove[take our hooks out instead of installing them]' \
+    '--template[the hooks template]:file:_files' \
+    '--settings[muse settings file]:file:_files' \
+    '(- *)'{-h,--help}'[show the help]'

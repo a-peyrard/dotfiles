@@ -1,0 +1,5 @@
+#autoload
+# debate personas: ~/.claude/personas/<name>.md
+local -a personas
+personas=(~/.claude/personas/*.md(N:t:r))
+_describe -t personas persona personas

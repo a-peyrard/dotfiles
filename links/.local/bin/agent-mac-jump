@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+# agent-mac-jump — a tmux key's jump through the Mac: back where the last jump left, or to the
+# session of the last ping
+#
+# Usage: agent-mac-jump back [--client <tmux client>]   the jump back (prefix BSpace)
+#        agent-mac-jump ping [--client <tmux client>]   the newest ping's session (prefix Tab)
+#        agent-mac-jump -h | --help
+#
+# Asks the Mac's devbridge handler (jump-back, jump-ping); back sends from=<alias>:<pane>, the pane
+# the key leaves, the next jump back's target. It answers one JSON line: "select" with "alias" and
+# "pane" (the Mac focused the tab; the pane is selected from here: plain tmux on this host,
+# tmux-remote on another: one round trip, Augustin, 2026-12-02), or, as before, {"result":
+# "jumped" | "nothing" | "failed", "line": "…"}, after the jump: the Mac
+# remembers where the last jump left (its jump handler), and its Notification Center holds the
+# pings (jump-ping takes the newest still showing and runs its click, which removes it: again
+# goes to the next older one), so the key works the same from any host. Jumped: nothing to say, the tab in front shows it.
+# Otherwise the line goes to the client that pressed the key (tmux display-message -c), or to
+# stderr without --client. Runs on a devserver and on the Mac alike: both reach the Mac's
+# handlers on devbridge's Mac port (DEVBRIDGE_MAC_PORT, 19998: a devserver through devs's
+# tunnel, the Mac on its own listener). The Mac's tmux runs it with launchd's PATH and bash 3.2:
+# devbridge is found in ~/.bin, python3 reads the answer (no jq), devbridge's own 5 s socket
+# timeout bounds the wait (no timeout(1)).
+# Exit: 0 jumped; 1 usage, or an answer it doesn't know; 2 nothing to jump to, or the jump
+# failed; 3 the Mac has no such handler yet; 4 the Mac doesn't answer (asleep, or devs's bridge
+# is down).
+
+set -uo pipefail
+
+MAC_PORT="${DEVBRIDGE_MAC_PORT:-19998}"
+DEVBRIDGE=$(command -v devbridge || echo "$HOME/.bin/devbridge")
+TMUX_REMOTE=$(command -v tmux-remote || echo "${BASH_SOURCE[0]%/*}/tmux-remote")
+. "${BASH_SOURCE[0]%/*}/agent-trace-lib"   # jump_trace_start, jump_trace (agent-jump-trace on)
+. "${BASH_SOURCE[0]%/*}/agent-servers-lib"  # agent_servers: the registry, cached (bash 3.2 safe)
+
+usage() { sed -n '2,/^$/{/^$/d;s/^# \{0,1\}//;p}' "$0"; }
+
+# say <exit> <line> — the line to the client that pressed the key (a # is literal there), else
+# to stderr; then exit
+say() {
+    if [ -n "$client" ]; then
+        tmux display-message -c "$client" "${2//#/##}"
+    else
+        echo "agent-mac-jump: $2" >&2
+    fi
+    jump_trace agent-mac-jump end rc="$1"
+    exit "$1"
+}
+
+# this_alias — this host's name in servers.toml, empty when it has none (from agent_servers'
+# cache: asking Python was ~90 ms of the key, 2026-12-12)
+this_alias() { agent_servers --alias 2>/dev/null; }
+
+# where_from — <alias>:<pane> the key leaves (the pressing client's pane), for the Mac to record
+# as the next jump back; empty when unknown
+where_from() {
+    local pane
+    [ -n "$client" ] && [ -n "$HERE" ] || return 0
+    pane=$(tmux display-message -c "$client" -p '#{pane_id}' 2>/dev/null) || return 0
+    [ -z "$pane" ] || echo "$HERE:$pane"
+}
+
+# select_target <alias> <pane> — the Mac focused the tab and names the pane: select its window and
+# the pane, with plain tmux on this host, through tmux-remote on another
+select_target() {
+    local out rc=0
+    if [ "$1" = "$HERE" ]; then
+        out=$(tmux select-window -t "$2" \; select-pane -t "$2" 2>&1) || rc=$?
+    else
+        out=$("$TMUX_REMOTE" --server "$1" select-window -t "$2" ';' select-pane -t "$2" 2>&1) || rc=$?
+    fi
+    if [ $rc -eq 0 ]; then jump_trace agent-mac-jump end rc=0; exit 0; fi
+    case "$out" in
+        *"can't find"*) say 2 "no pane $2 on $1" ;;
+        *)              say 2 "tmux on $1 failed: ${out:-exit $rc}" ;;
+    esac
+}
+
+# bridge_python — BRIDGE_PYTHON: /usr/bin/python3 when the devbridge found says in its header that
+# it runs on python 3.9 (its annotations deferred), else empty (its shebang's python). fbpython,
+# the devservers' python3, forks a launcher and starts in ~50 ms, /usr/bin/python3 in ~20
+# (2026-12-12). Read here, no process: devbridge comes with the dotfiles, this file with
+# agent-sync, so a host may have an older devbridge for a while.
+bridge_python() {
+    local line n=0
+    BRIDGE_PYTHON=""
+    [ -x /usr/bin/python3 ] && [ -r "$DEVBRIDGE" ] || return 0
+    while [ $n -lt 40 ] && IFS= read -r line; do
+        n=$((n + 1))
+        case "$line" in "from __future__ import annotations"*) BRIDGE_PYTHON=/usr/bin/python3; return 0 ;; esac
+    done < "$DEVBRIDGE"
+}
+
+# ask <handler> [key=value]… — devbridge send to the Mac's handler: its answer in ANSWER; a failed
+# send is said and exits (devbridge exits 1 for its own failures and the handler's alike)
+ask() {
+    local rc=0 err why
+    err=$(mktemp)
+    bridge_python
+    ANSWER=$($BRIDGE_PYTHON "$DEVBRIDGE" send --port "$MAC_PORT" "$@" 2> "$err") || rc=$?
+    why=$(sed -E 's/^\[[0-9: -]+\] //' "$err" | tail -1); rm -f "$err"
+    [ $rc -eq 0 ] && return 0
+    case "$why" in
+        *"Connection refused"*|*"timed out"*|*"No response from server"*|"")
+            say 4 "the Mac doesn't answer on localhost:$MAC_PORT (asleep, or devs's bridge is down)" ;;
+        "No handler found:"*) say 3 "the Mac has no $1 handler yet" ;;
+        *) say 1 "the Mac's $1 handler failed: $why" ;;
+    esac
+}
+
+# field <name> — that field of the handler's JSON line, empty if it isn't JSON or lacks it. A
+# plain string value (no escape in it: result, alias, pane, most lines) is read here; one with an
+# escape, or any other answer, by python3 (a start was ~50 ms of the key, three a jump: 12-12).
+# A "key" can't match inside another string: its quotes would be escaped there.
+field() {
+    local plain="\"$1\"[[:space:]]*:[[:space:]]*\"([^\"\\\\]*)\"[[:space:]]*[,}]"
+    if [[ $ANSWER =~ $plain ]]; then
+        printf '%s\n' "${BASH_REMATCH[1]}"
+        return
+    fi
+    python3 -c 'import json, sys
+try:
+    print(json.loads(sys.stdin.read()).get(sys.argv[1], ""))
+except (ValueError, AttributeError):
+    pass' "$1" <<< "$ANSWER"
+}
+
+jump="" client=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        back|ping) [ -z "$jump" ] || { usage >&2; exit 1; }; jump="$1"; shift ;;
+        --client) [ $# -ge 2 ] || { usage >&2; exit 1; }; client="$2"; shift 2 ;;
+        *) usage >&2; exit 1 ;;
+    esac
+done
+[ -n "$jump" ] || { usage >&2; exit 1; }
+
+handler="jump-$jump"
+HERE=$(this_alias)
+jump_trace_start "${HERE:-unknown}" && jump_trace agent-mac-jump start jump="$jump"
+from=""
+[ "$jump" = back ] && from=$(where_from)
+jump_trace agent-mac-jump request ${from:+from="$from"}
+ask "$handler" ${from:+from="$from"} ${JUMP_TRACE:+trace="$JUMP_TRACE"}
+result=$(field result)
+jump_trace agent-mac-jump answer result="${result:-?}"
+
+case "$result" in
+    jumped)         jump_trace agent-mac-jump end rc=0; exit 0 ;;
+    select)         select_target "$(field alias)" "$(field pane)" ;;
+    nothing|failed) say 2 "$(field line)" ;;
+    *)              say 1 "the Mac's $handler handler answered: $ANSWER" ;;
+esac

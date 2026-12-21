@@ -1,0 +1,7 @@
+#compdef tmux-layout-legacy
+
+# a resurrect save (default: resurrect's last)
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--dry-run[show the old-format layouts, write nothing]' \
+    '1:resurrect save:_files -g "*.txt"'

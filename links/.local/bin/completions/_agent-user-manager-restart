@@ -1,0 +1,8 @@
+#compdef agent-user-manager-restart
+
+# --continue takes a run folder (default: the newest)
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--dry-run[run the checks, print each step, change nothing]' \
+    '--yes[no question before the restart]' \
+    '--continue[go on from the step that failed]::run folder:_files -/ -W ~/.cache/agent-sessions/user-manager-restart'

@@ -1,0 +1,499 @@
+#!/usr/bin/env bash
+# agent-mac-jump-test — agent-mac-jump: a tmux key's jump through the Mac (back where the last
+# jump left, or to the last ping's session)
+# Covers: agent-mac-jump
+#
+# Usage: agent-mac-jump-test              Run all scenarios (seconds)
+#        agent-mac-jump-test <name>...    Run those scenarios, in order
+#        agent-mac-jump-test --list       List available scenarios
+#        agent-mac-jump-test --help       This help
+#
+# Exit code = failed checks. devbridge and tmux are faked on PATH: each call is logged
+# ($T/devbridge-calls, $T/tmux-calls), devbridge answers what the scenario scripted ($T/mac.out,
+# $T/mac.err, $T/mac.rc), so nothing reaches the real Mac or a real tmux client.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+
+# fresh — a new sandbox: HOME, the fake devbridge (answering "jumped") and the fake tmux
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+    mkdir -p "$T/home" "$T/fake"
+    cat > "$T/fake/devbridge" <<EOF
+#!/bin/bash
+echo "devbridge \$*" >> "$T/devbridge-calls"
+if [ -f "$T/mac.err" ]; then cat "$T/mac.err" >&2; fi
+if [ -f "$T/mac.out" ]; then cat "$T/mac.out"; fi
+exit \$(cat "$T/mac.rc" 2>/dev/null || echo 0)
+EOF
+    # tmux: logs each call; a -p query answers the client's pane, %7; a select fails as tmux
+    # does when $T/pane-gone exists. tmux-remote: logs each call.
+    cat > "$T/fake/tmux" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$T/tmux-calls"
+case " \$* " in *" -p "*) echo "%7" ;; esac
+if [ -f "$T/pane-gone" ] && [[ "\$*" == select-window* ]]; then echo "can't find pane: %9" >&2; exit 1; fi
+exit 0
+EOF
+    cat > "$T/fake/tmux-remote" <<EOF
+#!/bin/bash
+printf '%s\n' "\$*" >> "$T/remote-calls"
+EOF
+    chmod +x "$T/fake/devbridge" "$T/fake/tmux" "$T/fake/tmux-remote"
+    mkdir -p "$T/home/.config/agent-sessions"
+    printf 'default = "here"\n[servers.here]\nhost = "%s"\n[servers.far]\nhost = "far.invalid"\n' \
+        "$(hostname -f)" > "$T/home/.config/agent-sessions/servers.toml"
+    given_mac_answers '{"result": "jumped", "line": "🏢 dev_b · oncall: window 3, pane %93"}'
+}
+
+# given_mac_answers <json> — the Mac's handler answers that line (devbridge exits 0)
+given_mac_answers() {
+    rm -f "$T/mac.err"
+    printf '%s\n' "$1" > "$T/mac.out"
+    echo 0 > "$T/mac.rc"
+}
+
+# given_devbridge_fails <stderr line> — devbridge send fails (exit 1) with that line, as it logs
+# it: "[time] <line>"
+given_devbridge_fails() {
+    rm -f "$T/mac.out"
+    printf '[2026-12-01 23:00:00] %s\n' "$1" > "$T/mac.err"
+    echo 1 > "$T/mac.rc"
+}
+
+# mac_jump <args>… — agent-mac-jump with the sandbox HOME and the fakes first on PATH, outside
+# tmux: its stdout in OUT, its stderr in ERR, its exit code in RC
+mac_jump() {
+    RC=0
+    env -u TMUX -u TMUX_PANE -u DEVBRIDGE_MAC_PORT HOME="$T/home" PATH="$T/fake:$PATH" \
+        "$BIN_DIR/agent-mac-jump" "$@" > "$T/out" 2> "$T/err" || RC=$?
+    OUT=$(cat "$T/out") ERR=$(cat "$T/err")
+}
+
+devbridge_calls() { cat "$T/devbridge-calls" 2>/dev/null || true; }
+tmux_calls() { grep -v -- ' -p ' "$T/tmux-calls" 2>/dev/null || true; }   # what it did: the queries left out
+
+# ============================================================================
+# Scenarios
+# ============================================================================
+
+scenario_back_asks_the_macs_jump_back_handler_and_is_quiet_when_it_jumped() {
+    echo "Scenario: back asks the Mac's jump-back handler on the Mac's port, with no fields; it jumped: nothing shown, exit 0"
+
+    # given
+    fresh
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "exit 0 (got $RC, err: $ERR)" '[ "$RC" -eq 0 ]'
+    check "one devbridge call, jump-back on 19998, from where the key leaves (got: $(devbridge_calls))" \
+        '[ "$(devbridge_calls)" = "devbridge send --port 19998 jump-back from=here:%7" ]'
+    check "nothing shown on the client (got: $(tmux_calls))" '! tmux_calls | grep -q display-message'
+    check "nothing on stdout or stderr" '[ -z "$OUT$ERR" ]'
+}
+
+scenario_a_select_answer_selects_the_pane_on_this_host() {
+    echo "Scenario: the Mac answers select (it focused the tab itself, one round trip): a pane of this host is selected here with plain tmux, silently, exit 0"
+
+    # given
+    fresh
+    given_mac_answers '{"result": "select", "alias": "here", "pane": "%9", "line": "🏢 here: window 2"}'
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "exit 0 (got $RC, err: $ERR)" '[ "$RC" -eq 0 ]'
+    check "its window and pane selected here (got: $(tmux_calls))" 'grep -qx "select-window -t %9 ; select-pane -t %9" "$T/tmux-calls"'
+    check "no tmux-remote" '[ ! -s "$T/remote-calls" ]'
+    check "nothing shown" '! tmux_calls | grep -q display-message'
+}
+
+scenario_a_select_answer_on_another_host_goes_through_tmux_remote() {
+    echo "Scenario: the Mac answers select with a pane of another devserver: selected there through tmux-remote"
+
+    # given
+    fresh
+    given_mac_answers '{"result": "select", "alias": "far", "pane": "%9", "line": "🏢 far: window 2"}'
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "exit 0 (got $RC, err: $ERR)" '[ "$RC" -eq 0 ]'
+    check "selected on far (got: $(cat "$T/remote-calls" 2>/dev/null))" \
+        '[ "$(cat "$T/remote-calls" 2>/dev/null)" = "--server far select-window -t %9 ; select-pane -t %9" ]'
+}
+
+scenario_a_select_whose_pane_is_gone_says_so() {
+    echo "Scenario: the pane the Mac names is gone: said on the client, exit 2"
+
+    # given
+    fresh; touch "$T/pane-gone"
+    given_mac_answers '{"result": "select", "alias": "here", "pane": "%9", "line": "🏢 here: window 2"}'
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "exit 2 (got $RC)" '[ "$RC" -eq 2 ]'
+    check "said (got: $(grep display-message "$T/tmux-calls"))" 'grep -qx "display-message -c /dev/pts/7 no pane %9 on here" "$T/tmux-calls"'
+}
+
+scenario_a_traced_jump_writes_its_steps_and_passes_its_id() {
+    echo "Scenario: tracing on (agent-jump-trace), a jump back writes its steps under one trace id (start, request, answer, end) and passes the id to the Mac (trace=); off: no line, no trace field"
+
+    # given: tracing on until an hour from now; the Mac answers select
+    fresh
+    mkdir -p "$T/home/.cache/agent-sessions"; echo $(( $(date +%s) + 3600 )) > "$T/home/.cache/agent-sessions/jump-trace-until"
+    given_mac_answers '{"result": "select", "alias": "here", "pane": "%9", "line": "🏢 here: window 2"}'
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    local log id; log=$(cat "$T/home/.cache/devbridge/jump-trace.log" 2>/dev/null || true)
+    id=$(awk 'NR == 1 { print $5 }' <<< "$log")
+    check "exit 0 (got $RC, err: $ERR)" '[ "$RC" -eq 0 ]'
+    check "its steps, in order, one id (got: $(awk "{print \$5, \$6, \$7}" <<< "$log" | paste -sd ","))" \
+        '[ "$(awk "{print \$6, \$7}" <<< "$log" | paste -sd ",")" = "agent-mac-jump start,agent-mac-jump request,agent-mac-jump answer,agent-mac-jump end" ] && [ "$(awk "{print \$5}" <<< "$log" | sort -u)" = "$id" ]'
+    check "the id is here-<epoch ms> (got: $id)" '[[ "$id" =~ ^here-[0-9]{13}$ ]]'
+    check "the answer's result and the end's rc logged" 'grep -q "answer result=select" <<< "$log" && grep -q "end rc=0" <<< "$log"'
+    check "the Mac gets the id (got: $(devbridge_calls))" '[ "$(devbridge_calls)" = "devbridge send --port 19998 jump-back from=here:%7 trace=$id" ]'
+
+    # when: tracing off
+    fresh
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "off: no trace line" '[ ! -s "$T/home/.cache/devbridge/jump-trace.log" ]'
+    check "off: no trace field (got: $(devbridge_calls))" '[ "$(devbridge_calls)" = "devbridge send --port 19998 jump-back from=here:%7" ]'
+}
+
+scenario_ping_asks_the_macs_jump_ping_handler() {
+    echo "Scenario: ping asks the Mac's jump-ping handler (the last ping's session)"
+
+    # given
+    fresh
+
+    # when
+    mac_jump ping --client /dev/pts/7
+
+    # then
+    check "exit 0 (got $RC, err: $ERR)" '[ "$RC" -eq 0 ]'
+    check "jump-ping on 19998 (got: $(devbridge_calls))" \
+        '[ "$(devbridge_calls)" = "devbridge send --port 19998 jump-ping" ]'
+}
+
+scenario_nothing_to_jump_to_shows_the_handlers_line_on_the_client() {
+    echo "Scenario: the handler has nothing to jump to: its line is shown on the client that pressed the key, exit 2"
+
+    # given
+    fresh
+    given_mac_answers '{"result": "nothing", "line": "no jump to go back to yet"}'
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "exit 2 (got $RC)" '[ "$RC" -eq 2 ]'
+    check "the line shown on that client (got: $(tmux_calls))" \
+        '[ "$(tmux_calls)" = "display-message -c /dev/pts/7 no jump to go back to yet" ]'
+    check "nothing on stdout or stderr: the client shows it" '[ -z "$OUT$ERR" ]'
+}
+
+scenario_a_failed_jump_shows_the_handlers_line() {
+    echo "Scenario: the handler's jump failed: its line (the reason) is shown, exit 2"
+
+    # given
+    fresh
+    given_mac_answers '{"result": "failed", "line": "dev_b unreachable: prefix C reopens it"}'
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "exit 2 (got $RC)" '[ "$RC" -eq 2 ]'
+    check "the reason shown (got: $(tmux_calls))" \
+        '[ "$(tmux_calls)" = "display-message -c /dev/pts/7 dev_b unreachable: prefix C reopens it" ]'
+}
+
+scenario_the_line_is_shown_as_written() {
+    echo "Scenario: a # in the handler's line is shown as written, not read as a tmux format"
+
+    # given
+    fresh
+    given_mac_answers '{"result": "nothing", "line": "tab #2 has no pane #{pane_id}"}'
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "every # doubled for display-message (got: $(tmux_calls))" \
+        '[ "$(tmux_calls)" = "display-message -c /dev/pts/7 tab ##2 has no pane ##{pane_id}" ]'
+}
+
+scenario_without_a_client_the_line_goes_to_stderr() {
+    echo "Scenario: run from a terminal (no --client), the line goes to stderr and no client is asked"
+
+    # given
+    fresh
+    given_mac_answers '{"result": "nothing", "line": "no jump to go back to yet"}'
+
+    # when
+    mac_jump back
+
+    # then
+    check "exit 2 (got $RC)" '[ "$RC" -eq 2 ]'
+    check "the line on stderr (got: $ERR)" '[ "$ERR" = "agent-mac-jump: no jump to go back to yet" ]'
+    check "no display-message (got: $(tmux_calls))" '[ -z "$(tmux_calls)" ]'
+}
+
+scenario_the_mac_unreachable_is_said_plainly() {
+    echo "Scenario: the Mac doesn't answer (asleep, or devs's bridge down): said plainly, exit 4"
+
+    local why
+    for why in "Connection refused on localhost:19998 — is devbridge server running?" \
+        "Connection timed out to localhost:19998" "No response from server"; do
+        # given
+        fresh
+        given_devbridge_fails "$why"
+
+        # when
+        mac_jump back --client /dev/pts/7
+
+        # then
+        check "$why: exit 4 (got $RC)" '[ "$RC" -eq 4 ]'
+        check "$why: said on the client (got: $(tmux_calls))" \
+            '[ "$(tmux_calls)" = "display-message -c /dev/pts/7 the Mac doesn'"'"'t answer on localhost:19998 (asleep, or devs'"'"'s bridge is down)" ]'
+    done
+}
+
+scenario_a_mac_without_the_handler_says_so() {
+    echo "Scenario: the Mac has no such handler yet (devbridge: No handler found): said so, exit 3"
+
+    # given
+    fresh
+    given_devbridge_fails "No handler found: /Users/augustin/.config/devbridge/handlers/jump-ping"
+
+    # when
+    mac_jump ping --client /dev/pts/7
+
+    # then
+    check "exit 3 (got $RC)" '[ "$RC" -eq 3 ]'
+    check "said on the client (got: $(tmux_calls))" \
+        '[ "$(tmux_calls)" = "display-message -c /dev/pts/7 the Mac has no jump-ping handler yet" ]'
+}
+
+scenario_an_unexpected_answer_is_shown_whole() {
+    echo "Scenario: a handler failing otherwise, or an answer that isn't the JSON line: shown whole, exit 1"
+
+    # given: the handler fails
+    fresh
+    given_devbridge_fails "Traceback: KeyError 'alias'"
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "a failed handler: exit 1 (got $RC)" '[ "$RC" -eq 1 ]'
+    check "a failed handler: its last words shown (got: $(tmux_calls))" \
+        '[ "$(tmux_calls)" = "display-message -c /dev/pts/7 the Mac'"'"'s jump-back handler failed: Traceback: KeyError '"'"'alias'"'"'" ]'
+
+    # given: an answer that isn't JSON
+    fresh
+    given_mac_answers 'focused'
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "not JSON: exit 1 (got $RC)" '[ "$RC" -eq 1 ]'
+    check "not JSON: shown whole (got: $(tmux_calls))" \
+        '[ "$(tmux_calls)" = "display-message -c /dev/pts/7 the Mac'"'"'s jump-back handler answered: focused" ]'
+}
+
+scenario_it_works_from_a_short_path() {
+    echo "Scenario: from a PATH without ~/.bin (tmux's run-shell on the Mac: launchd's PATH), devbridge is found in ~/.bin"
+
+    # given: devbridge only in the sandbox HOME's ~/.bin, tmux faked in a folder of its own
+    fresh
+    mkdir -p "$T/home/.bin" "$T/tmuxonly"
+    mv "$T/fake/devbridge" "$T/home/.bin/devbridge"
+    mv "$T/fake/tmux" "$T/tmuxonly/tmux"
+
+    # when
+    RC=0
+    env -i HOME="$T/home" PATH="$T/tmuxonly:/usr/bin:/bin" "$BIN_DIR/agent-mac-jump" back \
+        --client /dev/pts/7 > "$T/out" 2> "$T/err" || RC=$?
+
+    # then
+    check "exit 0 (got $RC, err: $(cat "$T/err"))" '[ "$RC" -eq 0 ]'
+    check "~/.bin/devbridge asked (got: $(devbridge_calls))" \
+        '[ "$(devbridge_calls)" = "devbridge send --port 19998 jump-back" ]'
+}
+
+scenario_the_macs_port_follows_devbridge_mac_port() {
+    echo "Scenario: DEVBRIDGE_MAC_PORT names another Mac port: asked there, and the unreachable line says it"
+
+    # given
+    fresh
+    given_devbridge_fails "Connection refused on localhost:29998 — is devbridge server running?"
+
+    # when
+    RC=0
+    env -u TMUX HOME="$T/home" PATH="$T/fake:$PATH" DEVBRIDGE_MAC_PORT=29998 \
+        "$BIN_DIR/agent-mac-jump" back --client /dev/pts/7 > "$T/out" 2> "$T/err" || RC=$?
+
+    # then
+    check "asked on 29998 (got: $(devbridge_calls))" \
+        '[ "$(devbridge_calls)" = "devbridge send --port 29998 jump-back from=here:%7" ]'
+    check "the line names 29998 (got: $(tmux_calls))" 'grep -q "localhost:29998" "$T/tmux-calls"'
+}
+
+scenario_bad_usage_exits_1() {
+    echo "Scenario: no jump, an unknown one, or --client without a value: usage, exit 1, nothing asked"
+
+    local args
+    for args in "" "forward" "back --client" "back --bogus"; do
+        # given
+        fresh
+
+        # when
+        # shellcheck disable=SC2086
+        mac_jump $args
+
+        # then
+        check "'$args': exit 1 (got $RC)" '[ "$RC" -eq 1 ]'
+        check "'$args': nothing asked (got: $(devbridge_calls))" '[ -z "$(devbridge_calls)" ]'
+    done
+
+    # when: --help
+    fresh
+    mac_jump --help
+
+    # then
+    check "--help: exit 0 and the usage" '[ "$RC" -eq 0 ] && grep -q "^Usage: agent-mac-jump back" <<< "$OUT"'
+}
+
+# python3_shim — $T/fake/python3: the real python3, each start logged to $T/python3-calls first
+python3_shim() {
+    printf '#!/bin/bash\nprintf "start %%s\\n" "${1//$'"'"'\\n'"'"'/ }" >> %q\nexec %q "$@"\n' "$T/python3-calls" "$(command -v python3)" > "$T/fake/python3"
+    chmod +x "$T/fake/python3"
+}
+python3_starts() { if [ -f "$T/python3-calls" ]; then wc -l < "$T/python3-calls"; else echo 0; fi; }
+
+scenario_a_jump_back_starts_no_python_once_this_host_s_alias_is_cached() {
+    echo "Scenario: the Mac answers select for a pane here: the first jump back asks Python for this host's alias once (then cached, as agent_servers caches it), the next starts no Python at all: the answer's plain fields are read in bash (each python3 start was ~50 ms of the key, four a jump: 2026-12-12, dev_a)"
+
+    # given
+    fresh; python3_shim
+    given_mac_answers '{"result": "select", "alias": "here", "pane": "%9", "line": "🏢 here: window 2"}'
+
+    # when
+    mac_jump back --client /dev/pts/7
+    local first; first=$(python3_starts)
+    : > "$T/python3-calls"; : > "$T/tmux-calls"
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "the first: one Python start, the alias (got $first: $(cat "$T/python3-calls" 2>/dev/null))" '[ "$first" -le 1 ]'
+    check "the next: none (got $(python3_starts): $(cat "$T/python3-calls"))" '[ "$(python3_starts)" -eq 0 ]'
+    check "it still sent where it left (got: $(devbridge_calls | tail -1))" \
+        '[ "$(devbridge_calls | tail -1)" = "devbridge send --port 19998 jump-back from=here:%7" ]'
+    check "and selected the pane here (got: $(tmux_calls))" 'grep -qx "select-window -t %9 ; select-pane -t %9" "$T/tmux-calls"'
+}
+
+scenario_an_escaped_line_is_shown_unescaped() {
+    echo "Scenario: the handler's line holds JSON escapes (a quote, a backslash, a \\u escape): shown as the text they stand for"
+
+    # given
+    fresh
+    given_mac_answers '{"result": "nothing", "line": "no \"back\" yet: C:\\ caf\u00e9"}'
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "shown decoded (got: $(tmux_calls))" \
+        '[ "$(tmux_calls)" = "display-message -c /dev/pts/7 no \"back\" yet: C:\\ café" ]'
+    check "exit 2 (got $RC)" '[ "$RC" -eq 2 ]'
+}
+
+scenario_a_traced_jump_forks_nothing_to_stamp_its_steps() {
+    echo "Scenario: tracing on, bash 5: a jump back stamps its steps with bash's own clock, starting no date, mkdir or tr (five dates and four mkdirs were ~20 ms of the key, 2026-12-12); its lines keep their format"
+
+    # given: a first jump, untraced (this host's alias cached, as after any jump); then tracing
+    # on, its log's folder there (as after the first traced jump); date, mkdir and tr logged
+    fresh
+    given_mac_answers '{"result": "select", "alias": "here", "pane": "%9", "line": "🏢 here: window 2"}'
+    mac_jump back --client /dev/pts/7
+    mkdir -p "$T/home/.cache/agent-sessions" "$T/home/.cache/devbridge"
+    echo $(( $(date +%s) + 3600 )) > "$T/home/.cache/agent-sessions/jump-trace-until"
+    local tool
+    for tool in date mkdir tr; do
+        printf '#!/bin/bash\necho %s >> %q\nexec %q "$@"\n' "$tool" "$T/forks" "$(command -v "$tool")" > "$T/fake/$tool"
+        chmod +x "$T/fake/$tool"
+    done
+    : > "$T/forks"
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    local log; log=$(cat "$T/home/.cache/devbridge/jump-trace.log" 2>/dev/null || true)
+    check "precondition: bash 5 here (got ${BASH_VERSINFO[0]})" '[ "${BASH_VERSINFO[0]}" -ge 5 ]'
+    check "exit 0, four steps logged (got $RC, $(grep -c . <<< "$log") lines)" '[ "$RC" -eq 0 ] && [ "$(grep -c . <<< "$log")" -eq 4 ]'
+    check "none of them started (got: $(sort "$T/forks" | uniq -c | tr -s " \n" " "))" '[ ! -s "$T/forks" ]'
+    check "each line: [YYYY-MM-DD HH:MM:SS] <epoch.ms> here here-<epoch ms> agent-mac-jump <step> (got: $(head -1 <<< "$log"))" \
+        '! grep -vqE "^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\] [0-9]{10}\.[0-9]{3} here here-[0-9]{13} agent-mac-jump [a-z]+" <<< "$log"'
+}
+
+# python_bridge [marker] — $T/fake/devbridge in Python, answering select for a pane here and
+# logging the interpreter that ran it to $T/bridge-python; with "marker", the header line that
+# says it runs on python 3.9 (its annotations deferred)
+python_bridge() {
+    {
+        echo '#!/usr/bin/env python3'
+        echo '"""a fake devbridge"""'
+        if [ "${1:-}" = marker ]; then echo 'from __future__ import annotations   # 3.9 too'; fi
+        printf 'import sys\nopen(%s, "a").write(sys.executable + "\\n")\n' "'$T/bridge-python'"
+        echo 'print("{\"result\": \"select\", \"alias\": \"here\", \"pane\": \"%9\"}")'
+    } > "$T/fake/devbridge"
+    chmod +x "$T/fake/devbridge"
+}
+
+scenario_devbridge_runs_on_the_system_python_when_it_says_it_can() {
+    echo "Scenario: the devbridge found says in its header it runs on python 3.9 (from __future__ import annotations): its client runs on /usr/bin/python3 (~20 ms to start, fbpython ~50 and a launcher fork: 2026-12-12); an older devbridge without it (one synced before it): its shebang's python, as before"
+
+    # given
+    if [ ! -x /usr/bin/python3 ]; then pass "no /usr/bin/python3 here: nothing to check"; return; fi
+    fresh; python_bridge marker
+
+    # when
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "exit 0, the pane selected (got $RC: $ERR)" '[ "$RC" -eq 0 ] && grep -qx "select-window -t %9 ; select-pane -t %9" "$T/tmux-calls"'
+    check "run by /usr/bin/python3 (got: $(cat "$T/bridge-python"))" \
+        '[ "$(cat "$T/bridge-python")" = "$(/usr/bin/python3 -c "import sys; print(sys.executable)")" ]'
+
+    # when: a devbridge without the line
+    fresh; python_bridge
+    mac_jump back --client /dev/pts/7
+
+    # then
+    check "exit 0 (got $RC: $ERR)" '[ "$RC" -eq 0 ]'
+    check "run by its shebang's python3 (got: $(cat "$T/bridge-python"))" \
+        '[ "$(cat "$T/bridge-python")" = "$(env python3 -c "import sys; print(sys.executable)")" ]'
+}
+
+run_suite "agent-mac-jump tests" "$@"

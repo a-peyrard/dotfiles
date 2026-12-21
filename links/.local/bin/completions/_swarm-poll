@@ -1,0 +1,9 @@
+#compdef swarm-poll
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--id[the swarm]:swarm id:_agent_swarm_ids' \
+    '--interval[poll every N seconds]:seconds:' \
+    '--timeout[max wait, 0 = forever]:seconds:' \
+    '--any[exit on the first file]' \
+    '*:file:_files'

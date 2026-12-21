@@ -1,0 +1,4 @@
+#compdef tmux-status-share
+
+# status-right's commands, each a shell command line run once a tick for every client
+_arguments '(- *)'{-h,--help}'[show the help]' '*:command:_command_names -e'

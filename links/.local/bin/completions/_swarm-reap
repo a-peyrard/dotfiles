@@ -1,0 +1,6 @@
+#compdef swarm-reap
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--kill[terminate them (default: list)]' \
+    '--comms[process names treated as agents]:comma-separated names:'

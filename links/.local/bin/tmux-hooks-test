@@ -1,0 +1,280 @@
+#!/bin/bash
+# tmux-hooks-test — scenario tests for the hooks and terminal features in ~/.tmux.conf
+#
+# Usage: tmux-hooks-test              Run all scenarios
+#        tmux-hooks-test <name>       Run a specific scenario
+#        tmux-hooks-test --list       List available scenarios
+#
+# The hook lines are read from ~/.tmux.conf (TMUX_CONF overrides) and applied
+# to a private tmux server (`tmux -L`, no config), never to yours. Paths under
+# /tmp that a hook deletes are rewritten into a temp dir first: private pane
+# ids (%1, %2, ...) collide with your real panes', so the real files are never
+# touched. The resurrect hooks run on a server started like tmux.service's
+# (systemd's PATH, a sandbox HOME whose agent-freeze / agent-thaw are stubs).
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux tmux-hooks-test
+
+CONF="${TMUX_CONF:-$HOME/.tmux.conf}"
+T="$(mktemp -d)"
+# The prefix keys: an inner server holds the conf's binding (its HOME the sandbox's), a client
+# attached to it runs in the private server's pane and takes the keys (agent-copy-test's way)
+INNER_SOCK="tmux-hooks-test-inner-$$"
+inner() { env HOME="$T/home" "$REAL_TMUX" -L "$INNER_SOCK" -f /dev/null "$@"; }
+suite_teardown() { inner kill-server 2>/dev/null || true; rm -rf "$T"; }
+
+# fresh_server — a new private server with one session "t" whose first pane
+# (focused) runs until killed; sets FOCUSED to its pane id.
+FOCUSED=""
+fresh_server() {
+    private_tmux_reset
+    tmux new-session -d -s t -x 120 -y 30 'sleep 600'
+    FOCUSED=$(tmux list-panes -t t -F '#{pane_id}')
+}
+
+# apply_nvc_hooks — every set-hook line of the conf that touches the nvc pairing
+# files, with /tmp/nvc-me- rewritten to $T/nvc-me-.
+apply_nvc_hooks() {
+    { grep -E '^[[:space:]]*set-hook .*nvc-me-' "$CONF" || true; } | sed "s|/tmp/nvc-me-|$T/nvc-me-|g" > "$T/hooks.conf"
+    tmux source-file "$T/hooks.conf"
+}
+
+pairing() { echo "$T/nvc-me-$1"; }
+
+# ============================================================================
+# Scenarios
+# ============================================================================
+
+scenario_pane_exit_removes_its_pairing() {
+    echo "Scenario: a pane whose process exits loses its nvc pairing file, the focused pane keeps its own"
+
+    # given: the conf's hooks, a focused pane and a background pane that exits in 1 s
+    fresh_server
+    apply_nvc_hooks
+    local exiting
+    exiting=$(tmux split-window -d -t t -P -F '#{pane_id}' 'sleep 1')
+    touch "$(pairing "$FOCUSED")" "$(pairing "$exiting")"
+
+    # when
+    wait_for "! tmux list-panes -a -F '#{pane_id}' | grep -qx '$exiting'" 20 || true
+
+    # then
+    check "the conf has a pane-exited hook for the pairing files" '[ -s "$T/hooks.conf" ] && grep -q "pane-exited" "$T/hooks.conf"'
+    check "exited pane's pairing file removed" 'wait_for "[ ! -e $(pairing "$exiting") ]" 10'
+    check "focused pane's pairing file kept" '[ -e "$(pairing "$FOCUSED")" ]'
+}
+
+scenario_kill_pane_spares_other_pairings() {
+    echo "Scenario: kill-pane never deletes another pane's pairing file (the old after-kill-pane bug)"
+
+    # given
+    fresh_server
+    apply_nvc_hooks
+    local victim
+    victim=$(tmux split-window -d -t t -P -F '#{pane_id}' 'sleep 600')
+    touch "$(pairing "$FOCUSED")"
+
+    # when
+    tmux kill-pane -t "$victim"
+    sleep 1
+
+    # then
+    check "focused pane's pairing file kept" '[ -e "$(pairing "$FOCUSED")" ]'
+}
+
+# The PATH of the server tmux.service starts at boot: systemd's, no ~/.local/bin.
+SYSTEMD_PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+DEADLETTERS="$T/home/.cache/agent-sessions/hooks-deadletter.log"
+
+# boot_server <rc> — a private server started like tmux.service's: a bare environment with
+# systemd's PATH, HOME=$T/home. There agent-freeze and agent-thaw are stubs that log their run
+# to $T/ran and exit <rc>; agent-hooks-lib is the real one. The conf's resurrect hooks are set.
+boot_server() {
+    private_tmux_reset
+    rm -rf "$T/home" "$T/ran"
+    mkdir -p "$T/home/.local/bin"
+    local tool
+    for tool in agent-freeze agent-thaw; do
+        printf '#!/bin/bash\necho %s >> %q\nexit %s\n' "$tool" "$T/ran" "$1" > "$T/home/.local/bin/$tool"
+        chmod +x "$T/home/.local/bin/$tool"
+    done
+    ln -s "$BIN_DIR/agent-hooks-lib" "$T/home/.local/bin/agent-hooks-lib"
+
+    env -i HOME="$T/home" PATH="$SYSTEMD_PATH" "$TEST_TMUX_BIN/tmux" new-session -d -s t 'sleep 600'
+    { grep -E '^[[:space:]]*set (-g )?@resurrect-hook-' "$CONF" || true; } > "$T/resurrect.conf"
+    tmux source-file "$T/resurrect.conf"
+}
+
+# run_hook <kind> — what resurrect's execute_hook does at the end of a save or restore: eval the
+# option's value in a bash the server runs (with the server's environment).
+run_hook() {
+    printf '#!/bin/bash\neval "$(%q show -gqv @resurrect-hook-%s)"\n' "$REAL_TMUX" "$1" > "$T/hook-$1"
+    tmux run-shell "bash $T/hook-$1"
+}
+
+scenario_resurrect_hooks_run_our_tools_under_systemds_path() {
+    echo "Scenario: on a server with systemd's PATH (tmux.service at boot), the save hook runs agent-freeze and the restore hook agent-thaw"
+
+    # given
+    boot_server 0
+
+    # when
+    run_hook post-save-all
+    run_hook post-restore-all
+
+    # then
+    check "the conf sets both resurrect hooks" '[ "$(grep -c @resurrect-hook-post- "$T/resurrect.conf")" -eq 2 ]'
+    check "the save hook ran agent-freeze" 'grep -qx agent-freeze "$T/ran"'
+    check "the restore hook ran agent-thaw" 'grep -qx agent-thaw "$T/ran"'
+    check "no dead letter" '[ ! -s "$DEADLETTERS" ]'
+}
+
+scenario_it_should_restore_the_tower_and_long_running_scripts_after_a_reboot() {
+    echo "Scenario: resurrect's own matcher, given the conf's @resurrect-processes, restarts agent-tower (uv run --script …/agent-tower) and the test daemon (python3 …/test-daemon.py) in their panes, besides its defaults (nvim), and not a plain shell (restore, 2026-12-06: after a dev server's reboot both came back as bare zsh)"
+
+    local helpers="$HOME/.tmux/plugins/tmux-resurrect/scripts"
+    if [ ! -f "$helpers/process_restore_helpers.sh" ]; then echo "  - not checked: no tmux-resurrect here"; return 0; fi
+    # given: a server with the conf's process list
+    tmux kill-server 2>/dev/null || true
+    tmux new-session -d -s r
+    { grep -E '^[[:space:]]*set (-g )?@resurrect-processes' "$CONF" || true; } > "$T/processes.conf"
+    tmux source-file "$T/processes.conf"
+
+    # when: resurrect's matcher asks about each saved command
+    on_list() {
+        bash -c '. "$1/helpers.sh"; . "$1/variables.sh"; . "$1/process_restore_helpers.sh"; _process_on_the_restore_list "$2"' _ "$helpers" "$1"
+    }
+
+    # then
+    check "the conf sets @resurrect-processes" '[ -s "$T/processes.conf" ]'
+    check "agent-tower is restored" 'on_list "uv run --script $HOME/.local/bin/agent-tower"'
+    restore_cmd() {
+        bash -c '. "$1/helpers.sh"; . "$1/variables.sh"; . "$1/process_restore_helpers.sh"; _get_inline_strategy "$2"' _ "$helpers" "$1"
+    }
+    check "by name: a uv path with a # (zsh's extendedglob: \"no matches found\", a dev server 12-13) restores as agent-tower (got: $(restore_cmd "/opt/tools/uv#252/bin/uv run --quiet --script $HOME/work/agent-tower/agent-tower"))" \
+        '[ "$(restore_cmd "/opt/tools/uv#252/bin/uv run --quiet --script $HOME/work/agent-tower/agent-tower")" = agent-tower ]'
+    check "the test daemon is restored" 'on_list "python3 $HOME/test-daemon-trial/test-daemon.py"'
+    check "nvim still is (resurrect's defaults kept)" 'on_list "nvim card.md"'
+    check "a plain shell isn't" '! on_list "zsh"'
+    tmux kill-server 2>/dev/null || true
+}
+
+scenario_resurrect_hook_failure_is_dead_lettered() {
+    echo "Scenario: agent-freeze or agent-thaw failing in a resurrect hook leaves a dead letter with its exit code"
+
+    # given
+    boot_server 3
+
+    # when
+    run_hook post-save-all
+    run_hook post-restore-all
+
+    # then
+    check "both tools ran" '[ "$(wc -l < "$T/ran")" -eq 2 ]'
+    check "a dead letter for the save hook" 'grep -qP "^\S+\t[^\t]+\tpost-save-all\t-\tagent-freeze exited 3\t" "$DEADLETTERS"'
+    check "a dead letter for the restore hook" 'grep -qP "^\S+\t[^\t]+\tpost-restore-all\t-\tagent-thaw exited 3\t" "$DEADLETTERS"'
+}
+
+scenario_resurrect_hook_missing_tool_is_dead_lettered() {
+    echo "Scenario: a resurrect hook whose tool is gone leaves a dead letter (exit 127), not silence"
+
+    # given
+    boot_server 0
+    rm "$T/home/.local/bin/agent-freeze"
+
+    # when
+    run_hook post-save-all
+
+    # then
+    check "a dead letter naming agent-freeze, exit 127" 'grep -qP "\tpost-save-all\t-\tagent-freeze exited 127\t" "$DEADLETTERS"'
+}
+
+scenario_terminal_features_keep_hyperlinks_across_a_reload() {
+    echo "Scenario: the conf's terminal-features lines pass OSC 8 hyperlinks to Ghostty (cmd+shift+click on sl ssl's diff numbers and commit ids), and a second run, as a reload does, keeps them once (the 2026-10-28 live trial was wiped by the conf's reset)"
+
+    # given: the conf's terminal-features lines
+    fresh_server
+    { grep -E '^[[:space:]]*set .*terminal-features' "$CONF" || true; } > "$T/features.conf"
+
+    # when: applied twice
+    tmux source-file "$T/features.conf"
+    tmux source-file "$T/features.conf"
+
+    # then
+    local features; features=$(tmux show -s terminal-features)
+    check "hyperlinks for xterm clients, once (got: $features)" '[ "$(grep -c "xterm\*:hyperlinks" <<< "$features")" -eq 1 ]'
+    check "RGB still there" 'grep -q "xterm\*:RGB" <<< "$features"'
+}
+
+scenario_popups_draw_on_the_terminal_s_background() {
+    echo "Scenario: popups (prefix f/g's hints, prefix y's menu, prefix C) draw on the terminal's own background, as tmux 3.7's did: tmux 3.8 made the popup's default theme greys (bg=themedarkgrey), light grey in his terminal (a dev server after its 12-13 reboot onto 3.8a, 12-14). Runs ~/opt/tmux's tmux where this host has one (3.8a on one dev server), else the private server's"
+
+    # given: a server of the newest tmux here (its own socket, no config), the conf's popup lines
+    local bin="$REAL_TMUX" sock="tmux-hooks-test-popup-$$"
+    if [ -x "$HOME/opt/tmux/bin/tmux" ]; then bin="$HOME/opt/tmux/bin/tmux"; fi
+    { grep -E '^[[:space:]]*set .*popup(-border)?-style' "$CONF" || true; } > "$T/popup.conf"
+    env -u TMUX "$bin" -L "$sock" -f /dev/null new-session -d -s p 'sleep 600'
+
+    # when
+    env -u TMUX "$bin" -L "$sock" source-file "$T/popup.conf"
+
+    # then
+    local version style border
+    version=$(env -u TMUX "$bin" -L "$sock" display-message -p '#{version}')
+    style=$(env -u TMUX "$bin" -L "$sock" show -gv popup-style)
+    border=$(env -u TMUX "$bin" -L "$sock" show -gv popup-border-style)
+    env -u TMUX "$bin" -L "$sock" kill-server 2>/dev/null || true
+    check "tmux $version: the popup's style is the terminal's (got: $style)" '[ "$style" = default ]'
+    check "tmux $version: its border's too (got: $border)" '[ "$border" = default ]'
+}
+
+# press_prefix_key <key> — the conf's line binding <key> applied on the inner server, its
+# agent-mac-jump a stub logging its arguments ($T/mac-jump.log), a client attached to it; then
+# C-b <key> typed into that client. Sets KEY_LINES (the conf's lines for <key>) and CLIENT.
+KEY_LINES="" CLIENT=""
+press_prefix_key() {
+    inner kill-server 2>/dev/null || true
+    private_tmux_reset
+    mkdir -p "$T/home/.local/bin"; rm -f "$T/mac-jump.log"
+    printf '#!/bin/sh\necho "$*" >> %q\n' "$T/mac-jump.log" > "$T/home/.local/bin/agent-mac-jump"
+    chmod +x "$T/home/.local/bin/agent-mac-jump"
+    { grep -E "^[[:space:]]*bind(-key)?[[:space:]]+$1[[:space:]]" "$CONF" || true; } > "$T/keys.conf"
+    KEY_LINES=$(grep -c . "$T/keys.conf" || true)
+    inner new-session -d -s in -x 80 -y 20 'sleep 600'
+    inner source-file "$T/keys.conf"
+    tmux new-session -d -s out -x 80 -y 24 \
+        "env -u TMUX TERM=xterm-256color $REAL_TMUX -L $INNER_SOCK -f /dev/null attach -t in"
+    wait_for "inner list-clients | grep -q ." 50 0.1
+    CLIENT=$(inner list-clients -F '#{client_name}')
+    tmux send-keys -t out C-b "$1"
+    wait_for "[ -s $T/mac-jump.log ]" 50 0.1 || true
+}
+
+scenario_prefix_backspace_jumps_back_through_the_mac() {
+    echo "Scenario: prefix BSpace runs agent-mac-jump back for the client that pressed it (the jump back: the Mac's jump-back handler; Augustin's pick, 2026-12-01)"
+
+    # given / when: the conf's BSpace line, C-b BSpace pressed
+    press_prefix_key BSpace
+
+    # then
+    check "the conf binds BSpace once" '[ "$KEY_LINES" -eq 1 ]'
+    check "agent-mac-jump back ran for that client, $CLIENT (got: $(cat "$T/mac-jump.log" 2>/dev/null))" \
+        '[ "$(cat "$T/mac-jump.log" 2>/dev/null)" = "back --client $CLIENT" ]'
+}
+
+scenario_prefix_tab_jumps_to_the_last_ping() {
+    echo "Scenario: prefix Tab runs agent-mac-jump ping for the client that pressed it (the newest ping still showing: the Mac's jump-ping handler; Augustin, 2026-12-01: a key instead of the mouse)"
+
+    # given / when: the conf's Tab line, C-b Tab pressed
+    press_prefix_key Tab
+
+    # then
+    check "the conf binds Tab once" '[ "$KEY_LINES" -eq 1 ]'
+    check "agent-mac-jump ping ran for that client, $CLIENT (got: $(cat "$T/mac-jump.log" 2>/dev/null))" \
+        '[ "$(cat "$T/mac-jump.log" 2>/dev/null)" = "ping --client $CLIENT" ]'
+}
+
+run_suite "tmux hooks tests" "$@"

@@ -6,78 +6,154 @@
 #   nvc --highlight-function <file>:<line>      Highlight function block
 #   nvc --highlight <file>:<line>               Highlight any block (for, if, import...)
 #   nvc --highlight-lines <file>:<s>-<e>[,...]  Highlight line ranges
-#   nvc --diff <file>                           Show proposed changes (stdin) as diff
+#   nvc --diff <file>                           Show proposed changes (stdin) in a view-only diff tab
 #   nvc --clear                                 Clear all highlights
-#   nvc --close-diff                            Close diff view
-#   nvc [--full-screen] review [--light] [--amend|--since-publish] [D12345|hash|.]
-#                                        --light: gutter highlights instead of diffview
+#   nvc --close-diff                            Close the diff tab
+#   nvc [--full-screen] review [--light [--focus <path>[:<line>]]] [--amend|--since-publish] [D12345|hash|.]
+#                                        --light: gutter highlights instead of diffview; with a rev it
+#                                          closes the repo's other buffers (not modified ones, not other tabs')
 #                                        --amend: show only changes from last amend (vs predecessor)
-#                                        --since-publish: show changes since last jf submit (vs published version)
+#                                        --since-publish: show changes since the last publish (vs published version)
+#   nvc review --light X..[Y]             Every commit after X up to Y, which must be the
+#                                         checked-out commit (its default): never a checkout
+#   nvc review --close                    End the light review: back to the buffers before it
 #   nvc sessions                                  List all nvim sessions across tmux windows
 #   nvc clean                                     Remove stale session/socket files
 #   nvc restart                                   Restart nvim preserving buffers/state
 #   nvc kill                                     Force-kill hung nvim + clean socket
 #   nvc cmd '<Esc>:SomeCommand<CR>'             Send raw keys to nvim
 #   nvc expr '<vimscript-expr>'                 Evaluate expression, return result
-#   nvc errors                                  Get recent errors (noice-aware)
+#   nvc errors                                  Startup (Snacks) + noice errors and :messages
 #   nvc messages                                Get raw :messages output
-#   nvc send [--no-submit] [--file <path>]       Send prompt to Claude Code pane
+#   nvc send [--no-submit] [--pane <id>] [--file <path>]
+#                                               Send prompt (stdin or --file) to the paired
+#                                               Claude pane (only nvim starts one if none)
 #   nvc diff-review <file>                      Interactive diff review (stdin = proposed)
 #   nvc diagnostics [file]                      Get LSP diagnostics from nvim
 #   nvc buffers                                 List open buffers with metadata
+#   nvc pair [--nvim <pane|session>]            Pair this pane with this window's nvim that has
+#                                               no Claude pane (pairing files lost, pane replaced);
+#                                               an agent pane's first call does it by itself
 #   nvc debug set-breakpoints <file:line> ...   Set DAP breakpoints at locations
 #   nvc debug attach                            Start DAP from /tmp/fdb-dap.json
 #   nvc debug clear-breakpoints                 Clear all breakpoints
+#   nvc notes [D12345|clear|remove <id>]        Read/manage notes (needs a running nvim)
+#   nvc quit                                    Close nvim + clean session
+#
+# Commands run in nvim Lua (--remote-expr) and report failures directly (stderr, non-zero
+# exit), except cmd, debug attach, restart and quit: check `nvc errors` after those.
+#
+# Files open and highlight in the tab's editing window, never in a popup (a floating window such
+# as <leader>cc's prompt): the popup keeps its buffer and the focus (claude/window.lua).
+#
+# -h/--help after any subcommand prints its usage and does nothing; an argument a subcommand
+# doesn't take prints its usage on stderr and exits 2, before anything runs.
+#
+# Opening or highlighting a file from another repo moves nvim's tab to that repo's root (a
+# tab-local cwd, claude/cwd.lua), so the explorer and pickers work in the repo shown.
 #
 # Multiple highlight flags can be chained:
 #   nvc --highlight-function f.py:43 --highlight-lines f.py:99-114,160-171
 #
-# All commands auto-spawn nvim in a tmux pane if none is running.
+# Most commands auto-spawn nvim in a tmux pane if none is running (notes, diagnostics,
+# buffers, expr need a running one).
 #
 #   --full-screen    Run nvim in the current pane (no split). For use in
 #                    dedicated tmux windows (devbridge handlers, standalone review).
+#
+#   NVC_TMPDIR       Directory of the session files (pairing, sockets, notes, temp files);
+#                    default /tmp. For tests: nvc-test sets it per run.
 
 set -euo pipefail
 
-if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    echo "Usage: nvc <file>:<line>                         Open file at line"
-    echo "       nvc --highlight-function <file>:<line>    Highlight function block"
-    echo "       nvc --highlight <file>:<line>             Highlight any block"
-    echo "       nvc --highlight-lines <file>:<s>-<e>      Highlight line ranges"
-    echo "       nvc --diff <file>                         Show proposed changes (stdin)"
-    echo "       nvc --clear                               Clear all highlights"
-    echo "       nvc --close-diff                          Close diff view"
-    echo "       nvc review [--light] [--amend|--since-publish] [D12345|hash|.]"
-    echo "                                                 Review diff/commit/rev"
-    echo "       nvc send [--no-submit] [--file <path>]    Send prompt to Claude pane"
-    echo "       nvc diff-review <file>                    Interactive diff review (stdin)"
-    echo "       nvc diagnostics [file]                    Get LSP diagnostics"
-    echo "       nvc buffers                               List open buffers"
-    echo "       nvc notes [clear|remove <id>]             Read/manage review notes"
-    echo "       nvc sessions                              List all nvim sessions"
-    echo "       nvc clean                                 Remove stale session files"
-    echo "       nvc restart                               Restart nvim (preserve state)"
-    echo "       nvc quit                                  Close nvim + clean session"
-    echo "       nvc kill                                  Force-kill hung nvim"
-    echo "       nvc debug set-breakpoints <file:line> ... Set DAP breakpoints"
-    echo "       nvc debug attach                          Start DAP session"
-    echo "       nvc debug clear-breakpoints               Clear all breakpoints"
-    echo "       nvc cmd '<keys>'                          Send raw keys to nvim"
-    echo "       nvc expr '<expr>'                         Eval vimscript expression"
-    echo "       nvc errors                                Get errors (noice-aware)"
-    echo "       nvc messages                              Get raw :messages"
-    echo "       nvc test [name|--list]                    Run integration tests"
-    echo ""
-    echo "Multiple highlight flags can be chained. All commands auto-spawn nvim."
-    echo "Options: --full-screen  Run nvim in current pane (no split)"
-    exit 0
-fi
+help_text() {
+    cat <<'EOF'
+Usage: nvc <file>:<line>                         Open file at line
+       nvc --highlight-function <file>:<line>    Highlight function block
+       nvc --highlight <file>:<line>             Highlight any block
+       nvc --highlight-lines <file>:<s>-<e>      Highlight line ranges
+       nvc --diff <file>                         Proposed changes (stdin) in a diff tab
+       nvc --clear                               Clear all highlights
+       nvc --close-diff                          Close the diff tab
+       nvc review [--light [--focus <path>[:<line>]]] [--amend|--since-publish] [D12345|hash|.]
+                                                 Review diff/commit/rev
+                                                 (--light <rev>: gutter signs, closes the
+                                                 repo's buffers the rev doesn't change)
+       nvc review --light X..[Y]                 Every commit after X up to Y, which must be
+                                                 the checked-out commit (its default)
+       nvc review --close                        End the light review: back to the buffers
+                                                 open before it, the cwd restored
+       nvc send [--no-submit] [--pane <id>] [--file <path>]
+                                                 Send prompt (stdin/--file) to Claude pane
+       nvc diff-review <file>                    Interactive diff review (stdin)
+       nvc diagnostics [file]                    Get LSP diagnostics
+       nvc buffers                               List open buffers
+       nvc notes [D12345|clear|remove <id>]      Read/manage notes (needs nvim)
+       nvc pair [--nvim <pane|session>]          Pair with this window's nvim that has no
+                                                 Claude pane (pairing files lost; an agent
+                                                 pane's first call does it by itself)
+       nvc sessions                              List all nvim sessions
+       nvc clean                                 Remove stale session files
+       nvc restart                               Restart nvim (preserve state)
+       nvc quit                                  Close nvim + clean session
+       nvc kill                                  Force-kill hung nvim
+       nvc debug set-breakpoints <file:line> ... Set DAP breakpoints
+       nvc debug attach                          Start DAP session
+       nvc debug clear-breakpoints               Clear all breakpoints
+       nvc cmd '<keys>'                          Send raw keys to nvim
+       nvc expr '<expr>'                         Eval vimscript expression
+       nvc errors                                Startup + noice errors, :messages
+       nvc messages                              Get raw :messages
+       nvc test [name...|--list]                 Run integration tests (nvc-test)
+
+Multiple highlight flags can be chained. Most commands auto-spawn nvim
+(notes, diagnostics, buffers, expr need a running one). Failures are reported directly
+(stderr, non-zero exit), except for cmd, debug attach, restart and quit: check
+'nvc errors' after those. Files never open in a popup (it keeps the focus).
+Opening or highlighting a file from another repo moves nvim's tab to that repo's
+root (tab-local cwd).
+Options: --full-screen  Run nvim in current pane (no split)
+Env:     NVC_TMPDIR     Where session files live (default /tmp; nvc-test sets it per run)
+         NVC_REVIEW_TIMEOUT  Seconds nvc waits for a review (default 180; other calls: 20)
+EOF
+}
+
+# usage_of <subcommand> — its entries in the help, "Usage: " first; all of the help for a word the
+# help doesn't list (a file, a flag)
+usage_of() {
+    local name="$1" lines
+    [ "$name" = close ] && name=quit
+    lines=$(help_text | awk -v name="$name" '
+        { sub(/^Usage: /, "       ") }
+        $1 == "nvc" { keep = ($2 == name) }
+        !/^ / { keep = 0 }
+        keep')
+    if [ -z "$lines" ]; then help_text; else sed '1s/^       /Usage: /' <<< "$lines"; fi
+}
+
+# usage_error <subcommand> [<argument>] — an argument the subcommand doesn't take (or a missing
+# one): name it, print the subcommand's usage, exit 2, before anything runs
+usage_error() {
+    [ -z "${2:-}" ] || echo "nvc${1:+ $1}: unknown argument '$2'" >&2
+    usage_of "$1" >&2
+    exit 2
+}
+
+# no_args <subcommand> [<arguments>...] — for a subcommand that takes none
+no_args() {
+    [ $# -le 1 ] || usage_error "$1" "$2"
+}
 
 FULL_SCREEN=false
 if [[ "${1:-}" == "--full-screen" ]]; then
     FULL_SCREEN=true
     shift
 fi
+
+# -h/--help anywhere: the subcommand's usage (all of it without one), and nothing done
+for arg in "$@"; do
+    case "$arg" in -h|--help) usage_of "${1:-}"; exit 0 ;; esac
+done
 
 # ============================================================================
 # Debug logging — set NVC_DEBUG=1 to enable
@@ -96,10 +172,10 @@ nvc_log "--- nvc ${1:-} (TMUX_PANE=${TMUX_PANE:-none}, NVC_SESSION_ID=${NVC_SESS
 # ============================================================================
 # UUID-based session pairing
 #
-# Each Claude-nvim pair shares a UUID. Three files per pair:
-#   /tmp/nvim-claude-$USER-$UUID.sock  — nvim socket (Claude → nvim)
-#   /tmp/nvc-claude-$UUID              — Claude's pane ID (nvim → Claude)
-#   /tmp/nvc-me-$PANE                  — UUID lookup (pane → UUID)
+# Each Claude-nvim pair shares a UUID. Three files per pair, in $NVC_TMP:
+#   nvim-claude-$USER-$UUID.sock  — nvim socket (Claude → nvim)
+#   nvc-claude-$UUID              — Claude's pane ID (nvim → Claude)
+#   nvc-me-$PANE                  — UUID lookup (pane → UUID)
 #
 # Resolution:
 #   Claude → nvim: $TMUX_PANE → nvc-me file → UUID → socket
@@ -110,16 +186,20 @@ generate_session_id() {
     head -c4 /dev/urandom | xxd -p
 }
 
+# Session files live in $NVC_TMPDIR (nvc-test runs isolate them there), else /tmp. nvim gets it
+# from spawn_nvim (tmux panes get tmux's environment, not ours); same rule in claude/paths.lua.
+NVC_TMP="${NVC_TMPDIR:-/tmp}"
+
 # Resolve session UUID from env var or lookup file
 SESSION_ID="${NVC_SESSION_ID:-}"
-if [ -z "$SESSION_ID" ] && [ -f "/tmp/nvc-me-${TMUX_PANE:-}" ]; then
-    SESSION_ID=$(cat "/tmp/nvc-me-${TMUX_PANE}")
+if [ -z "$SESSION_ID" ] && [ -f "${NVC_TMP}/nvc-me-${TMUX_PANE:-}" ]; then
+    SESSION_ID=$(cat "${NVC_TMP}/nvc-me-${TMUX_PANE}")
     nvc_log "resolved UUID from nvc-me file: ${SESSION_ID}"
 fi
 
 # Derive socket from session ID (empty if no session yet)
 if [ -n "$SESSION_ID" ]; then
-    SOCK="/tmp/nvim-claude-${USER}-${SESSION_ID}.sock"
+    SOCK="${NVC_TMP}/nvim-claude-${USER}-${SESSION_ID}.sock"
     nvc_log "socket: ${SOCK} (exists=$([ -S "$SOCK" ] && echo yes || echo no))"
 else
     SOCK=""
@@ -130,17 +210,151 @@ fi
 # Low-level helpers
 # ============================================================================
 
+# Before spawning an nvim for this pane: give it a session (UUID + socket) if it has none, and
+# write the pairing files
+prepare_session() {
+    if [ -z "$SESSION_ID" ]; then
+        SESSION_ID=$(generate_session_id)
+        SOCK="${NVC_TMP}/nvim-claude-${USER}-${SESSION_ID}.sock"
+    fi
+    echo "$SESSION_ID" > "${NVC_TMP}/nvc-me-${TMUX_PANE}"
+    echo "${TMUX_PANE}" > "${NVC_TMP}/nvc-claude-${SESSION_ID}"
+}
+
 spawn_nvim() {
-    local cmd="NVC_SESSION_ID=${SESSION_ID} $1"
+    local cmd="NVC_SESSION_ID=${SESSION_ID} NVC_TMPDIR=$(printf %q "$NVC_TMP") $1"
     if $FULL_SCREEN; then
         exec bash -c "$cmd"
     else
-        tmux split-window -t "${TMUX_PANE}" -h -l 50% "$cmd"
+        # -d: the calling pane keeps the focus (an agent opening its TODO card while Augustin is
+        # elsewhere left him typing into it when he came back); nvc review takes it on purpose
+        tmux split-window -d -t "${TMUX_PANE}" -h -l 50% "$cmd"
     fi
 }
 
-socket_alive() {
-    [ -n "$SOCK" ] && [ -S "$SOCK" ] && nvim --server "$SOCK" --remote-expr "1" >/dev/null 2>&1
+# nvim_rpc <args> — nvim --server "$SOCK" <args>, within NVC_RPC_TIMEOUT seconds: an nvim that
+# doesn't answer (busy in a loop, hung) fails the call with a message instead of hanging nvc.
+# --foreground: in timeout's own process group, a client run from a terminal is stopped
+# (SIGTTOU) when it touches the tty.
+NVC_RPC_TIMEOUT="${NVC_RPC_TIMEOUT:-20}"
+nvim_rpc() {
+    local rc=0
+    timeout --foreground -k 2 "$NVC_RPC_TIMEOUT" nvim --server "$SOCK" "$@" || rc=$?
+    if [ $rc -eq 124 ] || [ $rc -eq 137 ]; then
+        local hung="nvc: nvim ($SOCK) didn't answer within ${NVC_RPC_TIMEOUT}s: busy or hung (nvc kill stops it)"
+        echo "${NVC_RPC_TIMEOUT_MESSAGE:-$hung}" >&2
+    fi
+    return $rc
+}
+
+# socket_state — alive (it answers), hung (its socket is there, no answer in 2 s) or dead
+socket_state() {
+    if [ -z "$SOCK" ] || [ ! -S "$SOCK" ]; then echo dead; return; fi
+    local rc=0
+    timeout --foreground -k 1 2 nvim --server "$SOCK" --remote-expr "1" >/dev/null 2>&1 || rc=$?
+    case $rc in 0) echo alive ;; 124|137) echo hung ;; *) echo dead ;; esac
+}
+socket_alive() { [ "$(socket_state)" = alive ]; }
+# nvim_up — for commands that need the paired nvim: true if it answers; a hung one exits 3
+nvim_up() {
+    case "$(socket_state)" in alive) return 0 ;; hung) no_answer_exit ;; *) return 1 ;; esac
+}
+
+# no_answer_exit — a hung nvim keeps its socket: never remove it or spawn a second one
+no_answer_exit() {
+    echo "nvc: nvim ($SOCK) didn't answer within 2s: busy or hung (nvc kill stops it)" >&2
+    exit 3
+}
+
+# `tmux display-message -t <dead pane>` exits 0 (and prints nothing), so list the panes instead
+pane_alive() {
+    grep -qxF -- "$1" <<< "$(tmux list-panes -a -F '#{pane_id}' 2>/dev/null)"
+}
+
+# all_nvims — "<session> <pane>" for each nvim answering on one of our sockets: its pane is the
+# nvim's own $TMUX_PANE, so it's found even when every pairing file is gone
+all_nvims() {
+    local sock pane sid
+    for sock in "$NVC_TMP/nvim-claude-$USER-"*.sock; do
+        [ -S "$sock" ] || continue
+        pane=$(timeout --foreground -k 1 2 nvim --server "$sock" --remote-expr '$TMUX_PANE' 2>/dev/null) || continue
+        [ -n "$pane" ] || continue
+        sid=${sock##*/nvim-claude-"$USER"-}
+        echo "${sid%.sock} $pane"
+    done
+}
+
+# claude_pane_of <session> — its live Claude pane: the session's file names the pane, and the
+# pane's file names the session back; nothing when there's none
+claude_pane_of() {
+    local pane
+    pane=$(cat "$NVC_TMP/nvc-claude-$1" 2>/dev/null) || return 0
+    if pane_alive "$pane" && [ "$(cat "$NVC_TMP/nvc-me-$pane" 2>/dev/null)" = "$1" ]; then
+        echo "$pane"
+    fi
+}
+
+# window_orphans — "<session> <pane>" for each nvim of this pane's window without a Claude pane
+window_orphans() {
+    local window_panes sid pane
+    window_panes=$(tmux list-panes -t "$TMUX_PANE" -F '#{pane_id} #{pane_current_command}' 2>/dev/null)
+    grep -q ' nvim$' <<< "$window_panes" || return 0
+    while read -r sid pane; do
+        [ -n "$sid" ] || continue
+        # As text: a pane value holding a regex character printed grep errors and hid the nvim
+        awk -v p="$pane" '$1 == p { found = 1 } END { exit !found }' <<< "$window_panes" || continue
+        [ -n "$(claude_pane_of "$sid")" ] || echo "$sid $pane"
+    done <<< "$(all_nvims)"
+}
+
+# pair_with <session> <nvim pane> — pair this pane with that nvim: write both pairing files, and
+# the nvim's own (init.lua writes it at start), which nvc sessions lists pairs from
+pair_with() {
+    echo "$1" > "${NVC_TMP}/nvc-me-${TMUX_PANE}"
+    echo "${TMUX_PANE}" > "${NVC_TMP}/nvc-claude-$1"
+    [ -f "${NVC_TMP}/nvc-me-$2" ] || echo "$1" > "${NVC_TMP}/nvc-me-$2"
+}
+
+# window_agent_panes — the panes of this pane's window that run an agent, one per line: the
+# agent tooling's rule (agent-hooks-lib's agent_pane_engine: the pane's process parents claude,
+# codex or muse); none without agent-hooks-lib
+window_agent_panes() {
+    . "${BASH_SOURCE[0]%/*}/agent-hooks-lib" 2>/dev/null || return 0
+    local pane
+    for pane in $(tmux list-panes -t "$TMUX_PANE" -F '#{pane_id}' 2>/dev/null); do
+        case "$(agent_pane_engine "$pane")" in ""|unknown) ;; *) echo "$pane" ;; esac
+    done
+}
+
+# pair_again_or_refuse — for a pane with no nvim of its own, when its window holds nvims without a
+# Claude pane (pairing files lost: /clear, a restore, /tmp's cleanup; Claude pane replaced): an
+# agent pane, the window's only one, pairs again with the only such nvim, and says so; else say
+# to run nvc pair instead of starting a second nvim (exit 1). A shell pane never takes an nvim
+# over. Returns 1 when the window has no such nvim.
+pair_again_or_refuse() {
+    local orphans panes
+    orphans=$(window_orphans)
+    [ -n "$orphans" ] || return 1
+    if [ "$(grep -c . <<< "$orphans")" = 1 ] && [ "$(window_agent_panes)" = "$TMUX_PANE" ]; then
+        SESSION_ID=${orphans%% *}; SOCK="${NVC_TMP}/nvim-claude-${USER}-${SESSION_ID}.sock"
+        pair_with "$SESSION_ID" "${orphans##* }"
+        echo "nvc: re-paired with nvim ${orphans##* } (session $SESSION_ID): this pane's pairing was lost" >&2
+        return 0
+    fi
+    panes=$(awk '{print $2}' <<< "$orphans" | paste -sd, -)
+    echo "nvc: this pane isn't paired, and this window's nvim ($panes) has no Claude pane: run 'nvc pair' to use it" >&2
+    exit 1
+}
+
+# Quote a string as a vimscript '...' literal (single quotes doubled).
+vq() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
+
+# Evaluate an expression in nvim and print the result as a line (--remote-expr prints
+# no trailing newline). Lua errors go to stderr and fail the command (exit 2).
+remote_expr() {
+    local out
+    out=$(nvim_rpc --remote-expr "$1") || return
+    printf '%s\n' "$out"
 }
 
 wait_for_socket() {
@@ -155,17 +369,17 @@ wait_for_socket() {
 
 # Resolve Claude's pane ID from session
 resolve_claude_pane() {
-    if [ -n "$SESSION_ID" ] && [ -f "/tmp/nvc-claude-${SESSION_ID}" ]; then
+    if [ -n "$SESSION_ID" ] && [ -f "${NVC_TMP}/nvc-claude-${SESSION_ID}" ]; then
         local pane
-        pane=$(cat "/tmp/nvc-claude-${SESSION_ID}")
+        pane=$(cat "${NVC_TMP}/nvc-claude-${SESSION_ID}")
         nvc_log "resolve_claude: file says pane=${pane}"
-        if tmux display-message -t "$pane" -p '#{pane_id}' >/dev/null 2>&1; then
+        if pane_alive "$pane"; then
             nvc_log "resolve_claude: pane ${pane} alive"
             echo "$pane"
             return 0
         fi
         nvc_log "resolve_claude: pane ${pane} dead — cleaning"
-        rm -f "/tmp/nvc-claude-${SESSION_ID}"
+        rm -f "${NVC_TMP}/nvc-claude-${SESSION_ID}"
     fi
     nvc_log "resolve_claude: no valid Claude pane"
     return 1
@@ -176,14 +390,15 @@ bootstrap_claude() {
     # Ensure we have a session ID
     if [ -z "$SESSION_ID" ]; then
         SESSION_ID=$(generate_session_id)
-        SOCK="/tmp/nvim-claude-${USER}-${SESSION_ID}.sock"
-        echo "$SESSION_ID" > "/tmp/nvc-me-${TMUX_PANE}"
+        SOCK="${NVC_TMP}/nvim-claude-${USER}-${SESSION_ID}.sock"
+        echo "$SESSION_ID" > "${NVC_TMP}/nvc-me-${TMUX_PANE}"
         nvc_log "bootstrap: generated new session ${SESSION_ID}"
     fi
 
     # Capture the exact new pane ID — no ambiguity with existing Claude panes
     local claude_pane
-    claude_pane=$(tmux split-window -t "${TMUX_PANE}" -h -l 50% -P -F '#{pane_id}' 'claude')
+    claude_pane=$(tmux split-window -t "${TMUX_PANE}" -h -l 50% -P -F '#{pane_id}' \
+        "NVC_TMPDIR=$(printf %q "$NVC_TMP") claude")
     nvc_log "bootstrap: spawned Claude in pane ${claude_pane}"
 
     # Wait for Claude to be ready
@@ -192,8 +407,8 @@ bootstrap_claude() {
         local cmd
         cmd=$(tmux display-message -t "$claude_pane" -p '#{pane_current_command}' 2>/dev/null || true)
         if [[ "$cmd" == *claude* || "$cmd" == *node* ]]; then
-            echo "$SESSION_ID" > "/tmp/nvc-me-${claude_pane}"
-            echo "$claude_pane" > "/tmp/nvc-claude-${SESSION_ID}"
+            echo "$SESSION_ID" > "${NVC_TMP}/nvc-me-${claude_pane}"
+            echo "$claude_pane" > "${NVC_TMP}/nvc-claude-${SESSION_ID}"
             nvc_log "bootstrap: paired ${claude_pane} with session ${SESSION_ID}"
             echo "$claude_pane"
             return 0
@@ -207,21 +422,14 @@ bootstrap_claude() {
 }
 
 ensure_nvim_running() {
-    # Already connected? Done.
-    if socket_alive; then return 0; fi
+    # Already connected? Done. There but not answering: say so, keep it. Its pairing lost: pair
+    # again.
+    if nvim_up || pair_again_or_refuse; then return 0; fi
 
     # Stale socket — clean up
     [ -n "$SOCK" ] && [ -e "$SOCK" ] && rm -f "$SOCK"
 
-    # Generate session if none exists
-    if [ -z "$SESSION_ID" ]; then
-        SESSION_ID=$(generate_session_id)
-        SOCK="/tmp/nvim-claude-${USER}-${SESSION_ID}.sock"
-    fi
-
-    # Write pairing files
-    echo "$SESSION_ID" > "/tmp/nvc-me-${TMUX_PANE}"
-    echo "${TMUX_PANE}" > "/tmp/nvc-claude-${SESSION_ID}"
+    prepare_session
 
     # Spawn fresh nvim
     spawn_nvim "nvim --listen $SOCK"
@@ -237,26 +445,63 @@ ensure_nvim_running() {
 # ============================================================================
 
 case "${1:-}" in
+    pair)
+        # Pair this pane with an nvim that has no Claude pane (its pairing files lost, its
+        # Claude pane replaced): the one given (--nvim <pane|session>), else this window's one
+        shift
+        target=""
+        if [ "${1:-}" = "--nvim" ]; then
+            target="${2:-}"
+            [ -n "$target" ] || { echo "error: --nvim needs an nvim pane or session id" >&2; exit 1; }
+            shift 2
+        fi
+        no_args pair "$@"
+        if nvim_up; then
+            [ -z "$target" ] || { echo "error: this pane is already paired (session $SESSION_ID)" >&2; exit 1; }
+            echo "ok: already paired (session $SESSION_ID)"
+            exit 0
+        fi
+
+        if [ -n "$target" ]; then
+            match=$(all_nvims | awk -v t="$target" '$1 == t || $2 == t' | head -1)
+            [ -n "$match" ] || { echo "error: no running nvim with pane or session $target" >&2; exit 1; }
+            owner=$(claude_pane_of "${match%% *}")
+            [ -z "$owner" ] || { echo "error: nvim ${match##* } is paired with Claude pane $owner" >&2; exit 1; }
+        else
+            orphans=$(window_orphans)
+            case $(grep -c . <<< "$orphans" || true) in
+                0) echo "error: no nvim in this window without a Claude pane (another one: nvc pair --nvim <pane|session>)" >&2; exit 1 ;;
+                1) match="$orphans" ;;
+                *) echo "error: several nvims in this window have no Claude pane ($(awk '{print $2}' <<< "$orphans" | paste -sd, -)): nvc pair --nvim <pane>" >&2; exit 1 ;;
+            esac
+        fi
+
+        sid=${match%% *}; nvim_pane=${match##* }
+        pair_with "$sid" "$nvim_pane"
+        echo "ok: paired with nvim $nvim_pane (session $sid)"
+        exit 0
+        ;;
     sessions)
         # List all nvim sessions across tmux windows
+        no_args "$@"
         printf "  %-28s %-8s %-8s %-10s %-10s %-28s %s\n" "Window" "Nvim" "Claude" "Socket" "Status" "Session" "Buffer"
         printf "  %-28s %-8s %-8s %-10s %-10s %-28s %s\n" "------" "----" "------" "------" "------" "-------" "------"
 
         # Collect unique session IDs from nvc-me files
         declare -A seen_sessions
-        for f in /tmp/nvc-me-*; do
+        for f in "$NVC_TMP"/nvc-me-*; do
             [ -f "$f" ] || continue
             sid=$(cat "$f" 2>/dev/null)
             [ -z "$sid" ] && continue
             [ -n "${seen_sessions[$sid]:-}" ] && continue
             seen_sessions[$sid]=1
 
-            sock="/tmp/nvim-claude-${USER}-${sid}.sock"
-            claude_pane=$(cat "/tmp/nvc-claude-${sid}" 2>/dev/null || echo "")
+            sock="${NVC_TMP}/nvim-claude-${USER}-${sid}.sock"
+            claude_pane=$(cat "${NVC_TMP}/nvc-claude-${sid}" 2>/dev/null || echo "")
 
             # Find the nvim pane (search nvc-me files for this session)
             nvim_pane=""
-            for mf in /tmp/nvc-me-*; do
+            for mf in "$NVC_TMP"/nvc-me-*; do
                 mp=$(basename "$mf" | sed 's/nvc-me-//')
                 ms=$(cat "$mf" 2>/dev/null)
                 if [ "$ms" = "$sid" ]; then
@@ -282,7 +527,7 @@ case "${1:-}" in
 
             # Get Claude session name from window name
             claude_name="—"
-            if [ -n "$claude_pane" ]; then
+            if [ -n "$claude_pane" ] && pane_alive "$claude_pane"; then
                 claude_name=$(tmux display-message -t "$claude_pane" -p '#{window_name}' 2>/dev/null || echo "—")
             fi
 
@@ -293,20 +538,20 @@ case "${1:-}" in
         ;;
     clean)
         # Remove stale session files for dead nvim/panes
+        no_args "$@"
         cleaned=0
-        for f in /tmp/nvc-me-*; do
+        for f in "$NVC_TMP"/nvc-me-*; do
             [ -f "$f" ] || continue
             pane=$(basename "$f" | sed 's/nvc-me-//')
-            # Check if pane still exists in tmux
-            if ! tmux display-message -t "$pane" -p '' >/dev/null 2>&1; then
+            if ! pane_alive "$pane"; then
                 rm -f "$f"
                 cleaned=$((cleaned + 1))
             fi
         done
-        for f in /tmp/nvc-claude-*; do
+        for f in "$NVC_TMP"/nvc-claude-*; do
             [ -f "$f" ] || continue
             sid=$(basename "$f" | sed 's/nvc-claude-//')
-            sock="/tmp/nvim-claude-${USER}-${sid}.sock"
+            sock="${NVC_TMP}/nvim-claude-${USER}-${sid}.sock"
             # If socket is gone or dead, clean up
             if [ ! -S "$sock" ] || ! timeout 2 nvim --server "$sock" --remote-expr "1" >/dev/null 2>&1; then
                 rm -f "$f" "$sock" 2>/dev/null
@@ -314,7 +559,7 @@ case "${1:-}" in
             fi
         done
         # Clean stale session vim/lua files
-        for f in /tmp/nvim-claude-session-*.vim /tmp/nvim-claude-highlight.lua /tmp/nvim-claude-light-review.lua; do
+        for f in "$NVC_TMP"/nvim-claude-session-*.vim; do
             [ -f "$f" ] && rm -f "$f" && cleaned=$((cleaned + 1))
         done
         echo "Cleaned $cleaned stale files"
@@ -334,82 +579,43 @@ case "${1:-}" in
                     echo "Usage: nvc debug set-breakpoints <file:line> [<file:line> ...]" >&2
                     exit 1
                 fi
-
+                for arg in "$@"; do [[ "$arg" != -* ]] || usage_error debug "$arg"; done
                 ensure_nvim_running
-
-                # Build Lua snippet to set breakpoints
-                LUA_LINES="local bps = require('dap.breakpoints')"
-                FIRST_FILE=""
-                FIRST_LINE=""
-                BP_IDX=0
-                for arg in "$@"; do
-                    FILE="${arg%:*}"
-                    LINE="${arg##*:}"
-                    # Resolve to absolute path
-                    [[ "$FILE" != /* ]] && FILE="$(pwd)/$FILE"
-                    if [ ! -f "$FILE" ]; then
-                        echo "Warning: file not found: $FILE" >&2
-                        continue
-                    fi
-                    LUA_LINES="${LUA_LINES}
-local b${BP_IDX} = vim.fn.bufnr('${FILE}', true)
-vim.fn.bufload(b${BP_IDX})
-bps.set({}, b${BP_IDX}, ${LINE})"
-                    BP_IDX=$((BP_IDX + 1))
-                    if [ -z "$FIRST_FILE" ]; then
-                        FIRST_FILE="$FILE"
-                        FIRST_LINE="$LINE"
-                    fi
-                done
-
-                # Navigate to first breakpoint
-                if [ -n "$FIRST_FILE" ]; then
-                    LUA_LINES="${LUA_LINES}
-vim.cmd('edit ${FIRST_FILE}')
-vim.api.nvim_win_set_cursor(0, {${FIRST_LINE}, 0})
-vim.cmd('normal! zz')"
-                fi
-
-                LUA_LINES="${LUA_LINES}
-vim.notify('Set $# tour breakpoint(s)', vim.log.levels.INFO)"
-
-                echo "$LUA_LINES" > /tmp/nvim-claude-debug.lua
-                nvim --server "$SOCK" --remote-send "<Esc>:luafile /tmp/nvim-claude-debug.lua<CR>"
-                echo "Set $# breakpoint(s)" >&2
+                LOCS=""
+                for arg in "$@"; do LOCS="${LOCS:+$LOCS, }$(vq "$arg")"; done
+                remote_expr "v:lua.FdbDap.set_breakpoints($(vq "$PWD"), [${LOCS}])" >&2
                 ;;
 
             attach)
                 # Trigger DAP attach from /tmp/fdb-dap.json
+                no_args debug "$@"
                 ensure_nvim_running
-                nvim --server "$SOCK" --remote-send "<Esc>:lua vim.schedule(function() if _G.FdbDap and _G.FdbDap.debug_from_file then _G.FdbDap.debug_from_file() else vim.notify('FdbDap not loaded', vim.log.levels.ERROR) end end)<CR>"
+                nvim_rpc --remote-send "<Esc>:lua vim.schedule(function() if _G.FdbDap and _G.FdbDap.debug_from_file then _G.FdbDap.debug_from_file() else vim.notify('FdbDap not loaded', vim.log.levels.ERROR) end end)<CR>"
                 echo "DAP attach triggered" >&2
                 ;;
 
             clear-breakpoints)
                 # Clear all breakpoints
+                no_args debug "$@"
                 ensure_nvim_running
-                nvim --server "$SOCK" --remote-send "<Esc>:lua require('dap.breakpoints').clear(); vim.notify('All breakpoints cleared')<CR>"
-                echo "Cleared all breakpoints" >&2
+                remote_expr "v:lua.FdbDap.clear_breakpoints()" >&2
                 ;;
 
             *)
-                echo "Usage: nvc debug <set-breakpoints|attach|clear-breakpoints>" >&2
-                echo "  set-breakpoints <file:line> ...  Set breakpoints at locations" >&2
-                echo "  attach                           Start DAP from /tmp/fdb-dap.json" >&2
-                echo "  clear-breakpoints                Clear all breakpoints" >&2
-                exit 1
+                usage_error debug "$subcmd"
                 ;;
         esac
         exit 0
         ;;
     quit|close)
         # Close the nvim instance and clean up session
-        if socket_alive; then
-            nvim --server "$SOCK" --remote-send '<C-\><C-n>:lua pcall(function() require("dap").terminate() end); vim.cmd("qa!")<CR>'
+        no_args "$@"
+        if nvim_up; then
+            nvim_rpc --remote-send '<C-\><C-n>:lua pcall(function() require("dap").terminate() end); vim.cmd("qa!")<CR>'
             # Clean up session files
             if [ -n "$SESSION_ID" ]; then
                 sleep 0.3
-                rm -f "$SOCK" "/tmp/nvc-claude-${SESSION_ID}" "/tmp/nvc-me-${TMUX_PANE}"
+                rm -f "$SOCK" "${NVC_TMP}/nvc-claude-${SESSION_ID}" "${NVC_TMP}/nvc-me-${TMUX_PANE}"
             fi
             echo "Nvim closed"
         else
@@ -420,18 +626,19 @@ vim.notify('Set $# tour breakpoint(s)', vim.log.levels.INFO)"
     restart)
         # Restart nvim preserving open buffers and cursor positions.
         # Saves session → quits → respawns with same socket + UUID.
-        VIM_SESSION="/tmp/nvim-claude-session-${SESSION_ID:-default}.vim"
-        if ! socket_alive; then
+        no_args "$@"
+        VIM_SESSION="${NVC_TMP}/nvim-claude-session-${SESSION_ID:-default}.vim"
+        if ! nvim_up; then
             echo "No nvim running — use nvc to open one" >&2
             exit 1
         fi
 
-        NVIM_CWD=$(nvim --server "$SOCK" --remote-expr 'getcwd()' 2>/dev/null || pwd)
+        NVIM_CWD=$(nvim_rpc --remote-expr 'getcwd()' 2>/dev/null || pwd)
 
         # Save session and quit
-        nvim --server "$SOCK" --remote-send "<Esc>:mksession! ${VIM_SESSION}<CR>"
+        nvim_rpc --remote-send "<Esc>:mksession! ${VIM_SESSION}<CR>"
         sleep 0.3
-        nvim --server "$SOCK" --remote-send '<C-\><C-n>:lua pcall(function() require("dap").terminate() end); vim.cmd("qa!")<CR>'
+        nvim_rpc --remote-send '<C-\><C-n>:lua pcall(function() require("dap").terminate() end); vim.cmd("qa!")<CR>'
         sleep 1
         [ -e "$SOCK" ] && rm -f "$SOCK"
 
@@ -448,17 +655,32 @@ vim.notify('Set $# tour breakpoint(s)', vim.log.levels.INFO)"
     kill)
         # Force-kill — kill nvim process, clean up session files and socket.
         # ONLY use when explicitly requested by the user. Never call automatically.
+        # SIGTERM, then SIGKILL for what's still there after 3 s: an nvim busy in a loop
+        # doesn't stop on SIGTERM (finding 16). Its TUI and its --embed server both match.
+        no_args "$@"
         if [ -n "$SOCK" ]; then
-            NVIM_PID=$(pgrep -f "nvim.*--listen.*${SOCK}" 2>/dev/null || true)
-            if [ -n "$NVIM_PID" ]; then
-                kill "$NVIM_PID" 2>/dev/null || true
-                echo "Killed nvim (PID $NVIM_PID)" >&2
+            NVIM_PIDS=$(pgrep -f "nvim.*--listen.*${SOCK}" 2>/dev/null | tr '\n' ' ' || true)
+            if [ -n "${NVIM_PIDS// /}" ]; then
+                # shellcheck disable=SC2086
+                kill $NVIM_PIDS 2>/dev/null || true
+                for _ in $(seq 30); do
+                    left=""; for pid in $NVIM_PIDS; do kill -0 "$pid" 2>/dev/null && left+=" $pid"; done
+                    [ -z "$left" ] && break
+                    sleep 0.1
+                done
+                if [ -n "$left" ]; then
+                    # shellcheck disable=SC2086
+                    kill -KILL $left 2>/dev/null || true
+                    echo "Killed nvim (PID ${NVIM_PIDS% }): SIGTERM didn't stop${left}, SIGKILL did" >&2
+                else
+                    echo "Killed nvim (PID ${NVIM_PIDS% })" >&2
+                fi
             fi
             rm -f "$SOCK"
             echo "Removed socket" >&2
         fi
         if [ -n "$SESSION_ID" ]; then
-            rm -f "/tmp/nvc-claude-${SESSION_ID}" "/tmp/nvc-me-${TMUX_PANE}"
+            rm -f "${NVC_TMP}/nvc-claude-${SESSION_ID}" "${NVC_TMP}/nvc-me-${TMUX_PANE}"
             echo "Cleaned session ${SESSION_ID}" >&2
         fi
         if [ -z "$SESSION_ID" ] && [ -z "$SOCK" ]; then
@@ -471,294 +693,140 @@ vim.notify('Set $# tour breakpoint(s)', vim.log.levels.INFO)"
         # Usage: nvc notes              — read all notes (auto-detect scope)
         #        nvc notes [D12345]     — read notes for a specific diff
         #        nvc notes clear        — clear all notes
-        #        nvc notes remove <file>:<line> — remove a specific note
+        #        nvc notes remove <id>  — remove a specific note
         shift
         SUBCMD="${1:-}"
+        [ "$SUBCMD" = remove ] && takes=2 || takes=1
+        [ $# -le $takes ] || usage_error notes "${@:takes+1:1}"
+        [[ "$SUBCMD" != -* ]] || usage_error notes "$SUBCMD"
 
-        # Handle subcommands first
+        if ! nvim_up && ! pair_again_or_refuse; then
+            echo "No nvim instance running" >&2
+            echo "(notes files: ${NVC_TMP}/nvc-review-*.md, ${NVC_TMP}/nvc-notes-*.md)" >&2
+            exit 1
+        fi
+
         if [ "$SUBCMD" = "clear" ]; then
-            if socket_alive; then
-                nvim --server "$SOCK" --remote-send '<Esc>:lua _G.Notes.clear()<CR>'
-                echo "Notes cleared" >&2
-            else
-                echo "No nvim instance running" >&2
-            fi
+            remote_expr "v:lua.Notes.clear()" >/dev/null
+            echo "Notes cleared" >&2
             exit 0
         fi
 
         if [ "$SUBCMD" = "remove" ]; then
-            shift
-            NOTE_ID="${1:-}"
-            if [ -z "$NOTE_ID" ]; then
-                echo "Usage: nvc notes remove <id>" >&2
+            NOTE_ID="${2:-}"
+            if [[ ! "$NOTE_ID" =~ ^[0-9]+$ ]]; then
+                echo "Usage: nvc notes remove <id>  (id: a number, as in '## [<id>]')" >&2
                 exit 1
             fi
-            if socket_alive; then
-                nvim --server "$SOCK" --remote-send "<Esc>:lua _G.Notes.remove(${NOTE_ID})<CR>"
-                echo "Removed note ${NOTE_ID}" >&2
-            else
-                echo "No nvim instance running" >&2
+            if [ "$(remote_expr "v:lua.Notes.remove(${NOTE_ID})")" != true ]; then
+                echo "Error: no note with id ${NOTE_ID}" >&2
+                exit 1
             fi
+            echo "Removed note ${NOTE_ID}" >&2
             exit 0
         fi
 
-        DIFF_ID="$SUBCMD"
-        if [ -z "$DIFF_ID" ]; then
-            # Try to get from nvim's review context
-            if socket_alive; then
-                DIFF_ID=$(nvim --server "$SOCK" --remote-expr 'get(g:, "review_diff_id", "")' 2>/dev/null || true)
-            fi
-            # Fall back to current commit in the current repo
-            if [ -z "$DIFF_ID" ]; then
-                DIFF_ID=$(sl log --rev . --template '{phabdiff}' 2>/dev/null || git log -1 --format='%H' 2>/dev/null || echo "")
-            fi
-        fi
-
-        # Try review notes first (diff-based)
-        if [ -n "$DIFF_ID" ]; then
-            NOTES_FILE="/tmp/nvc-review-${DIFF_ID}.md"
-            if [ -f "$NOTES_FILE" ] && [ -s "$NOTES_FILE" ]; then
-                cat "$NOTES_FILE"
-                exit 0
-            fi
-        fi
-
-        # Fall back to cwd-based code notes (use nvim's cwd, not shell's)
-        if socket_alive; then
-            NVIM_CWD=$(nvim --server "$SOCK" --remote-expr 'getcwd()' 2>/dev/null || pwd)
-        else
-            NVIM_CWD=$(pwd)
-        fi
-        CWD_KEY=$(echo "$NVIM_CWD" | sed 's|/|_|g; s|^_||')
-        NOTES_FILE="/tmp/nvc-notes-${CWD_KEY}.md"
-        if [ -f "$NOTES_FILE" ] && [ -s "$NOTES_FILE" ]; then
-            cat "$NOTES_FILE"
-        else
-            echo "No notes found"
-        fi
+        # Read: scope resolution (id > review > commit > cwd) lives in Notes.read
+        remote_expr "v:lua.Notes.read($(vq "$SUBCMD"))"
         exit 0
         ;;
     cmd)
         # Send raw keys to nvim
+        [ $# -eq 2 ] || usage_error cmd "${3:-}"
         ensure_nvim_running
-        nvim --server "$SOCK" --remote-send "$2"
+        nvim_rpc --remote-send "$2"
         exit 0
         ;;
     expr)
         # Evaluate expression
-        ensure_nvim_running
-        nvim --server "$SOCK" --remote-expr "$2"
+        [ $# -eq 2 ] || usage_error expr "${3:-}"
+        # A query: it never starts an nvim (a read-only probe opened 4 nvim panes, 2026-12-14)
+        if ! nvim_up && ! pair_again_or_refuse; then
+            echo "No nvim instance running" >&2
+            exit 1
+        fi
+        nvim_rpc --remote-expr "$2"
         exit 0
         ;;
     messages)
         # Get raw :messages
+        no_args "$@"
         ensure_nvim_running
-        nvim --server "$SOCK" --remote-expr 'execute("messages")'
+        nvim_rpc --remote-expr 'execute("messages")'
         exit 0
         ;;
     errors)
-        # Extract errors from noice.nvim notifications
+        # Startup (Snacks) + noice errors and :messages — see claude/errors.lua
+        no_args "$@"
         ensure_nvim_running
-        nvim --server "$SOCK" --remote-send ':lua local f=io.open("/tmp/nvim-cmd-errors.txt","w"); local ok,mgr=pcall(require,"noice.message.manager"); if ok then for _,m in ipairs(mgr.get({error=true},{history=true,sort=true})) do f:write(m:content().."\n") end; for _,m in ipairs(mgr.get({warning=true},{history=true,sort=true})) do f:write(m:content().."\n") end end; f:write(vim.fn.execute("messages")); f:write("\nv:errmsg=" .. vim.v.errmsg); f:close()<CR>'
-        sleep 0.5
-        cat /tmp/nvim-cmd-errors.txt
+        remote_expr "v:lua.require'claude.errors'.collect()"
         exit 0
         ;;
     review)
-        # Review a diff, commit, or rev
+        # Review a diff, commit, or rev — thin forwarder to claude/review.lua
         # nvc review [--light] [--amend] [--since-publish] [rev]
-        #   --light: gutter highlights (signify) instead of full diffview
+        #   --light: gutter highlights (signify) instead of full diffview; with a rev, the repo's
+        #     buffers the rev doesn't change are closed (claude/review.lua close_other_buffers)
         #   --amend: show only changes from the last amend (diff current vs predecessor)
-        #   --since-publish: show changes since last jf submit (diff current vs published version)
-        #   rev: D12345, hash, or . (defaults to . for --light, picker for heavy)
+        #   --since-publish: show changes since the last publish (diff current vs published version)
+        #   rev: D12345, hash, or . (defaults to . for --light, picker for heavy); with --light
+        #     also X..[Y]: every commit after X up to Y, the checked-out commit (claude/review.lua)
+        #   --focus <path>[:<line>]: with --light, end on that file (repo-relative or absolute)
+        #   --close: end the light review: back to the buffers, current buffer and cwd before it
         shift
         LIGHT_MODE=false
         AMEND_MODE=false
         SINCE_PUBLISH=false
+        CLOSE=false
         DIFF_ID=""
-        for arg in "$@"; do
-            case "$arg" in
+        FOCUS=""
+        while [ $# -gt 0 ]; do
+            case "$1" in
                 --light) LIGHT_MODE=true ;;
                 --amend) AMEND_MODE=true ;;
                 --since-publish) SINCE_PUBLISH=true ;;
-                *) DIFF_ID="$arg" ;;
+                --close) CLOSE=true ;;
+                --focus) FOCUS="${2:-}"; shift ;;
+                -*) usage_error review "$1" ;;
+                *) [ -z "$DIFF_ID" ] || usage_error review "$1"; DIFF_ID="$1" ;;
             esac
+            shift
         done
-
-        # --since-publish: resolve the last-published commit via jf get
-        AMEND_BASE=""
-        if [ "$SINCE_PUBLISH" = true ]; then
-            PUBLISH_REV="${DIFF_ID:-.}"
-            REPO_FOR_PUBLISH=$(sl root 2>/dev/null || pwd)
-
-            # Get the D-number for the target commit
-            PHAB_DIFF=$(cd "$REPO_FOR_PUBLISH" && sl log -r "${PUBLISH_REV}" -T '{phabdiff}' 2>/dev/null || true)
-            if [ -z "$PHAB_DIFF" ]; then
-                echo "Error: no published diff found for ${PUBLISH_REV}" >&2
-                exit 1
-            fi
-
-            # Download the published version and extract commit hash
-            echo "Fetching published version of ${PHAB_DIFF}..." >&2
-            JF_OUTPUT=$(cd "$REPO_FOR_PUBLISH" && jf get "$PHAB_DIFF" --raw 2>&1 || true)
-            AMEND_BASE=$(echo "$JF_OUTPUT" | grep "success Requested commit available as" | sed 's/.*available as //' | tr -d '.')
-            if [ -z "$AMEND_BASE" ]; then
-                echo "Error: could not fetch published version of ${PHAB_DIFF}" >&2
-                echo "$JF_OUTPUT" >&2
-                exit 1
-            fi
-
-            DIFF_ID="$PUBLISH_REV"
-            nvc_log "since-publish mode: rev=${PUBLISH_REV} diff=${PHAB_DIFF} published=${AMEND_BASE}"
-            echo "Comparing against published ${PHAB_DIFF} (${AMEND_BASE})" >&2
-
-        elif [ "$AMEND_MODE" = true ]; then
-            # --amend: resolve predecessor of target commit
-            AMEND_REV="${DIFF_ID:-.}"
-            AMEND_BASE=$(cd "${REVIEW_REPO:-$(sl root 2>/dev/null || pwd)}" && sl log -r "last(predecessors(${AMEND_REV}) - ${AMEND_REV})" --template '{node|short}' 2>/dev/null || true)
-            if [ -z "$AMEND_BASE" ]; then
-                echo "Error: no predecessor found for ${AMEND_REV} (commit has not been amended)" >&2
-                exit 1
-            fi
-            DIFF_ID="$AMEND_REV"
-            nvc_log "amend mode: rev=${AMEND_REV} predecessor=${AMEND_BASE}"
+        if [ -n "$FOCUS" ] && ! $LIGHT_MODE; then
+            echo "nvc: --focus needs --light (diffview has no single file to focus)" >&2
+            exit 1
         fi
 
-        # For non-D arguments, resolve hash + repo in the shell's cwd
-        # (nvim may be running in a different repo)
-        REVIEW_REPO=""
-        if [ -n "$DIFF_ID" ] && [[ ! "$DIFF_ID" =~ ^D ]]; then
-            REVIEW_REPO=$(sl root 2>/dev/null || git rev-parse --show-toplevel 2>/dev/null || true)
-            REVIEW_HASH=$(sl log --rev "${DIFF_ID}" --template '{node|short}' 2>/dev/null || git rev-parse --short "${DIFF_ID}" 2>/dev/null || true)
-            if [ -z "$REVIEW_HASH" ] || [ -z "$REVIEW_REPO" ]; then
-                echo "Could not resolve '${DIFF_ID}' in $(pwd)" >&2
-                exit 1
-            fi
-            DIFF_ID="$REVIEW_HASH"
+        # claude.review resolves repo/base/rev and opens the review (light or diffview), or
+        # closes the light review
+        REQUEST=$(jq -nc --arg rev "$DIFF_ID" --arg cwd "$PWD" \
+            --argjson light "$LIGHT_MODE" --argjson amend "$AMEND_MODE" \
+            --argjson since_publish "$SINCE_PUBLISH" --arg focus "$FOCUS" --argjson close "$CLOSE" \
+            '{rev: $rev, cwd: $cwd, light: $light, amend: $amend, since_publish: $since_publish, focus: $focus, close: $close}')
+
+        if $FULL_SCREEN && ! nvim_up; then
+            # Full-screen: exec nvim here with the review queued for VimEnter
+            # (the request goes through the environment to avoid quoting). ++nested: the
+            # review's :edit must fire FileType/BufRead (filetype, signify's gutter signs)
+            prepare_session
+            OPEN_LUA="require('claude.review').open_json(vim.env.NVC_REVIEW_REQUEST)"
+            NVC_SESSION_ID="$SESSION_ID" NVC_REVIEW_REQUEST="$REQUEST" exec nvim --listen "$SOCK" \
+                -c "autocmd VimEnter * ++once ++nested lua ${OPEN_LUA}"
         fi
 
-        # For D* diffs, resolve repo root so nvim can cd there
-        if [ -n "$DIFF_ID" ] && [[ "$DIFF_ID" =~ ^D ]] && [ -z "$REVIEW_REPO" ]; then
-            REVIEW_REPO=$(sl root 2>/dev/null || git rev-parse --show-toplevel 2>/dev/null || true)
-        fi
-
-        # For D* diffs in light mode, resolve to local hash (signify needs a revspec)
-        if [ "$LIGHT_MODE" = true ] && [ -n "$DIFF_ID" ] && [[ "$DIFF_ID" =~ ^D ]]; then
-            RESOLVED_HASH=$(sl log -r "phabdiff('${DIFF_ID}')" --template '{node|short}' 2>/dev/null || true)
-            [ -n "$RESOLVED_HASH" ] && DIFF_ID="$RESOLVED_HASH"
-        fi
-
-        if [ "$LIGHT_MODE" = true ]; then
-            # --- Light review: gutter highlights via signify ---
-            # No arg = working tree (uncommitted changes), signify normal mode
-            # With rev = commit review, signify review mode (diff against rev^)
-            if [ -n "$REVIEW_REPO" ]; then
-                REPO_ROOT="$REVIEW_REPO"
-            else
-                REPO_ROOT=$(sl root 2>/dev/null || git rev-parse --show-toplevel 2>/dev/null || echo "$HOME")
-            fi
-
-            # Collect changed files
-            CHANGED_FILES=()
-            if [ -n "$AMEND_BASE" ]; then
-                # Amend/since-publish: files changed between base and current
-                while IFS= read -r f; do
-                    [ -n "$f" ] && CHANGED_FILES+=("${REPO_ROOT}/${f}")
-                done < <(cd "$REPO_ROOT" && sl diff -r "${AMEND_BASE}" -r "${DIFF_ID}" 2>/dev/null | grep "^diff " | sed 's|.* b/||')
-                REVIEW_LABEL="changes vs ${AMEND_BASE}"
-            elif [ -z "$DIFF_ID" ]; then
-                # Working tree — uncommitted changes
-                while IFS= read -r f; do
-                    [ -n "$f" ] && CHANGED_FILES+=("${REPO_ROOT}/${f}")
-                done < <(cd "$REPO_ROOT" && sl status --no-status 2>/dev/null)
-                REVIEW_LABEL="working tree"
-            else
-                # Specific commit
-                while IFS= read -r f; do
-                    [ -n "$f" ] && CHANGED_FILES+=("${REPO_ROOT}/${f}")
-                done < <(cd "$REPO_ROOT" && sl status --change "${DIFF_ID}" --no-status 2>/dev/null)
-                REVIEW_LABEL="rev ${DIFF_ID}"
-            fi
-
-            # Ensure nvim is running (spawns if needed, handles session)
-            ensure_nvim_running
-
-            # cd nvim to repo root and open all changed files in one command
-            EDIT_CMDS="cd ${REPO_ROOT}"
-            for f in "${CHANGED_FILES[@]}"; do
-                EDIT_CMDS="${EDIT_CMDS} | badd ${f}"
-            done
-            # Open the last file as the active buffer, wipe the startup scratch buffer
-            if [ ${#CHANGED_FILES[@]} -gt 0 ]; then
-                EDIT_CMDS="${EDIT_CMDS} | edit ${CHANGED_FILES[-1]} | lua if vim.fn.bufname(1)=='' and not vim.bo[1].modified then vim.cmd('silent! bwipeout 1') end"
-            fi
-            nvim --server "$SOCK" --remote-send "<Esc>:${EDIT_CMDS}<CR>"
-
-            # Set signify mode via RPC
-            if [ -n "$AMEND_BASE" ]; then
-                nvim --server "$SOCK" --remote-send "<Esc>:lua _G.signify_review.light_review('amend', '${DIFF_ID}', '${AMEND_BASE}')<CR>"
-            elif [ -z "$DIFF_ID" ]; then
-                nvim --server "$SOCK" --remote-send "<Esc>:lua _G.signify_review.light_review('working_tree')<CR>"
-            else
-                nvim --server "$SOCK" --remote-send "<Esc>:lua _G.signify_review.light_review('toggle', '${DIFF_ID}')<CR>"
-            fi
-            echo "Light review (${REVIEW_LABEL}), ${#CHANGED_FILES[@]} file(s)" >&2
-        else
-            # --- Heavy review: full diffview ---
-            if [ -n "$AMEND_BASE" ]; then
-                # Amend/since-publish review via diffview
-                ensure_nvim_running
-                nvim --server "$SOCK" --remote-send "<Esc>:DiffviewOpen ${AMEND_BASE}...${DIFF_ID}<CR>"
-                echo "Reviewing changes (${AMEND_BASE} → ${DIFF_ID})" >&2
-            elif socket_alive; then
-                if [ -n "$DIFF_ID" ]; then
-                    if [ -n "$REVIEW_REPO" ]; then
-                        nvim --server "$SOCK" --remote-send "<Esc>:ReviewDiff ${DIFF_ID} ${REVIEW_REPO}<CR>"
-                    else
-                        nvim --server "$SOCK" --remote-send "<Esc>:ReviewDiff ${DIFF_ID}<CR>"
-                    fi
-                    echo "Reviewing ${DIFF_ID}" >&2
-                else
-                    nvim --server "$SOCK" --remote-send '<Esc>:ReviewDiff<CR>'
-                    echo "Opening review picker" >&2
-                fi
-            else
-                if [ -n "$REVIEW_REPO" ]; then
-                    REPO_ROOT="$REVIEW_REPO"
-                else
-                    REPO_ROOT=$(sl root 2>/dev/null || git rev-parse --show-toplevel 2>/dev/null || echo "$HOME")
-                fi
-                if $FULL_SCREEN; then
-                    # Full-screen: exec nvim with review command baked in
-                    # (ensure_nvim_running uses exec, so RPC after it never runs)
-                    review_cmd="ReviewDiff"
-                    [ -n "$DIFF_ID" ] && review_cmd="ReviewDiff ${DIFF_ID}"
-                    [ -n "$DIFF_ID" ] && [ -n "$REVIEW_REPO" ] && review_cmd="ReviewDiff ${DIFF_ID} ${REVIEW_REPO}"
-                    if [ -z "$SESSION_ID" ]; then
-                        SESSION_ID=$(generate_session_id)
-                        SOCK="/tmp/nvim-claude-${USER}-${SESSION_ID}.sock"
-                    fi
-                    echo "$SESSION_ID" > "/tmp/nvc-me-${TMUX_PANE}"
-                    echo "${TMUX_PANE}" > "/tmp/nvc-claude-${SESSION_ID}"
-                    cd "$REPO_ROOT"
-                    echo "Reviewing ${DIFF_ID:-picker}" >&2
-                    exec nvim --listen "$SOCK" -c "autocmd VimEnter * ++once ${review_cmd}"
-                fi
-                ensure_nvim_running
-                nvim --server "$SOCK" --remote-send "<Esc>:cd ${REPO_ROOT}<CR>"
-                if [ -n "$DIFF_ID" ]; then
-                    if [ -n "$REVIEW_REPO" ]; then
-                        nvim --server "$SOCK" --remote-send "<Esc>:ReviewDiff ${DIFF_ID} ${REVIEW_REPO}<CR>"
-                    else
-                        nvim --server "$SOCK" --remote-send "<Esc>:ReviewDiff ${DIFF_ID}<CR>"
-                    fi
-                    echo "Reviewing ${DIFF_ID}" >&2
-                else
-                    nvim --server "$SOCK" --remote-send '<Esc>:ReviewDiff<CR>'
-                    echo "Opening review picker" >&2
-                fi
-            fi
-        fi
+        ensure_nvim_running
+        # A review keeps nvim answering while it waits (sl, jf get, and the redraws between its
+        # steps): a slow one isn't a hung nvim, so it gets its own deadline. Past it, nvim still
+        # finishes the review: only this client stops waiting.
+        review_timeout="${NVC_REVIEW_TIMEOUT:-180}"
+        review_late="nvc: the review didn't finish within ${review_timeout}s: it keeps running in nvim and finishes there (NVC_REVIEW_TIMEOUT=<seconds> waits longer)"
+        review_call="v:lua.require'claude.review'.open_json($(vq "$REQUEST"))"
+        RESULT=$(NVC_RPC_TIMEOUT="$review_timeout" NVC_RPC_TIMEOUT_MESSAGE="$review_late" remote_expr "$review_call")
+        echo "$RESULT" >&2
+        [[ "$RESULT" == error:* ]] && exit 1
+        # A review is something to look at: its nvim gets the window's focus
+        nvim_pane=$(nvim_rpc --remote-expr '$TMUX_PANE' 2>/dev/null || true)
+        [ -z "$nvim_pane" ] || tmux select-pane -t "$nvim_pane" 2>/dev/null || true
         exit 0
         ;;
     send)
@@ -773,9 +841,15 @@ vim.notify('Set $# tour breakpoint(s)', vim.log.levels.INFO)"
                 --no-submit) NO_SUBMIT=true; shift ;;
                 --file) INPUT_FILE="$2"; shift 2 ;;
                 --pane) TARGET_PANE="$2"; shift 2 ;;
-                *) echo "Usage: nvc send [--no-submit] [--pane <id>] [--file <path>]" >&2; exit 1 ;;
+                *) usage_error send "$1" ;;
             esac
         done
+
+        # A prompt read from a terminal would wait for someone to type it
+        if [ -z "$INPUT_FILE" ] && [ -t 0 ]; then
+            echo "Error: no prompt: pipe it on stdin or use --file <path>" >&2
+            exit 1
+        fi
 
         # Resolve Claude pane: explicit > UUID session > bootstrap
         if [ -z "$TARGET_PANE" ]; then
@@ -783,6 +857,12 @@ vim.notify('Set $# tour breakpoint(s)', vim.log.levels.INFO)"
             nvc_log "send: resolved target=${TARGET_PANE:-empty}"
         fi
         if [ -z "$TARGET_PANE" ]; then
+            # Only nvim starts a Claude pane for its session (send.lua's jobs have $NVIM);
+            # other callers get an error instead of a stray Claude
+            if [ -z "${NVIM:-}" ]; then
+                echo "Error: no paired Claude pane (use --pane <id>)" >&2
+                exit 1
+            fi
             nvc_log "send: no Claude found — bootstrapping"
             TARGET_PANE=$(bootstrap_claude)
             nvc_log "send: bootstrapped target=${TARGET_PANE}"
@@ -795,21 +875,25 @@ vim.notify('Set $# tour breakpoint(s)', vim.log.levels.INFO)"
                 exit 1
             fi
         else
-            INPUT_FILE="/tmp/nvc-send-$$.txt"
+            INPUT_FILE="${NVC_TMP}/nvc-send-$$.txt"
             cat > "$INPUT_FILE"
             trap 'rm -f "$INPUT_FILE"' EXIT
         fi
 
-        # Inject via tmux paste-buffer (safe for any content including code)
-        tmux load-buffer -b nvc_send "$INPUT_FILE"
-        tmux paste-buffer -b nvc_send -t "$TARGET_PANE" -p
-        tmux delete-buffer -b nvc_send 2>/dev/null || true
-
-        if [ "$NO_SUBMIT" = false ]; then
-            tmux send-keys -t "$TARGET_PANE" Enter
+        # Delegate to agent-inject — the canonical load-buffer → paste-buffer →
+        # C-m implementation (also used by swarm-send/debate-send). This used to
+        # be reimplemented here with a bare `send-keys Enter` and no delay, which
+        # submits fine on Claude but leaves the text unsubmitted in the composer
+        # on OpenCode-style TUIs like muse — they collapse a multiline
+        # paste asynchronously, so the newline has to come after a scaled delay.
+        # agent-inject already handles that, plus remote (alias:%id) panes.
+        if [ "$NO_SUBMIT" = true ]; then
+            agent-inject "$TARGET_PANE" "$INPUT_FILE" --no-submit
+        else
+            agent-inject "$TARGET_PANE" "$INPUT_FILE"
         fi
 
-        echo "Sent to Claude (pane $TARGET_PANE)" >&2
+        echo "Sent to agent (pane $TARGET_PANE)" >&2
         exit 0
         ;;
     diff-review)
@@ -819,6 +903,8 @@ vim.notify('Set $# tour breakpoint(s)', vim.log.levels.INFO)"
         # Result is sent back to Claude via nvc send
         shift
         FILE="${1:-}"
+        [ $# -le 1 ] || usage_error diff-review "$2"
+        [[ "$FILE" != -* ]] || usage_error diff-review "$FILE"
         if [ -z "$FILE" ]; then
             echo "Usage: echo 'proposed' | nvc diff-review <file>" >&2
             exit 1
@@ -831,17 +917,11 @@ vim.notify('Set $# tour breakpoint(s)', vim.log.levels.INFO)"
 
         # Save proposed content to temp file
         REVIEW_ID="$$-$(date +%s)"
-        PROPOSED="/tmp/nvc-diff-review-${REVIEW_ID}-proposed"
+        PROPOSED="${NVC_TMP}/nvc-diff-review-${REVIEW_ID}-proposed"
         cat > "$PROPOSED"
 
         ensure_nvim_running
-
-        # Generate Lua to open interactive diff review
-        cat > /tmp/nvc-diff-review-${REVIEW_ID}.lua << LUAEOF
-require("claude.diff_review").open("${FILE}", "${PROPOSED}", "${REVIEW_ID}")
-LUAEOF
-
-        nvim --server "$SOCK" --remote-send "<Esc>:luafile /tmp/nvc-diff-review-${REVIEW_ID}.lua<CR>"
+        remote_expr "v:lua.require'claude.diff_review'.open($(vq "$FILE"), $(vq "$PROPOSED"))" >/dev/null
         echo "Opened diff review for ${FILE##*/}" >&2
         exit 0
         ;;
@@ -851,92 +931,27 @@ LUAEOF
         #        nvc diagnostics <file>   — diagnostics for a specific file
         shift
         FILE="${1:-}"
+        [ $# -le 1 ] || usage_error diagnostics "$2"
+        [[ "$FILE" != -* ]] || usage_error diagnostics "$FILE"
         [[ -n "$FILE" && "$FILE" != /* ]] && FILE="$(pwd)/$FILE"
 
-        if ! socket_alive; then
+        if ! nvim_up && ! pair_again_or_refuse; then
             echo "No nvim instance running" >&2
             exit 1
         fi
 
-        local_out="/tmp/nvc-diagnostics-$$.txt"
-        if [ -n "$FILE" ]; then
-            FILTER="local bufnr = vim.fn.bufnr('${FILE}'); if bufnr == -1 then diags = {} else diags = vim.diagnostic.get(bufnr) end"
-        else
-            FILTER="diags = vim.diagnostic.get()"
-        fi
-
-        cat > /tmp/nvc-diagnostics-$$.lua << LUAEOF
-local diags
-${FILTER}
-local sev_map = { [1]="ERROR", [2]="WARN", [3]="INFO", [4]="HINT" }
-local lines = {}
-for _, d in ipairs(diags) do
-  local fname = vim.api.nvim_buf_get_name(d.bufnr)
-  local root = vim.fs.root(fname, ".hg") or vim.fs.root(fname, ".git") or ""
-  if root ~= "" then fname = fname:sub(#root + 2) end
-  local sev = sev_map[d.severity] or "?"
-  local src = d.source and (" [" .. d.source .. "]") or ""
-  table.insert(lines, string.format("%s:%d: %s: %s%s", fname, d.lnum + 1, sev, d.message, src))
-end
-local f = io.open("${local_out}", "w")
-if #lines == 0 then
-  f:write("No diagnostics\n")
-else
-  f:write(table.concat(lines, "\n") .. "\n")
-end
-f:close()
-LUAEOF
-
-        nvim --server "$SOCK" --remote-send "<Esc>:luafile /tmp/nvc-diagnostics-$$.lua<CR>"
-        sleep 0.5
-        cat "$local_out"
-        rm -f "$local_out" "/tmp/nvc-diagnostics-$$.lua"
+        remote_expr "v:lua.require'claude.context'.diagnostics($(vq "$FILE"))"
         exit 0
         ;;
     buffers)
         # List open buffers with metadata
-        if ! socket_alive; then
+        no_args "$@"
+        if ! nvim_up && ! pair_again_or_refuse; then
             echo "No nvim instance running" >&2
             exit 1
         fi
 
-        local_out="/tmp/nvc-buffers-$$.txt"
-        cat > /tmp/nvc-buffers-$$.lua << LUAEOF
-local lines = {}
-for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-  if vim.api.nvim_buf_is_loaded(bufnr) and vim.bo[bufnr].buflisted then
-    local name = vim.api.nvim_buf_get_name(bufnr)
-    if name ~= "" then
-      local root = vim.fs.root(name, ".hg") or vim.fs.root(name, ".git") or ""
-      if root ~= "" then name = name:sub(#root + 2) end
-      local ft = vim.bo[bufnr].filetype or ""
-      local modified = vim.bo[bufnr].modified
-      local flags = {}
-      if modified then table.insert(flags, "modified") end
-      if bufnr == vim.fn.bufnr() then table.insert(flags, "active") end
-      local meta = ""
-      if #flags > 0 then meta = " [" .. table.concat(flags, ", ") .. "]" end
-      if ft ~= "" then
-        table.insert(lines, string.format("%s (%s)%s", name, ft, meta))
-      else
-        table.insert(lines, string.format("%s%s", name, meta))
-      end
-    end
-  end
-end
-local f = io.open("${local_out}", "w")
-if #lines == 0 then
-  f:write("No open buffers\n")
-else
-  f:write(table.concat(lines, "\n") .. "\n")
-end
-f:close()
-LUAEOF
-
-        nvim --server "$SOCK" --remote-send "<Esc>:luafile /tmp/nvc-buffers-$$.lua<CR>"
-        sleep 0.5
-        cat "$local_out"
-        rm -f "$local_out" "/tmp/nvc-buffers-$$.lua"
+        remote_expr "v:lua.require'claude.context'.buffers()"
         exit 0
         ;;
     test)
@@ -966,7 +981,7 @@ if [ $# -lt 1 ]; then
     echo "       nvc debug set-breakpoints <file:line> ...  Set breakpoints" >&2
     echo "       nvc debug attach                          Start DAP session" >&2
     echo "       nvc debug clear-breakpoints               Clear breakpoints" >&2
-    echo "       nvc send [--no-submit] [--file <path>]     Send prompt to Claude" >&2
+    echo "       nvc send [--no-submit] [--pane <id>] [--file <path>]  Send prompt" >&2
     echo "       nvc diff-review <file>                    Interactive diff review" >&2
     echo "       nvc diagnostics [file]                    Get LSP diagnostics" >&2
     echo "       nvc buffers                               List open buffers" >&2
@@ -976,10 +991,14 @@ if [ $# -lt 1 ]; then
     exit 1
 fi
 
-# Check for simple flags
+# Check for simple flags, and that every flag is one
 for arg in "$@"; do
-    if [[ "$arg" == "--clear" ]]; then CLEAR_HIGHLIGHTS=true; fi
-    if [[ "$arg" == "--close-diff" ]]; then CLOSE_DIFF=true; fi
+    case "$arg" in
+        --clear) CLEAR_HIGHLIGHTS=true ;;
+        --close-diff) CLOSE_DIFF=true ;;
+        --highlight-function|--highlight|--highlight-lines|--diff) ;;
+        -*) usage_error "" "$arg" ;;
+    esac
 done
 
 if [ "$CLEAR_HIGHLIGHTS" = true ] || [ "$CLOSE_DIFF" = true ]; then
@@ -1053,44 +1072,33 @@ else
 fi
 
 # ============================================================================
-# Lua generators
-# ============================================================================
-
-write_highlight_lua() {
-    local lua_queries=""
-    local idx=0
-    while [ $# -gt 0 ]; do
-        local mode="$1" file="$2" line="$3" line_end="$4"
-        shift 4
-        [ $idx -gt 0 ] && lua_queries="${lua_queries},"$'\n'
-        lua_queries="${lua_queries}  { mode = '${mode}', file = '${file}', line = ${line:-0}, line_end = ${line_end:-0} }"
-        idx=$((idx + 1))
-    done
-
-    cat > /tmp/nvim-claude-highlight.lua << LUAEOF
-require("claude.highlight").highlight({
-${lua_queries}
-})
-LUAEOF
-}
-
-# ============================================================================
 # Open file in nvim
 # ============================================================================
 
 open_in_nvim() {
     local file="$1" line="$2"
-    if $FULL_SCREEN && ! socket_alive; then
+    if $FULL_SCREEN && ! nvim_up; then
+        prepare_session
         local nvim_args="--listen $SOCK"
         [ -n "$line" ] && nvim_args="$nvim_args +${line}"
         spawn_nvim "nvim $nvim_args ${file}"
     else
         ensure_nvim_running
-        local nvim_cmd
-        [ -n "$line" ] && nvim_cmd=":e +${line} ${file}" || nvim_cmd=":e ${file}"
-        nvim --server "$SOCK" --remote-send "<Esc>${nvim_cmd}<CR>"
+        edit_in_nvim "$file" "$line"
+        follow_repo "$file"
     fi
     echo "Opened ${file}${line:+:$line}" >&2
+}
+
+# Open a file in nvim at a line ("" for none) in the tab's editing window, never a popup, which
+# keeps the focus (claude/window.lua)
+edit_in_nvim() {
+    remote_expr "v:lua.require'claude.window'.edit($(vq "$1"), $(vq "$2"))" >/dev/null
+}
+
+# A file from another repo moves the tab's cwd to that repo's root (claude/cwd.lua)
+follow_repo() {
+    remote_expr "v:lua.require'claude.cwd'.follow($(vq "$1"))" >/dev/null
 }
 
 # ============================================================================
@@ -1098,8 +1106,8 @@ open_in_nvim() {
 # ============================================================================
 
 if [ "$CLEAR_HIGHLIGHTS" = true ]; then
-    if socket_alive; then
-        nvim --server "$SOCK" --remote-send '<Esc>:lua require("claude.highlight").clear()<CR>'
+    if nvim_up; then
+        remote_expr "v:lua.require'claude.highlight'.clear()" >/dev/null
         echo "Cleared all Claude highlights" >&2
     else
         echo "Nothing to clear (no nvim running)" >&2
@@ -1108,9 +1116,8 @@ if [ "$CLEAR_HIGHLIGHTS" = true ]; then
 fi
 
 if [ "$CLOSE_DIFF" = true ]; then
-    if socket_alive; then
-        nvim --server "$SOCK" --remote-send '<Esc>:windo diffoff<CR>:only<CR>'
-        echo "Closed diff view" >&2
+    if nvim_up; then
+        remote_expr "v:lua.require'claude.diff'.close()" >&2
     else
         echo "Nothing to close (no nvim running)" >&2
     fi
@@ -1133,16 +1140,12 @@ for q in "${QUERIES[@]}"; do
 done
 
 if [ "$HAS_DIFF" = true ]; then
+    # View-only diff tab in the running nvim — see claude/diff.lua
     IFS='|' read -r _ FILE _ _ <<< "${QUERIES[0]}"
-    PROPOSED="/tmp/nvim-claude-proposed${FILE##*/}"
+    PROPOSED="${NVC_TMP}/nvim-claude-proposed-${FILE##*/}"
     cat > "$PROPOSED"
-    if socket_alive; then
-        nvim --server "$SOCK" --remote-send '<C-\><C-n>:lua pcall(function() require("dap").terminate() end); vim.cmd("qa!")<CR>' 2>/dev/null
-        sleep 0.5
-    fi
-    [ -e "$SOCK" ] && rm -f "$SOCK"
-    tmux split-window -t "${TMUX_PANE}" -h -l 50% "nvim --listen $SOCK -d $FILE $PROPOSED"
-    echo "Showing diff for ${FILE}" >&2
+    ensure_nvim_running
+    remote_expr "v:lua.require'claude.diff'.show($(vq "$FILE"), $(vq "$PROPOSED"))" >&2
 
 elif [ "$HAS_HIGHLIGHT" = true ]; then
     ensure_nvim_running
@@ -1150,19 +1153,21 @@ elif [ "$HAS_HIGHLIGHT" = true ]; then
         IFS='|' read -r _ qfile _ _ <<< "$q"
         if [ ! -f "$qfile" ]; then echo "Error: file not found: $qfile" >&2; exit 1; fi
     done
-    LUA_ARGS=()
+    # claude.highlight gets the queries as JSON: [{mode, file, line, line_end}, ...]
+    QUERIES_JSON="[]"
     DISPLAY_PARTS=()
     for q in "${QUERIES[@]}"; do
         IFS='|' read -r mode file line line_end <<< "$q"
-        LUA_ARGS+=("$mode" "$file" "$line" "$line_end")
+        QUERIES_JSON=$(jq -c --arg mode "$mode" --arg file "$file" \
+            --argjson line "${line:-0}" --argjson line_end "${line_end:-0}" \
+            '. + [{mode: $mode, file: $file, line: $line, line_end: $line_end}]' <<< "$QUERIES_JSON")
         local_display="${file##*/}:${line}"
         [ -n "$line_end" ] && [ "$line_end" != "0" ] && local_display="${local_display}-${line_end}"
         [ "$mode" = "function" ] && local_display="${local_display}(fn)"
         [ "$mode" = "block" ] && local_display="${local_display}(block)"
         DISPLAY_PARTS+=("$local_display")
     done
-    write_highlight_lua "${LUA_ARGS[@]}"
-    nvim --server "$SOCK" --remote-send '<Esc>:luafile /tmp/nvim-claude-highlight.lua<CR>'
+    remote_expr "v:lua.require'claude.highlight'.highlight_json($(vq "$QUERIES_JSON"))" >/dev/null
     DISPLAY=$(IFS=', '; echo "${DISPLAY_PARTS[*]}")
     echo "Highlighted: ${DISPLAY}" >&2
 
@@ -1176,10 +1181,11 @@ else
         for q in "${QUERIES[@]}"; do
             IFS='|' read -r _ file line _ <<< "$q"
             [ ! -e "$file" ] && echo "Warning: path not found: $file" >&2 && continue
-            nvim --server "$SOCK" --remote-send "<Esc>:e ${file}<CR>"
+            edit_in_nvim "$file" ""
         done
         IFS='|' read -r _ file line _ <<< "${QUERIES[-1]}"
-        [ -n "$line" ] && nvim --server "$SOCK" --remote-send "<Esc>:${line}<CR>"
+        [ -n "$line" ] && [ -e "$file" ] && edit_in_nvim "$file" "$line"
+        follow_repo "$file"
         echo "Opened ${#QUERIES[@]} files in nvim" >&2
     fi
 fi

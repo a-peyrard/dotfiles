@@ -1,0 +1,5 @@
+#autoload
+# the suites agent-sessions-test runs by default
+local -a suites
+suites=(${(f)"$(agent-sessions-test --list 2>/dev/null)"})
+_describe -t suites suite suites

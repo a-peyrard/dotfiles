@@ -1,0 +1,346 @@
+#!/usr/bin/env python3
+"""tmux-status-share — status-right's commands run once a tick for every client
+
+Usage: tmux-status-share <command>...
+
+In status-right (or status-left), in place of one #() per command:
+    set -g status-right '#(tmux-status-share <command>...)'
+
+tmux runs a #() command once per client at each status tick (status-interval), and every run
+is a fork of the server: on a server up for weeks, its memory partly swapped out, a fork stalls
+it ~10 ms and the keys typed meanwhile wait (latency audit, 2026-12-11: 3 commands x 4 clients,
+~200 ms every 2 s). tmux-status-share stays running as each client's #() job: tmux shows the
+last line a running job printed, and forks nothing more. One of them, the leader (a lock), runs
+the commands once a tick, side by side, joins their first lines with a space (an empty one left
+out; a failed command's line kept, as tmux would show it) and writes the result for the others;
+every one prints it when it changes, and a new client's at once. When the leader's client
+detaches, tmux ends its job and another takes over within half a second.
+
+A command named @swap is a builtin, run by the leader in its own process (no fork): the swap
+used, beside the load, from 60% (gold) and 80% (rose); nothing under; turning rose pings once,
+until it's back under 60%; and the tmux server's own memory in swap from 256M ('tmux 423M',
+gold) (agent_swap.py: AGENT_SWAP_AMBER, AGENT_SWAP_RED and AGENT_SWAP_TMUX_MB move them).
+
+Each tick the leader reads the server's status-interval (its tick) and the global status-left
+and status-right: once neither runs this command line any more (the line edited, rolled back),
+it leaves a mark and every follower started before it exits (tmux would keep them: it ends a
+job only when its client goes). The commands get $TMUX_STATUS_SHARE_TIMEOUT seconds (10) in
+all: one still running is killed, with whatever it started, its place left empty. A follower
+restarts in place (same pid: tmux keeps the job) when this file changes (an edit, agent-sync),
+and exits when its client is gone. State: ~/.cache/agent-sessions/status-share/<server pid>-
+<commands' hash>/ (line: the last result; lock: the leader's; retired: the mark).
+
+Exit: 1 no tmux server to share for, 2 usage.
+"""
+import fcntl
+import hashlib
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+# Its modules (the builtins'): beside it as run, then beside the file it links to
+sys.path[:0] = [os.path.dirname(os.path.abspath(__file__)), os.path.dirname(os.path.realpath(__file__))]
+
+JOIN = " "
+POLL = 0.5   # s between a follower's looks at the shared line
+# tmux redraws the status for a job's new line at most once a second, and skips (doesn't defer)
+# the redraw inside that second: each line is said again this long after
+SAY_AGAIN = 1.1
+DEFAULT_INTERVAL = 2   # tmux's status-interval when the server's can't be read
+STATE_ROOT = Path.home() / ".cache" / "agent-sessions" / "status-share"
+JOB = re.compile(r"#\(([^)]*)\)")
+
+
+def server_pid():
+    """The tmux server's pid: $TMUX's second field (tmux sets it for its jobs), else asked."""
+    fields = os.environ.get("TMUX", "").split(",")
+    if len(fields) >= 3 and fields[1].isdigit():
+        return fields[1]
+    try:
+        out = subprocess.run(["tmux", "display-message", "-p", "#{pid}"], capture_output=True,
+                             text=True, check=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out if out.isdigit() else None
+
+
+def command_timeout():
+    try:
+        return float(os.environ.get("TMUX_STATUS_SHARE_TIMEOUT") or 10)
+    except ValueError:
+        return 10.0
+
+
+def server_options():
+    """(status-interval, status-left + status-right) from the server in one call; None when it
+    doesn't answer."""
+    try:
+        out = subprocess.run(["tmux", "show-options", "-gv", "status-interval", ";",
+                              "show-options", "-gv", "status-left", ";",
+                              "show-options", "-gv", "status-right"],
+                             capture_output=True, text=True, check=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    interval, _, sides = out.partition("\n")
+    try:
+        seconds = int(interval)
+    except ValueError:
+        seconds = DEFAULT_INTERVAL
+    return (seconds if seconds > 0 else DEFAULT_INTERVAL), sides
+
+
+def still_named(sides, commands):
+    """True if a #() in sides runs tmux-status-share with these commands (the words a shell
+    would make of it, $HOME and the like expanded)."""
+    for job in JOB.findall(sides):
+        try:
+            words = shlex.split(os.path.expandvars(job))
+        except ValueError:
+            continue
+        if words and os.path.basename(words[0]) == "tmux-status-share" and words[1:] == commands:
+            return True
+    return False
+
+
+def start(command):
+    """command running under sh, in a session of its own (so a kill takes what it started);
+    None when it can't start (no fork: a busy host)."""
+    try:
+        return subprocess.Popen(["sh", "-c", command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        return None
+
+
+def first_line(proc, deadline):
+    """proc's first line of output, as tmux shows a #() command's; '' when it printed nothing,
+    couldn't start, or is still running at the deadline."""
+    if proc is None:
+        return ""
+    left = deadline - time.monotonic()
+    if left <= 0 and proc.poll() is None:
+        return ""
+    try:
+        # one done before the deadline is read even after it (an earlier command hung)
+        out, _ = proc.communicate(timeout=max(left, 0.2))
+    except subprocess.TimeoutExpired:
+        return ""
+    return out.decode(errors="replace").split("\n", 1)[0]
+
+
+def kill(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    proc.wait()
+
+
+def swap_segment():
+    """@swap: the swap used, from amber on, and this server's own (agent_swap.py, beside this
+    file: imported by the leader alone, at its first tick)."""
+    import agent_swap
+    return agent_swap.status_segment(server_pid())
+
+
+# Commands run in this process (no fork), by name; a failing one leaves its place empty
+BUILTINS = {"@swap": swap_segment}
+
+
+def builtin_line(name):
+    try:
+        return BUILTINS[name]()
+    except Exception:
+        return ""
+
+
+def tick(commands, timeout):
+    """The commands' lines, in order, joined: the line every client shows. They run side by side
+    within one deadline (a builtin in this process, while the others run); any still running
+    after it (or when this process is told to stop) is killed."""
+    procs = [None if command in BUILTINS else start(command) for command in commands]
+    deadline = time.monotonic() + timeout
+    try:
+        lines = [builtin_line(command) if command in BUILTINS else first_line(proc, deadline)
+                 for command, proc in zip(commands, procs)]
+    finally:
+        for proc in procs:
+            if proc is not None and proc.poll() is None:
+                kill(proc)
+    return JOIN.join(line for line in lines if line)
+
+
+def stamp(path):
+    """What changes when the file is written or replaced; None when it isn't there."""
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return (st.st_ino, st.st_mtime_ns, st.st_size)
+
+
+def read_text(path):
+    try:
+        return path.read_text()
+    except OSError:
+        return None
+
+
+def write_text(path, text):
+    tmp = path.with_name(f".{path.name}.{os.getpid()}")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
+def retired_since(path, started_ns):
+    """True if the retire mark was left after this follower started."""
+    try:
+        return path.stat().st_mtime_ns >= started_ns
+    except OSError:
+        return False
+
+
+def prune(mine):
+    """Remove the state of servers that are gone (a folder per server start)."""
+    for folder in STATE_ROOT.iterdir():
+        pid = folder.name.split("-", 1)[0]
+        if folder == mine or not pid.isdigit():
+            continue
+        try:
+            os.kill(int(pid), 0)
+        except ProcessLookupError:
+            shutil.rmtree(folder, ignore_errors=True)
+        except OSError:
+            pass   # alive, someone else's
+
+
+def show(text):
+    """Print a line for tmux; False when nobody reads it any more (the job's pipe closed)."""
+    try:
+        print(text, flush=True)
+    except BrokenPipeError:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())   # no error at exit
+        return False
+    return True
+
+
+def hangup_poll():
+    """A poll object on the job's socket (stdout) for job_ended; None when stdout isn't one."""
+    if not stat.S_ISSOCK(os.fstat(sys.stdout.fileno()).st_mode):
+        return None
+    hangup = select.poll()
+    hangup.register(sys.stdout.fileno(), 0)   # no event asked: a hang-up or an error only
+    return hangup
+
+
+def job_ended(seconds, hangup):
+    """Wait up to seconds; True once tmux has ended this job. tmux gives a job one socket (its
+    stdin and stdout) and closes it when it frees the job (the client detached, the server
+    exits): the socket then hangs up, whoever this process's parent is (on the devservers
+    python3 is a launcher that forks the interpreter, so the job's pid isn't ours). Not a read:
+    tmux shuts its writing side at once, so stdin is at its end from the start. hangup: a poll
+    object on that socket, None when stdout isn't one (run by hand)."""
+    if hangup is None:
+        time.sleep(seconds)
+        return False
+    return bool(hangup.poll(seconds * 1000))
+
+
+def state_folder(pid, commands):
+    """This server's and these commands' folder: another status-left or -right shares its own."""
+    digest = hashlib.sha1("\0".join(commands).encode()).hexdigest()[:10]
+    folder = STATE_ROOT / f"{pid}-{digest}"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def share(commands, pid):
+    # The job's end comes as a SIGTERM too (the launcher passes it on): unwind, so tick() kills
+    # the commands it started
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    started_ns = time.time_ns()
+    me = Path(os.path.realpath(__file__))
+    my_stamp, parent = stamp(me), os.getppid()
+    hangup = hangup_poll()
+    state = state_folder(pid, commands)
+    line_file, retired = state / "line", state / "retired"
+    lock = open(state / "lock", "a")
+    timeout = command_timeout()
+
+    # A line at once, the last result or an empty one, before asking tmux anything: tmux shows
+    # "not ready" after a second without one
+    shown = read_text(line_file) or ""
+    seen = stamp(line_file)
+    if not show(shown):
+        return 0
+    say_again = time.monotonic() + SAY_AGAIN
+    leader, interval, next_tick = False, DEFAULT_INTERVAL, 0.0
+    while True:
+        if os.getppid() != parent or retired_since(retired, started_ns):
+            return 0   # orphaned (tmux ended the job, or the server is gone), or retired
+        if stamp(me) != my_stamp:
+            # The same pid, so tmux keeps the job; the interpreter itself, not the shebang
+            # (a launcher there would fork it again, one more process per restart)
+            os.execv(sys.executable, [sys.executable, str(me), *commands])
+
+        if not leader:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                leader = True
+                prune(state)
+            except OSError:
+                pass
+        if leader and time.monotonic() >= next_tick:
+            options = server_options()
+            if options:
+                interval, sides = options
+                if not still_named(sides, commands):
+                    write_text(retired, "")
+                    return 0
+            next_tick = time.monotonic() + interval
+            text = tick(commands, timeout)
+            if text != read_text(line_file):
+                write_text(line_file, text)
+
+        current = stamp(line_file)
+        if current != seen:
+            seen, text = current, read_text(line_file)
+            if text is not None and text != shown:
+                if not show(text):
+                    return 0
+                shown, say_again = text, time.monotonic() + SAY_AGAIN
+        if say_again and time.monotonic() >= say_again:
+            if not show(shown):
+                return 0
+            say_again = None
+
+        wait = POLL if not leader else min(POLL, next_tick - time.monotonic())
+        if job_ended(max(0.05, wait), hangup):
+            return 0
+
+
+def main():
+    args = sys.argv[1:]
+    if args in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if not args or args[0].startswith("-"):
+        print(__doc__.strip().split("\n\n")[1], file=sys.stderr)
+        return 2
+    pid = server_pid()
+    if pid is None:
+        print("tmux-status-share: no tmux server (run it from status-right)", file=sys.stderr)
+        return 1
+    return share(args, pid)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

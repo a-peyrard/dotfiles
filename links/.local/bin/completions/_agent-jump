@@ -1,0 +1,9 @@
+#compdef agent-jump
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--dry-run[say what it would select and ask the Mac, change nothing]' \
+    '--session[the agent session the pane ran: followed if it moved]:session id:' \
+    '--read[a deliberate read: mark the pane read once the jump lands]' \
+    '--tmux-only[the tmux part alone, one JSON line; the Mac not asked]' \
+    '1:pane (<alias>:<pane>, or a pane here):_agent_panes'

@@ -1,0 +1,31 @@
+# agent-servers-lib — agent_servers, sourced: by agent-hooks-lib (for every tool that sources it)
+# and by agent-mac-jump, which runs under the Mac's bash 3.2 too (agent-hooks-lib needs 4.2:
+# declare -gA), so this file stays bash 3.2 safe: no arrays, no ${var,,}, no mapfile.
+
+# agent_servers [args] — agent_sessions_common.py servers [args], from a cache while its inputs
+# stay the same (the module and its folder, servers.toml, $TMUX_REMOTE_SERVERS, this host's name,
+# the args; the module's content too: a merged bridge_port stayed hidden until servers.toml
+# changed, 2026-12-13): Python costs ~60-100 ms a call (agent-jump made three, 2026-12-02), the
+# cache a few ms. Not kept: --listing (it names where the env comes from), a call that fails or
+# says anything on stderr.
+agent_servers() {
+    local lib="${BASH_SOURCE[0]%/*}" stamp cache out err rc=0
+    [ "$lib" != "${BASH_SOURCE[0]}" ] || lib=.
+    if [ "${1:-}" = --listing ]; then python3 "$lib/agent_sessions_common.py" servers "$@"; return; fi
+    stamp="$lib | $* | ${TMUX_REMOTE_SERVERS-unset} | $(hostname -f 2>/dev/null || true) | $(cksum "$HOME/.config/agent-sessions/servers.toml" "$lib/agent_sessions_common.py" 2>/dev/null || true)"
+    stamp=${stamp//$'\n'/ }
+    cache="$HOME/.cache/agent-sessions/servers-cache/$(printf '%s' "$*" | cksum | cut -d' ' -f1)"
+    if [ -f "$cache" ] && [ "$(head -1 "$cache")" = "$stamp" ]; then
+        tail -n +2 "$cache"
+        return 0
+    fi
+
+    err=$(mktemp)
+    out=$(python3 "$lib/agent_sessions_common.py" servers "$@" 2> "$err") || rc=$?
+    if [ $rc -eq 0 ] && [ ! -s "$err" ] && mkdir -p "${cache%/*}" 2>/dev/null; then
+        { printf '%s\n' "$stamp"; [ -z "$out" ] || printf '%s\n' "$out"; } > "$cache.$$" && mv -f "$cache.$$" "$cache"
+    fi
+    cat "$err" >&2; rm -f "$err"
+    [ -z "$out" ] || printf '%s\n' "$out"
+    return $rc
+}

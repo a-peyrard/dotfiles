@@ -1,0 +1,560 @@
+#!/usr/bin/env bash
+# agent-test-lib-test — tests for the shared test harness (agent-test-lib)
+#
+# Usage: agent-test-lib-test              Run all scenarios
+#        agent-test-lib-test <name>       Run a specific scenario
+#        agent-test-lib-test --list       List available scenarios
+#
+# Each scenario writes a throwaway suite that sources agent-test-lib, runs it,
+# and checks its output and exit code.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+
+T="$(mktemp -d)"
+suite_teardown() { rm -rf "$T"; }
+
+# suite <name> <body> — a suite script in $T sourcing the lib, with <body> as its
+# scenarios; run_suite is appended.
+suite() {
+    {
+        printf '#!/bin/bash\n# %s — a throwaway suite\n#\n# Usage: %s\n\nset -euo pipefail\n' "$1" "$1"
+        printf '. %q\n' "$BIN_DIR/agent-test-lib"
+        printf '%s\n' "$2"
+        printf 'run_suite "%s tests" "$@"\n' "$1"
+    } > "$T/$1"
+    chmod +x "$T/$1"
+}
+
+OUT="" RC=0
+run() { RC=0; OUT=$("$@" 2>&1) || RC=$?; }
+
+scenario_passing_suite_exits_0() {
+    echo "Scenario: a suite whose checks all pass exits 0 with the total"
+
+    # given
+    suite ok 'scenario_a() { check "one" true; check "two" "[ 1 -eq 1 ]"; }
+scenario_b() { check "three" true; }'
+
+    # when
+    run "$T/ok"
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "title and underline" 'echo "$OUT" | head -2 | tail -1 | grep -qx "========"'
+    check "says all 3 passed" 'echo "$OUT" | grep -qx "All 3 tests passed ✓"'
+}
+
+ESC=$'\e' G=$'\e[32m✓\e[0m' R=$'\e[31m✗\e[0m'
+
+scenario_colour_on_a_terminal_or_when_asked() {
+    echo "Scenario: ✓/✗ are coloured on a terminal or with AGENT_TEST_COLOR=1 (the runner's ask), never with NO_COLOR; summary lines still start plain; the ask isn't passed on"
+
+    # given
+    suite mixed "scenario_a() { check 'fine' true; check 'broken' false; echo \"\${AGENT_TEST_COLOR-unset}\" > $T/passed-on; }"
+    suite ok 'scenario_a() { check "fine" true; }'
+
+    # when/then: piped, not asked
+    run env -u NO_COLOR -u AGENT_TEST_COLOR "$T/mixed"
+    check "piped: no colour" '[[ "$OUT" != *"$ESC"* ]]'
+
+    # when/then: asked
+    run env -u NO_COLOR AGENT_TEST_COLOR=1 "$T/mixed"
+    check "asked: a green ✓" '[[ "$OUT" == *"  $G fine"* ]]'
+    check "and a red ✗, in the checks and in the failure list" '[ "$(grep -cF "  $R broken" <<< "$OUT")" -eq 2 ]'
+    check "the failure summary still starts plain (the runner parses it)" 'grep -q "^1/2 passed, 1 failed " <<< "$OUT"'
+    check "the suite (and so what it runs) no longer has the ask" 'grep -qx unset "$T/passed-on"'
+    run env -u NO_COLOR AGENT_TEST_COLOR=1 "$T/ok"
+    check "the pass summary still starts plain" 'grep -q "^All 1 tests passed " <<< "$OUT"'
+
+    # when/then: NO_COLOR
+    run env NO_COLOR=1 AGENT_TEST_COLOR=1 "$T/mixed"
+    check "NO_COLOR wins over the ask" '[[ "$OUT" != *"$ESC"* ]]'
+
+    # when/then: on a terminal
+    run env -u NO_COLOR -u AGENT_TEST_COLOR script -qec "$T/mixed" /dev/null
+    check "on a terminal: coloured" '[[ "$OUT" == *"  $G fine"* ]]'
+}
+
+scenario_suites_drop_a_swarm_worker_s_env() {
+    echo "Scenario: a suite run from a swarm worker doesn't hand the worker's identity (SWARM_ID, SWARM_NAME, SWARM_LAUNCHER, SWARM_QUIET) to what it runs: a hook it tests could signal the real master"
+
+    # given
+    suite swenv "scenario_a() { bash -c 'echo \"\${SWARM_ID-}|\${SWARM_NAME-}|\${SWARM_LAUNCHER-}|\${SWARM_QUIET-}\"' > $T/swenv-seen; check ran true; }"
+
+    # when
+    run env SWARM_ID=real-swarm SWARM_NAME=worker SWARM_LAUNCHER=1 SWARM_QUIET=1 "$T/swenv"
+
+    # then
+    check "a child of the suite sees none of them (got: $(cat "$T/swenv-seen" 2>/dev/null))" \
+        '[ $RC -eq 0 ] && grep -qx "|||" "$T/swenv-seen"'
+}
+
+scenario_a_suite_calls_the_tools_beside_it() {
+    echo "Scenario: a suite calls the tools beside it by name, though PATH has another copy first: a worktree's suite tests that worktree, not ~/.local/bin (swarm-test called the live swarm-wait, 2026-10-29); a shim the suite adds later still wins"
+
+    # given: a worktree's bin (the lib, a suite, its tool) and a live copy of the tool first on PATH
+    # (in a dir of their own: other scenarios write suites named live, ... into $T)
+    local B="$T/beside"
+    mkdir -p "$B/wt/bin" "$B/live/bin" "$B/shim"
+    cp "$BIN_DIR/agent-test-lib" "$B/wt/bin/"
+    printf '#!/bin/bash\necho %s\n' worktree > "$B/wt/bin/agent-probe"
+    printf '#!/bin/bash\necho %s\n' live > "$B/live/bin/agent-probe"
+    printf '#!/bin/bash\necho %s\n' shim > "$B/shim/agent-probe"
+    chmod +x "$B/wt/bin/agent-probe" "$B/live/bin/agent-probe" "$B/shim/agent-probe"
+    {
+        printf '#!/bin/bash\nset -euo pipefail\n. %q\n' "$B/wt/bin/agent-test-lib"
+        printf 'scenario_a() { agent-probe > %q; PATH="%s:$PATH"; agent-probe > %q; check ran true; }\n' \
+            "$B/probe-seen" "$B/shim" "$B/probe-shimmed"
+        printf 'run_suite "probe tests" "$@"\n'
+    } > "$B/wt/bin/probe-test"
+    chmod +x "$B/wt/bin/probe-test"
+
+    # when
+    run env PATH="$B/live/bin:$PATH" "$B/wt/bin/probe-test"
+
+    # then
+    check "the worktree's tool ran (got: $(cat "$B/probe-seen" 2>/dev/null))" \
+        '[ $RC -eq 0 ] && grep -qx worktree "$B/probe-seen"'
+    check "a shim added later still comes first (got: $(cat "$B/probe-shimmed" 2>/dev/null))" \
+        'grep -qx shim "$B/probe-shimmed"'
+}
+
+scenario_teardown_kills_what_left_the_pane_trees() {
+    echo "Scenario: at exit, a process started in the private server that left its pane's tree (reparented to init, like an nvim server whose TUI quit) is killed too: it carries the server's TMUX in its environment"
+
+    # given: a suite whose pane double-forks a sleep that ignores SIGHUP (as the leaked nvim
+    # servers survive their pane): init adopts it, out of the pane's tree
+    cat > "$T/stray-pane" <<EOF
+#!/bin/bash
+( ( trap '' HUP; exec sleep 600 ) & echo \$! > $T/stray.pid )
+sleep 600
+EOF
+    chmod +x "$T/stray-pane"
+    suite strays "private_tmux strays
+scenario_a() {
+    tmux new-session -d -s s $T/stray-pane
+    wait_for '[ -s $T/stray.pid ] && under_init \$(cat $T/stray.pid)' 50 0.1
+    check 'the stray left the tree' 'under_init \$(cat $T/stray.pid)'
+}"
+
+    # when
+    run "$T/strays"
+
+    # then
+    local stray; stray=$(cat "$T/stray.pid" 2>/dev/null)
+    check "precondition: it ran, the stray left the pane's tree (rc $RC)" '[ $RC -eq 0 ] && [ -n "$stray" ]'
+    check "the stray is gone" 'wait_for "! kill -0 $stray 2>/dev/null" 20 0.1'
+    kill -9 "$stray" 2>/dev/null || true
+}
+
+scenario_under_init_says_whether_init_adopted_a_process() {
+    echo "Scenario: under_init <pid> is true when <pid>'s parent is PID 1 or a systemd (swarm-reap's rule): systemd --user is a subreaper, so under tmux.service what leaves a pane goes to it, not to PID 1 (R2)"
+
+    # given: a suite with a daemonized tmux server (adopted by PID 1, or by systemd --user when
+    # the suite runs under tmux.service), systemd --user itself (its parent is PID 1) and a
+    # plain child of the suite's shell
+    suite adopt 'private_tmux adopt
+scenario_a() {
+    tmux new-session -d -s s
+    local server user child
+    server=$(tmux display-message -p "#{pid}")
+    user=$(pgrep -u "$(id -u)" -x systemd | head -1 || true)
+    sleep 60 & child=$!
+    check "the tmux server (its parent: $(ps -o comm= -p $(ps -o ppid= -p "$server")))" "under_init $server"
+    if [ -n "$user" ]; then check "systemd --user" "under_init $user"; fi
+    check "not a child of a shell" "! under_init $child"
+    kill "$child"
+}'
+
+    # when
+    run "$T/adopt"
+
+    # then
+    check "the tmux server is under init ($(echo "$OUT" | grep -om1 'its parent: [^)]*' || true))" \
+        'echo "$OUT" | grep -q "✓ the tmux server"'
+    check "systemd --user is, when the host has one" \
+        '! pgrep -u "$(id -u)" -x systemd >/dev/null || echo "$OUT" | grep -q "✓ systemd --user"'
+    check "a child of a shell isn't" 'echo "$OUT" | grep -q "✓ not a child of a shell"'
+    check "the suite passed (rc $RC)" '[ $RC -eq 0 ]'
+}
+
+scenario_an_interrupted_suite_still_cleans_up() {
+    echo "Scenario: a suite stopped by SIGTERM (timeout, a killed runner) still kills its panes' processes and its private server"
+
+    # given: a suite whose scenario starts a pane, then waits
+    suite halted "private_tmux halted
+scenario_a() {
+    tmux new-session -d -s s 'sleep 600'
+    echo \"\$TEST_TMUX_SOCK\" > $T/halted.sock
+    tmux display-message -p -t s '#{pane_pid}' > $T/halted.pane
+    for i in \$(seq 300); do sleep 0.1; done
+}"
+    "$T/halted" > /dev/null 2>&1 &
+    local suite=$! pane sock
+    wait_for "[ -s '$T/halted.pane' ]" 50 0.1 || true
+    pane=$(cat "$T/halted.pane" 2>/dev/null); sock=$(cat "$T/halted.sock" 2>/dev/null)
+
+    # when
+    kill -TERM "$suite"
+    wait "$suite" 2>/dev/null || true
+
+    # then
+    check "precondition: its pane ran" '[ -n "$pane" ] && [ -n "$sock" ]'
+    check "the pane's process is gone" 'wait_for "! kill -0 $pane 2>/dev/null" 20 0.1'
+    check "its private server is gone" '! tmux -L "$sock" -f /dev/null has-session 2>/dev/null'
+    kill -9 "$pane" 2>/dev/null || true
+}
+
+scenario_tty_run_runs_a_command_on_a_terminal() {
+    echo "Scenario: tty_run <command> [args...] runs it on a terminal (script's pty: GNU script -qec on Linux, BSD script -q /dev/null on macOS, which has no -c), arguments kept whole; its output comes back (the Mac's dotfiles session, 2026-11-16: devs-test's title check called GNU script on the Mac)"
+
+    # given: a command that says whether its stdout is a terminal, and echoes an argument
+    printf '#!/bin/sh\n[ -t 1 ] && echo "tty: $1" || echo "no tty: $1"\n' > "$T/where"
+    chmod +x "$T/where"
+    local out
+
+    # when
+    out=$(tty_run "$T/where" "two words" 2>&1) || true
+
+    # then
+    check "on a terminal, its argument whole (got: $out)" 'echo "$out" | tr -d "\r" | grep -qx "tty: two words"'
+}
+
+scenario_tty_run_drops_the_eof_echo_and_keeps_the_exit_code() {
+    echo "Scenario: tty_run drops the ^D and two backspaces BSD script echoes first when its stdin isn't a terminal (it reads EOF and passes a ^D into the pty), and keeps script's exit code (the Mac's dotfiles session, 2026-11-16: 'got: ^Dtty: two words')"
+
+    # given: a script that echoes as BSD script does, then fails with 3
+    mkdir -p "$T/fakebin"
+    printf '#!/bin/sh\nprintf "^D\\b\\bhello\\nworld\\n"\nexit 3\n' > "$T/fakebin/script"
+    chmod +x "$T/fakebin/script"
+    local out rc=0
+
+    # when
+    out=$(PATH="$T/fakebin:$PATH" tty_run anything) || rc=$?
+
+    # then
+    check "the output without the echo (got: $(printf '%s' "$out" | od -c | head -1))" '[ "$out" = "$(printf "hello\nworld")" ]'
+    check "script's exit code (got $rc)" '[ "$rc" = 3 ]'
+}
+
+scenario_jqe_fails_on_empty_input() {
+    echo "Scenario: jqe <filter> [file]: like jq -e on the last JSON value, but empty input fails (jq 1.6's -e passes it), and jq options pass through (F19)"
+
+    # given
+    local f="$T/v.json"
+    echo '{"a": 1}' > "$f"; printf '{"a": 1}\n{"a": 2}\n' > "$T/lines.jsonl"; : > "$T/empty"
+
+    # when/then
+    check "true on a file" 'jqe ".a == 1" "$f"'
+    check "false on a file" '! jqe ".a == 2" "$f"'
+    check "an empty file fails" '! jqe "true" "$T/empty"'
+    check "empty piped input fails" '! printf "" | jqe .'
+    check "JSON lines: the last value" 'jqe ".a == 2" "$T/lines.jsonl"'
+    check "--arg and --argjson pass through" 'jqe --arg x 1 --argjson y 1 "(.a | tostring) == \$x and .a == \$y" "$f"'
+}
+
+scenario_no_suite_uses_bare_jq_e() {
+    echo "Scenario: no suite checks with a bare jq -e, which passes empty input: they use jqe (a deliberate one carries '# bare jq -e:' and its reason) (F19)"
+
+    # when
+    local bare
+    bare=$(cd "$BIN_DIR" && grep -nE "jq -e +[\"'.\$-]" -- *-test | grep -v '# bare jq -e:' | grep -vE '^[^:]+:[0-9]+:\s*#' || true)  # bare jq -e: the lint's own pattern
+
+    # then
+    check "none (found: ${bare:-none})" '[ -z "$bare" ]'
+}
+
+scenario_failing_check_fails_the_suite() {
+    echo "Scenario: a failing check makes the suite exit non-zero and lists it"
+
+    # given
+    suite bad 'scenario_a() { check "fine" true; check "broken" false; }'
+
+    # when
+    run "$T/bad"
+
+    # then
+    check "exit 1 (one failure)" '[ $RC -eq 1 ]'
+    check "counts" 'echo "$OUT" | grep -qx "1/2 passed, 1 failed ✗"'
+    check "names the failure in the summary" '[ "$(echo "$OUT" | grep -c "✗ broken")" -eq 2 ]'
+}
+
+scenario_one_scenario_and_list() {
+    echo "Scenario: <name> runs one scenario, --list lists them, an unknown name exits 1"
+
+    # given
+    suite pick 'scenario_first() { check "first ran" true; }
+scenario_second() { check "second ran" true; }'
+
+    # when/then
+    run "$T/pick" second
+    check "only the named scenario ran" 'echo "$OUT" | grep -q "second ran" && ! echo "$OUT" | grep -q "first ran"'
+    run "$T/pick" --list
+    check "--list shows both" 'echo "$OUT" | grep -qx "  first" && echo "$OUT" | grep -qx "  second"'
+    run "$T/pick" nope
+    check "unknown scenario exits 1" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Unknown scenario: nope"'
+    run "$T/pick" --help
+    check "--help prints the header comment" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "a throwaway suite"'
+}
+
+scenario_several_names_run_in_order() {
+    echo "Scenario: several names run those scenarios in the given order, with one summary"
+
+    # given
+    suite many 'scenario_first() { check "first ran" true; }
+scenario_second() { check "second ran" true; }
+scenario_third() { check "third ran" false; }'
+
+    # when/then
+    run "$T/many" third first
+    check "the named scenarios ran, in the given order" \
+        '[ "$(echo "$OUT" | grep -o "[a-z]* ran" | sort -u | wc -l)" -eq 2 ] &&
+         [ "$(echo "$OUT" | grep -n "third ran" | head -1 | cut -d: -f1)" -lt "$(echo "$OUT" | grep -n "first ran" | head -1 | cut -d: -f1)" ]'
+    check "the other one didn't" '! echo "$OUT" | grep -q "second ran"'
+    check "one summary for both" '[ "$(echo "$OUT" | grep -c "passed")" -eq 1 ] && echo "$OUT" | grep -qx "1/2 passed, 1 failed ✗"'
+    check "exit code = failed checks" '[ $RC -eq 1 ]'
+}
+
+scenario_unknown_name_among_several_runs_nothing() {
+    echo "Scenario: an unknown name among several exits 1 before any scenario runs"
+
+    # given
+    suite typo 'scenario_first() { check "first ran" true; }'
+
+    # when
+    run "$T/typo" first nope
+
+    # then
+    check "exit 1, names the unknown one" '[ $RC -eq 1 ] && echo "$OUT" | grep -q "Unknown scenario: nope"'
+    check "the known one didn't run" '! echo "$OUT" | grep -q "first ran"'
+}
+
+scenario_suite_setup_runs_once_before_the_first_scenario() {
+    echo "Scenario: suite_setup runs once, before the first scenario, only when scenarios run"
+
+    # given: a setup that counts its calls; scenarios that see what it made
+    suite setup "suite_setup() { echo x >> $T/setup-calls; touch $T/setup-made; }
+scenario_a() { check 'a sees the setup' '[ -e $T/setup-made ]'; }
+scenario_b() { check 'b sees the setup' '[ -e $T/setup-made ]'; }"
+
+    # when/then
+    rm -f "$T/setup-calls" "$T/setup-made"
+    run "$T/setup"
+    check "every scenario saw it" '[ $RC -eq 0 ] && echo "$OUT" | grep -qx "All 2 tests passed ✓"'
+    check "called once for the whole run" '[ "$(wc -l < "$T/setup-calls")" -eq 1 ]'
+    rm -f "$T/setup-calls" "$T/setup-made"
+    run "$T/setup" b a
+    check "called once for several names" '[ $RC -eq 0 ] && [ "$(wc -l < "$T/setup-calls")" -eq 1 ]'
+    rm -f "$T/setup-calls"
+    run "$T/setup" --list; run "$T/setup" --help; run "$T/setup" nope
+    check "not called for --list, --help or an unknown name" '[ ! -e "$T/setup-calls" ]'
+}
+
+scenario_failing_suite_setup_aborts_the_suite() {
+    echo "Scenario: a failing suite_setup aborts the suite, says so, and still tears down"
+
+    # given
+    suite badsetup "suite_setup() { false; touch $T/after-false; }
+suite_teardown() { touch $T/badsetup-td; }
+scenario_a() { check 'a ran' true; }"
+
+    # when
+    rm -f "$T/badsetup-td" "$T/after-false"
+    run "$T/badsetup"
+
+    # then
+    check "exit non-zero" '[ $RC -ne 0 ]'
+    check "says the setup failed" 'echo "$OUT" | grep -q "suite_setup failed"'
+    check "stopped at the failing command" '[ ! -e "$T/after-false" ]'
+    check "no scenario ran" '! echo "$OUT" | grep -q "a ran"'
+    check "teardown ran" '[ -e "$T/badsetup-td" ]'
+}
+
+scenario_check_host_answers_ready_by_default() {
+    echo "Scenario: --check-host prints ready and exits 0, running nothing, when the suite defines no check"
+
+    # given
+    suite plainhost "suite_setup() { touch $T/plainhost-setup; }
+scenario_a() { check 'a ran' true; }"
+
+    # when
+    run "$T/plainhost" --check-host
+
+    # then
+    check "ready, exit 0" '[ $RC -eq 0 ] && [ "$OUT" = ready ]'
+    check "no setup, no scenario" '[ ! -e "$T/plainhost-setup" ]'
+}
+
+scenario_check_host_runs_the_suite_s_check() {
+    echo "Scenario: --check-host runs suite_check_host: its exit code and what it prints come back"
+
+    # given
+    suite nothost "suite_check_host() { if [ -e $T/ready ]; then echo ready; else echo 'not ready: missing x' >&2; return 1; fi; }
+scenario_a() { check 'a ran' true; }"
+
+    # when/then
+    rm -f "$T/ready"
+    run "$T/nothost" --check-host
+    check "not ready: exit 1, the reason" '[ $RC -eq 1 ] && [ "$OUT" = "not ready: missing x" ]'
+    touch "$T/ready"
+    run "$T/nothost" --check-host
+    check "ready: exit 0" '[ $RC -eq 0 ] && [ "$OUT" = ready ]'
+}
+
+scenario_opt_in_live_scenarios() {
+    echo "Scenario: live_* scenarios run only with AGENT_TEST_LIVE=1"
+
+    # given
+    suite live 'scenario_live_real_agent() { check "live ran" true; }
+scenario_plain() { check "plain ran" true; }'
+
+    # when/then
+    run "$T/live"
+    check "skipped by default, and says so" \
+        '! echo "$OUT" | grep -q "live ran" && echo "$OUT" | grep -q "Skipped 1 live scenario"'
+    RC=0; OUT=$(AGENT_TEST_LIVE=1 "$T/live" 2>&1) || RC=$?
+    check "run with AGENT_TEST_LIVE=1" 'echo "$OUT" | grep -q "live ran"'
+}
+
+scenario_private_tmux_is_isolated_and_torn_down() {
+    echo "Scenario: private_tmux points bare tmux at a private, config-less server, killed on exit"
+
+    # given: a suite that starts a session through the shim and reports what it sees
+    suite iso 'private_tmux iso
+scenario_a() {
+    tmux new-session -d -s probe
+    echo "SOCK=$TEST_TMUX_SOCK"
+    echo "SHIM=$(command -v tmux)"
+    echo "OPT=$(tmux show-options -gv @continuum-restore 2>/dev/null)"
+    check "session exists" "tmux has-session -t probe"
+}'
+
+    # when
+    run "$T/iso"
+
+    # then
+    local sock shim
+    sock=$(echo "$OUT" | sed -n 's/^SOCK=//p'); shim=$(echo "$OUT" | sed -n 's/^SHIM=//p')
+    check "the suite passed" '[ $RC -eq 0 ]'
+    check "socket named after the suite" '[[ "$sock" == iso-* ]]'
+    check "tmux resolved to the shim, not the real binary" '[ "$shim" != "$(command -v tmux)" ]'
+    check "no user config loaded (-f /dev/null)" 'echo "$OUT" | grep -qx "OPT="'
+    check "server process gone on exit" '! pgrep -f -- "-L $sock " >/dev/null'
+    check "socket file removed" '[ ! -e "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$sock" ]'
+    check "shim dir removed" '[ ! -e "$(dirname "$shim")" ]'
+}
+
+scenario_private_tmux_reset_leaves_room_for_a_fresh_server() {
+    echo "Scenario: private_tmux_reset kills the private server, waits for it to exit, removes its socket"
+
+    # given: a suite that starts a server, resets it, and starts another
+    suite reset 'private_tmux reset
+scenario_a() {
+    tmux new-session -d -s one
+    local pid sock="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$TEST_TMUX_SOCK"
+    pid=$(tmux display-message -p "#{pid}")
+    private_tmux_reset
+    check "the old server is gone" "[ ! -e /proc/$pid ]"
+    check "its socket is gone" "[ ! -e $sock ]"
+    tmux new-session -d -s two
+    check "a fresh server starts" "tmux has-session -t two && ! tmux has-session -t one"
+    private_tmux_reset
+    check "a reset with no server is fine" true
+}'
+
+    # when
+    run "$T/reset"
+
+    # then
+    check "the suite passed" '[ $RC -eq 0 ] && echo "$OUT" | grep -qx "All 4 tests passed ✓"'
+}
+
+scenario_private_tmux_kills_what_ignores_sighup() {
+    echo "Scenario: on exit, processes in the private server's panes die even if they ignore SIGHUP"
+
+    # given: a pane whose child ignores SIGHUP, as claude and muse do (N18)
+    suite hup "private_tmux hup
+scenario_a() {
+    tmux new-session -d -s s \"bash -c 'trap \\\"\\\" HUP; sleep 9000 & echo \\\$! > $T/hup.pid; wait'\"
+    check 'child started' 'wait_for \"[ -s $T/hup.pid ]\"'
+}"
+
+    # when
+    run "$T/hup"
+
+    # then
+    local pid
+    pid=$(cat "$T/hup.pid" 2>/dev/null)
+    check "the child was running" '[ -n "$pid" ]'
+    check "the child is gone after the suite exits" '! kill -0 "$pid" 2>/dev/null'
+    [ -n "$pid" ] && kill -KILL "$pid" 2>/dev/null || true
+}
+
+scenario_fake_remote_is_another_host() {
+    echo "Scenario: fake_remote <alias> is a second host: its own swarm root (for exec and for its panes), its own /tmp/swarm, and its own tmux; like ssh, a call there reads all of its stdin and exec forwards it; all gone after the suite"
+
+    # given: a suite with a fake remote 'far' that reports what it sees to $T
+    suite far 'private_tmux far-lib
+fake_remote far
+export PATH="$FAR_ROOT/bin:$PATH"
+scenario_a() {
+    echo "$FAR_ROOT" > "$T/far-root"
+    tmux-remote exec far "echo exec > \$SWARM_ROOT/probe-exec-$$; echo stray > /tmp/swarm/probe-stray-$$"
+    tmux-remote --server far new-window -d "trap \"\" HUP; echo pane > \$SWARM_ROOT/probe-pane-$$; exec sleep 600"
+    wait_for "[ -s $FAR_ROOT/swarm/probe-pane-$$ ]" 50 0.1 || true
+    cat "$FAR_ROOT/swarm/probe-exec-$$" "$FAR_ROOT/swarm/probe-pane-$$" > "$T/far-probes" 2>/dev/null || true
+    cat "$FAR_ROOT/stray/probe-stray-$$" > "$T/far-stray" 2>/dev/null || true
+    ls "$SWARM_ROOT/probe-exec-$$" "$SWARM_ROOT/probe-pane-$$" /tmp/swarm/probe-stray-$$ > "$T/here-probes" 2>/dev/null || true
+    rm -f /tmp/swarm/probe-stray-$$
+    tmux new-session -d -s here
+    tmux-remote --server far list-panes -a -F "#{session_name}" | sort -u > "$T/far-sessions"
+    tmux-remote --server local list-panes -a -F "#{session_name}" | sort -u > "$T/local-sessions"
+    printf "1\n2\n3\n" > "$T/lines"; : > "$T/iterations"
+    while read -r l; do
+        echo "$l" >> "$T/iterations"
+        tmux-remote --server far list-panes -a > /dev/null
+    done < "$T/lines"
+    echo hi | tmux-remote exec far cat > "$T/forwarded"
+    tmux-remote resolve-pane far:%3 > "$T/resolved"
+    "$FAR_TMUX" list-panes -a -F "#{pane_pid}" > "$T/far-pids"
+}'
+
+    # when
+    run env T="$T" "$T/far"
+
+    # then
+    local root; root=$(cat "$T/far-root" 2>/dev/null) || true
+    check "precondition: the suite ran (rc $RC)" '[ $RC -eq 0 ] && [ -n "$root" ]'
+    check "exec and a pane there write to its swarm root, FAR_ROOT/swarm (got: $(tr "\n" " " 2>/dev/null < "$T/far-probes"))" \
+        '[ "$(cat "$T/far-probes")" = "$(printf "exec\npane")" ]'
+    check "its /tmp/swarm is FAR_ROOT/stray" '[ "$(cat "$T/far-stray" 2>/dev/null)" = stray ]'
+    check "not to this host's" '[ ! -s "$T/here-probes" ]'
+    check "its tmux is another server" \
+        'grep -qx main "$T/far-sessions" && ! grep -qx here "$T/far-sessions" && grep -qx here "$T/local-sessions" && ! grep -qx main "$T/local-sessions"'
+    check "like ssh, a call there reads all of its stdin: a while-read loop runs once (got: $(tr "\n" " " 2>/dev/null < "$T/iterations"))" \
+        '[ "$(cat "$T/iterations")" = 1 ]'
+    check "exec forwards its stdin" '[ "$(cat "$T/forwarded")" = hi ]'
+    check "resolve-pane names it a remote" '[ "$(cat "$T/resolved")" = "$(printf "far\tfar.host\t%%3")" ]'
+    check "after the suite: its panes' processes are gone" \
+        '[ -s "$T/far-pids" ] && ! kill -0 $(cat "$T/far-pids") 2>/dev/null'
+    check "and its root" '[ -n "$root" ] && [ ! -e "$root" ]'
+}
+
+scenario_suite_teardown_runs_on_exit() {
+    echo "Scenario: suite_teardown runs on exit, even after a failure"
+
+    # given
+    suite td "suite_teardown() { touch $T/td-ran; }
+scenario_a() { check 'boom' false; }"
+
+    # when
+    run "$T/td"
+
+    # then
+    check "teardown ran" '[ -e "$T/td-ran" ]'
+}
+
+run_suite "agent-test-lib tests" "$@"

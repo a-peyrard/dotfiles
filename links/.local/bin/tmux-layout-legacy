@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""tmux-layout-legacy — make a tmux 3.8 resurrect save restorable by tmux 3.7 (D28's rollback)
+
+Usage: tmux-layout-legacy [--dry-run] [SAVE]
+
+tmux 3.8 writes #{window_layout} as JSON ({"V":2,…}); tmux 3.7's select-layout refuses it
+("invalid layout"), so resurrect brings split windows back as 80x1 panes. This rewrites each
+window line's layout in the old format, the one 3.8a itself gives a control client without
+new-layouts (tmux -C list-windows): sizes and offsets kept, floating panes dropped (3.7 has
+none), the checksum tmux checks. Lines with an old-format layout and every other line stay as
+they are.
+
+SAVE defaults to resurrect's last save (its `last` link, in ~/.tmux/resurrect if that folder
+exists, else ${XDG_DATA_HOME:-~/.local/share}/tmux/resurrect). The rewritten save goes beside
+it as <name>-legacy.txt; when SAVE is the default, `last` then points at it (the original
+stays). A save with no 3.8 layout: nothing written.
+
+  --dry-run   show each window's old-format layout, write nothing
+
+Run it after the 3.8 server's stop (its ExecStop saves once more), before starting 3.7.
+"""
+import json
+import os
+import sys
+from pathlib import Path
+
+NEW_FORMAT = '{"V":'
+LAYOUT_FIELD = 6  # window\tsession\tindex\t:name\tactive\t:flags\tlayout\t…
+
+
+class LayoutError(Exception):
+    pass
+
+
+def resurrect_dir() -> Path:
+    """resurrect's default save folder (scripts/helpers.sh: default_resurrect_dir)."""
+    home = Path.home()
+    if (home / ".tmux" / "resurrect").is_dir():
+        return home / ".tmux" / "resurrect"
+    data = os.environ.get("XDG_DATA_HOME") or str(home / ".local" / "share")
+    return Path(data) / "tmux" / "resurrect"
+
+
+def tiled(cell: dict) -> dict | None:
+    """The cell without its floating panes; a node left with one child becomes that child
+    (layout-custom.c: layout_custom_copy_layout)."""
+    if cell["t"] == "p":
+        return None if "z" in cell else cell
+    children = [c for c in (tiled(child) for child in cell["c"]) if c is not None]
+    if not children:
+        return None
+    if len(children) == 1:
+        return children[0]
+    return {**cell, "c": children}
+
+
+def v1(cell: dict) -> str:
+    """One cell in the old format (layout-custom.c: layout_append_v1)."""
+    text = f"{cell['w']}x{cell['h']},{cell['x']},{cell['y']}"
+    if cell["t"] == "p":
+        return f"{text},{cell['I'].lstrip('%')}"
+    opening, closing = "{}" if cell["t"] == "h" else "[]"
+    return text + opening + ",".join(v1(child) for child in cell["c"]) + closing
+
+
+def checksum(text: str) -> int:
+    """layout-custom.c: layout_checksum, a 16-bit rotate-and-add."""
+    csum = 0
+    for byte in text.encode():
+        csum = ((csum >> 1) + ((csum & 1) << 15) + byte) & 0xFFFF
+    return csum
+
+
+def legacy(layout: str) -> str:
+    """A 3.8 JSON layout in the old format; what 3.8a's layout_dump gives an old client."""
+    try:
+        root = tiled(json.loads(layout)["L"])
+        if root is None:
+            raise LayoutError("no tiled pane")
+        body = v1({**root, "x": 0, "y": 0})
+    except (ValueError, KeyError, TypeError) as e:
+        raise LayoutError(f"unreadable layout ({e.__class__.__name__}: {e})") from None
+    return f"{checksum(body):04x},{body}"
+
+
+def convert(lines: list[str]) -> tuple[list[str], list[str]]:
+    """The save's lines with old-format layouts, and one note per window converted."""
+    out, notes = [], []
+    for line in lines:
+        fields = line.rstrip("\n").split("\t")
+        if fields[0] != "window" or len(fields) <= LAYOUT_FIELD or not fields[LAYOUT_FIELD].startswith(NEW_FORMAT):
+            out.append(line)
+            continue
+        where = f"{fields[1]}:{fields[2]}"
+        try:
+            fields[LAYOUT_FIELD] = legacy(fields[LAYOUT_FIELD])
+        except LayoutError as e:
+            raise LayoutError(f"window {where}: {e}") from None
+        notes.append(f"  window {where}: {fields[LAYOUT_FIELD]}")
+        out.append("\t".join(fields) + "\n")
+
+    return out, notes
+
+
+def main(argv: list[str]) -> int:
+    args = [a for a in argv if a != "--dry-run"]
+    dry_run = len(args) != len(argv)
+    if args and args[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0
+    if len(args) > 1 or (args and args[0].startswith("-")):
+        print("usage: tmux-layout-legacy [--dry-run] [SAVE]", file=sys.stderr)
+        return 2
+
+    last = None if args else resurrect_dir() / "last"
+    save = Path(args[0]) if args else last.resolve()
+    try:
+        lines = save.read_text().splitlines(keepends=True)
+        out, notes = convert(lines)
+    except (OSError, LayoutError) as e:
+        print(f"tmux-layout-legacy: {save}: {e}", file=sys.stderr)
+        return 1
+
+    if not notes:
+        print(f"{save.name}: nothing to convert (no 3.8 layout)")
+        return 0
+    print("\n".join(notes))
+    if dry_run:
+        print(f"(dry run: {save.name} unchanged)")
+        return 0
+
+    target = save.with_name(f"{save.stem}-legacy{save.suffix}")
+    target.write_text("".join(out))
+    if last is not None:
+        tmp = last.with_name("last.tmp")
+        tmp.unlink(missing_ok=True)
+        tmp.symlink_to(target.name)
+        tmp.replace(last)
+    plural = "" if len(notes) == 1 else "s"
+    pointed = "; last → it" if last is not None else ""
+    print(f"{len(notes)} layout{plural} in the old format: {target}{pointed}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

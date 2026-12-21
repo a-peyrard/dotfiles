@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+# swarm-reap — Find and kill orphaned agent processes (the swarm leak GC)
+#
+# Usage: swarm-reap [--kill] [--comms a,b,c]
+#
+# An agent process is "orphaned" when it is no longer owned by any live tmux pane:
+# its pane/window was closed but the process survived SIGHUP and reparented to the
+# tmux server (tty=?), so it keeps running headless forever, burning CPU and
+# memory. `swarm-close` cannot see
+# these because it reaps *panes*, not *processes*; and launchers that bypass
+# `swarm-spawn`'s panes.txt leave no record at all. This catches them regardless of
+# how they were spawned.
+#
+# It also lists the swarm folders nothing needs any more (§ Swarm folders below), which --kill
+# removes.
+#
+# Default is a DRY RUN (list only). Pass --kill to actually terminate.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+# Default agent names: the engine table's (agent-hooks-lib's AGENT_ENGINE_COMMS); swarm_root, agent_servers.
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"
+AGENT_COMMS_DEFAULT=$(printf '%s\n' $AGENT_ENGINE_COMMS | sort | paste -sd,)
+
+if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
+    cat << HELP
+Usage: swarm-reap [--kill] [--comms a,b,c]
+
+Find agent processes orphaned from the tmux pane tree (survived their pane's
+death and reparented to the tmux server) and optionally kill them. Also find the
+swarm folders nothing needs (~/.cache/agent-sessions/swarm/<id>/: no live pane, its
+workers' or its master's, and nothing in it changed for 7 days) and optionally
+remove them.
+
+Options:
+  --kill           Actually terminate (SIGTERM, wait 3s, then SIGKILL survivors),
+                   and remove the swarm folders listed.
+                   Default is a dry run that only lists the orphans and folders.
+  --comms a,b,c    Comma-separated process names treated as agents.
+                   Default: $AGENT_COMMS_DEFAULT
+
+Orphan = an agent process whose DIRECT PARENT is the tmux server (the fingerprint
+of a pane-death survivor) and which is not itself a live pane; or one whose parent
+is init or systemd (a dead tmux server hands its children there) and whose
+environment has TMUX_PANE (it was born in a pane). Agents in live panes,
+daemon-supervised agents (e.g. a bot runner's claude children) and services started
+outside tmux are never matched.
+
+Swarm folder kept = a worker in its panes.txt or the master_pane of its meta.txt is a
+live pane (here, or on the worker's host: a host that doesn't answer, or the laptop,
+counts as live), or something in it changed in the last SWARM_PRUNE_DAYS days (7).
+/tmp/swarm's folders, from before the swarm root, are left to /tmp's cleanup.
+
+Examples:
+  swarm-reap                 # list orphans (safe, no kills)
+  swarm-reap --kill          # reap them
+  swarm-reap --comms muse,muse.real --kill
+HELP
+    exit 0
+fi
+
+do_kill=false
+comms="$AGENT_COMMS_DEFAULT"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --kill) do_kill=true; shift ;;
+        --comms) comms="$2"; shift 2 ;;
+        *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+done
+
+# ---------------------------------------------------------------------------
+# Swarm folders (swarm_root: ~/.cache/agent-sessions/swarm/<id>/). The tools remove one only
+# on swarm-close --cleanup, and nothing ages them out (they left /tmp for that: its cleanup
+# broke swarms 4 days old). One whose panes are all gone (its workers in panes.txt, here or on
+# their host, and its meta.txt's master_pane) and in which nothing changed for
+# SWARM_PRUNE_DAYS days is listed, and removed with --kill. A host that doesn't answer, and
+# the laptop, which nothing reaches, keep their swarms. /tmp/swarm's folders are tmpwatch's.
+# ---------------------------------------------------------------------------
+prune_days="${SWARM_PRUNE_DAYS:-7}"
+laptop=""
+laptop_known=false
+declare -A panes_on=()   # host -> its live pane ids, one a line; "?" when it didn't answer
+
+# pane_alive <host> <pane> — the pane is live there, or the host can't tell
+pane_alive() {
+    local srv="$1" out
+    if [ -z "${panes_on[$srv]+x}" ]; then
+        if [ "$srv" = local ]; then
+            out=$(tmux list-panes -a -F '#{pane_id}' 2>/dev/null; echo answered)
+        else
+            $laptop_known || { laptop=$(agent_servers --laptop); laptop_known=true; }
+            out=""
+            [ "$srv" = "$laptop" ] ||
+                out=$(tmux-remote exec "$srv" "tmux list-panes -a -F '#{pane_id}' 2>/dev/null; echo answered" 2>/dev/null) || true
+        fi
+        if [ "$(tail -1 <<< "$out")" = answered ]; then panes_on[$srv]="$out"; else panes_on[$srv]="?"; fi
+    fi
+    [ "${panes_on[$srv]}" = "?" ] || grep -qx -- "$2" <<< "${panes_on[$srv]}"
+}
+
+# folder_live <folder> — a pane of its swarm is live
+folder_live() {
+    local _n srv pane master
+    if [ -f "$1/panes.txt" ]; then
+        # on fd 3: tmux-remote (ssh) reads stdin
+        while IFS=: read -r -u 3 _n srv pane; do
+            [ -n "$pane" ] || continue
+            pane_alive "${srv:-local}" "$pane" && return 0
+        done 3< <(swarm_panes "$1/panes.txt")
+    fi
+    master=$(sed -n 's/^master_pane=//p' "$1/meta.txt" 2>/dev/null | head -1)
+    [ -n "$master" ] && pane_alive local "$master"
+}
+
+stale_folders=()
+for d in "$(swarm_root)"/*/; do
+    [ -d "$d" ] || continue
+    d="${d%/}"
+    [ -z "$(find "$d" -mmin "-$((prune_days * 1440))" -print -quit 2>/dev/null)" ] || continue
+    folder_live "$d" || stale_folders+=("$d")
+done
+
+if [ ${#stale_folders[@]} -gt 0 ]; then
+    echo "Swarm folders with no live pane, unchanged for ${prune_days} days:"
+    printf '  %s\n' "${stale_folders[@]}"
+    if $do_kill; then
+        rm -rf -- "${stale_folders[@]}"
+        echo "Removed ${#stale_folders[@]} swarm folders."
+    else
+        echo "(dry run — re-run with --kill to remove them)"
+    fi
+    echo
+fi
+
+# Agent comm set as a lookup (exact match on the last part of ps's comm).
+declare -A is_agent=()
+IFS=',' read -ra _c <<< "$comms"
+for c in "${_c[@]}"; do [ -n "$c" ] && is_agent["$c"]=1; done
+
+# ---------------------------------------------------------------------------
+# Build the process table once: pid -> ppid, pid -> comm, ppid -> children.
+# ---------------------------------------------------------------------------
+declare -A ppid_of=()
+declare -A comm_of=()
+declare -A children_of=()
+
+while read -r pid ppid comm; do
+    [ -z "$pid" ] && continue
+    ppid_of["$pid"]="$ppid"
+    comm_of["$pid"]="$comm"
+    children_of["$ppid"]+=" $pid"
+done < <(ps -eo pid=,ppid=,comm=)
+
+# ---------------------------------------------------------------------------
+# Orphan signature: an agent whose DIRECT PARENT is the tmux server itself.
+# That is the fingerprint of a pane-death survivor — the pane sent SIGHUP on
+# close, the agent ignored it and survived, and the kernel reparented it to the
+# tmux server (which forked it). This is deliberately precise:
+#   - a legit agent in a LIVE pane is also a child of the server, but its pid IS
+#     a live pane pid → excluded below;
+#   - a daemon-supervised agent (e.g. a bot runner's `claude` children, parented to
+#     its supervisor loop — NOT the tmux server) is never matched.
+# An earlier "not reachable from any live pane" heuristic over-captured and once
+# killed a bot runner's live agents; do not reintroduce it.
+# ---------------------------------------------------------------------------
+
+declare -A live_pane_pids=()
+while read -r pane_pid; do
+    [ -n "$pane_pid" ] && live_pane_pids["$pane_pid"]=1
+done < <(tmux list-panes -a -F '#{pane_pid}' 2>/dev/null || true)
+
+# A tmux server that died hands its children to init, or to a subreaper (systemd
+# --user): an agent parented there whose environment has TMUX_PANE was born in a pane
+# and nothing owns it any more (finding 4: workers of relic, a retired runtime, alive 108
+# days under PID 1).
+# A service started outside tmux has no TMUX_PANE and is never matched.
+declare -A init_pids=([1]=1)
+for pid in "${!comm_of[@]}"; do
+    [ "${comm_of[$pid]##*/}" = systemd ] && init_pids["$pid"]=1
+done
+# Its environment: /proc on Linux. macOS has no /proc: `ps -E` prints a process's environment
+# after its arguments when it can (the Mac, 2026-11-12: a child of the caller's session, not
+# another pane's shell), values with spaces in them, so only " TMUX_PANE=%N" matches; none
+# readable: not flagged (never a false match).
+born_in_a_pane() {
+    if [ -d /proc ]; then
+        tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null | grep -q '^TMUX_PANE='
+    else
+        ps -E -ww -o command= -p "$1" 2>/dev/null | grep -qE ' TMUX_PANE=%[0-9]+'
+    fi
+}
+
+# The tmux servers: Linux's ps titles one "tmux: server"; macOS's prints the executable's path,
+# so there a server is a tmux under init (it daemonizes), a client a tmux under a shell.
+declare -A tmux_server_pids=()
+for pid in "${!comm_of[@]}"; do
+    if [ "${comm_of[$pid]}" = "tmux: server" ] ||
+        { [ "${comm_of[$pid]##*/}" = tmux ] && [ -n "${init_pids[${ppid_of[$pid]:-}]:-}" ]; }; then
+        tmux_server_pids["$pid"]=1
+    fi
+done
+
+# Orphan roots: agent + parented to the tmux server + not itself a live pane, or
+# agent + parented to init + born in a pane.
+# Subtrees (e.g. muse -> muse.real) are collected from each root below.
+orphan_roots=()
+for pid in "${!comm_of[@]}"; do
+    [ -n "${is_agent[${comm_of[$pid]##*/}]:-}" ] || continue   # macOS ps: a full path
+    parent="${ppid_of[$pid]:-}"
+    if [ -n "${tmux_server_pids[$parent]:-}" ]; then
+        [ -n "${live_pane_pids[$pid]:-}" ] && continue
+    elif [ -z "${init_pids[$parent]:-}" ] || ! born_in_a_pane "$pid"; then
+        continue
+    fi
+    orphan_roots+=("$pid")
+done
+
+if [ ${#orphan_roots[@]} -eq 0 ]; then
+    echo "No orphaned agent processes found."
+    exit 0
+fi
+
+# Expand each root to its full subtree (the processes we will signal).
+declare -A reap=()
+collect_subtree() {
+    local root="$1" queue=("$1") cur kid
+    while [ ${#queue[@]} -gt 0 ]; do
+        cur="${queue[0]}"; queue=("${queue[@]:1}")
+        [ -n "${reap[$cur]:-}" ] && continue
+        reap["$cur"]=1
+        for kid in ${children_of[$cur]:-}; do queue+=("$kid"); done
+    done
+}
+for r in "${orphan_roots[@]}"; do collect_subtree "$r"; done
+
+# ---------------------------------------------------------------------------
+# Report.
+# ---------------------------------------------------------------------------
+echo "Orphaned agent processes (pane-death survivors: under the tmux server, or under init once it died):"
+printf '  %-9s %-16s %-10s %s\n' PID COMM ELAPSED CWD
+for r in "${orphan_roots[@]}"; do
+    etime=$(ps -o etime= -p "$r" 2>/dev/null | tr -d ' ')
+    cwd=$(readlink "/proc/$r/cwd" 2>/dev/null || lsof -a -d cwd -p "$r" -Fn 2>/dev/null | sed -n 's/^n//p')
+    printf '  %-9s %-16s %-10s %s\n' "$r" "${comm_of[$r]}" "${etime:-?}" "${cwd:-?}"
+done
+echo "Roots: ${#orphan_roots[@]}   Processes in subtrees: ${#reap[@]}"
+
+if ! $do_kill; then
+    echo
+    echo "(dry run — re-run with --kill to terminate)"
+    exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Reap: SIGTERM whole set, wait, SIGKILL survivors, verify.
+# ---------------------------------------------------------------------------
+pids=("${!reap[@]}")
+echo
+echo "Sending SIGTERM to ${#pids[@]} processes..."
+for pid in "${pids[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+sleep 3
+
+survivors=()
+for pid in "${pids[@]}"; do kill -0 "$pid" 2>/dev/null && survivors+=("$pid"); done
+if [ ${#survivors[@]} -gt 0 ]; then
+    echo "SIGKILL ${#survivors[@]} survivors..."
+    for pid in "${survivors[@]}"; do kill -KILL "$pid" 2>/dev/null || true; done
+    sleep 2
+fi
+
+still=0
+for pid in "${pids[@]}"; do kill -0 "$pid" 2>/dev/null && still=$((still + 1)); done
+reaped=$(( ${#pids[@]} - still ))
+echo "Reaped $reaped processes."
+if [ "$still" -gt 0 ]; then
+    echo "WARNING: $still still alive (likely stuck in uninterruptible I/O — re-run shortly)." >&2
+    exit 1
+fi

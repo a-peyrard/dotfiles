@@ -1,0 +1,325 @@
+#!/bin/bash
+# grepo — ephemeral git worktrees for parallel agent sessions on the same repo.
+# The git-native sibling of `erepo` (clones of the monorepos). One main clone
+# per repo, N throwaway worktrees: each its own dir + own branch, shared object
+# store. See ~/.local/bin/erepo for its counterpart.
+set -euo pipefail
+
+GREPO_DIR="${HOME}/grepo"
+REGISTRY="${GREPO_DIR}/registry"
+CLONES_DIR="${GREPO_DIR}/clones"
+TREES_DIR="${GREPO_DIR}/trees"
+BRANCH_PREFIX="agent"
+
+die() { echo "grepo: $1" >&2; exit 1; }
+info() { echo "grepo: $1" >&2; }
+
+usage() {
+    cat >&2 <<'EOF'
+Usage:
+  grepo add <name> <url-or-path>        Register a repo (clone a URL, or point at an existing clone)
+  grepo new <name> <task> [opts]        Create a worktree on branch agent/<task>, print its path
+  grepo rm  <name> <task> [opts]        Remove a worktree (and its branch)
+  grepo list [-v] [<name>]              List worktrees grouped by repo
+  grepo cleanup [<name>]                Remove ALL worktrees (optionally for one repo)
+  grepo repos                           List registered repos
+
+new options:
+  --base <ref>          Branch off <ref> instead of origin's default branch
+  -d, --destination <path>   Place the worktree at <path> instead of ~/grepo/trees/<name>/<task>
+  --no-fetch            Skip fetching the source before branching
+
+rm options:
+  -f, --force           Remove even if the worktree has uncommitted changes
+  --keep-branch         Remove the worktree but keep the agent/<task> branch
+EOF
+    exit 1
+}
+
+# ---------------------------------------------------------------------------
+# registry: one "<name>\t<source-path>" line per repo
+# ---------------------------------------------------------------------------
+
+registry_get() {
+    local name="$1"
+    [[ -f "$REGISTRY" ]] || return 1
+    awk -F'\t' -v n="$name" '$1 == n { print $2; found=1 } END { exit !found }' "$REGISTRY"
+}
+
+registry_put() {
+    local name="$1" path="$2"
+    mkdir -p "$GREPO_DIR"
+    touch "$REGISTRY"
+    local tmp; tmp=$(mktemp)
+    awk -F'\t' -v n="$name" '$1 != n' "$REGISTRY" > "$tmp"
+    printf '%s\t%s\n' "$name" "$path" >> "$tmp"
+    mv "$tmp" "$REGISTRY"
+}
+
+# Sets SOURCE_PATH for a registered repo, or dies.
+resolve_source() {
+    local name="$1" path
+    path=$(registry_get "$name") \
+        || die "unknown repo: ${name} — register it first with 'grepo add ${name} <url-or-path>'"
+    [[ -d "$path" ]] || die "source clone for ${name} is gone: ${path}"
+    git -C "$path" rev-parse --git-dir >/dev/null 2>&1 \
+        || die "source for ${name} is not a git repo: ${path}"
+    SOURCE_PATH="$path"
+}
+
+# origin's default branch (origin/main), with sensible fallbacks.
+default_base() {
+    local src="$1" ref
+    if ref=$(git -C "$src" symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null); then
+        echo "${ref#refs/remotes/}"; return
+    fi
+    local b
+    for b in main master; do
+        git -C "$src" show-ref --verify --quiet "refs/remotes/origin/$b" && { echo "origin/$b"; return; }
+        git -C "$src" show-ref --verify --quiet "refs/heads/$b"          && { echo "$b"; return; }
+    done
+    git -C "$src" rev-parse --abbrev-ref HEAD
+}
+
+write_meta() {
+    local wt="$1" task="$2" branch="$3" reason="$4"
+    local gitdir ts claude_session tmux_window tmux_pane tty_name
+    gitdir=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+    ts=$(date -Iseconds)
+    claude_session="${CLAUDE_CODE_CURRENT_SESSION_ID:-}"
+    tmux_window="${TMUX_PANE:+$(tmux display-message -p '#W' 2>/dev/null || true)}"
+    tmux_pane="${TMUX_PANE:-}"
+    tty_name=$(tty 2>/dev/null || true)
+    [[ "$tty_name" == /dev/* ]] || tty_name="unknown"
+    cat > "${gitdir}/grepo_meta" <<METAEOF
+{
+  "created": "${ts}",
+  "reason": "${reason}",
+  "task": "${task}",
+  "branch": "${branch}",
+  "claude_session": "${claude_session}",
+  "tmux_window": "${tmux_window}",
+  "tmux_pane": "${tmux_pane}",
+  "tty": "${tty_name}",
+  "user": "${USER}"
+}
+METAEOF
+}
+
+# ---------------------------------------------------------------------------
+# commands
+# ---------------------------------------------------------------------------
+
+cmd_add() {
+    local name="${1:-}" src="${2:-}"
+    [[ -z "$name" || -z "$src" ]] && die "usage: grepo add <name> <url-or-path>"
+    [[ "$name" == */* ]] && die "repo name may not contain '/'"
+
+    local path
+    if [[ -d "$src" ]]; then
+        git -C "$src" rev-parse --git-dir >/dev/null 2>&1 \
+            || die "${src} is not a git repo"
+        path=$(cd "$src" && git rev-parse --show-toplevel)
+        info "registering ${name} → ${path}"
+    else
+        # treat as URL; expand a bare owner/repo slug to a GitHub https URL
+        local url="$src"
+        [[ "$url" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] && url="https://github.com/${src}.git"
+        path="${CLONES_DIR}/${name}"
+        [[ -d "$path" ]] && die "clone already exists at ${path} (use a different name or 'grepo rm')"
+        mkdir -p "$CLONES_DIR"
+        info "cloning ${url} → ${path}"
+        git clone "$url" "$path" >&2
+    fi
+
+    registry_put "$name" "$path"
+    info "done"
+}
+
+cmd_new() {
+    local name="" task="" base="" dest="" fetch=true
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --base)              base="${2:-}"; [[ -z "$base" ]] && die "--base requires a ref"; shift 2 ;;
+            -d|--destination)    dest="${2:-}"; [[ -z "$dest" ]] && die "-d requires a path"; shift 2 ;;
+            --no-fetch)          fetch=false; shift ;;
+            *) [[ -z "$name" ]] && name="$1" || task="$1"; shift ;;
+        esac
+    done
+    [[ -z "$name" || -z "$task" ]] && die "usage: grepo new <name> <task> [--base <ref>] [-d <path>]"
+
+    resolve_source "$name"
+    local branch="${BRANCH_PREFIX}/${task}"
+    local target="${dest:-${TREES_DIR}/${name}/${task}}"
+
+    # reuse an existing worktree at this path
+    if [[ -d "$target" ]] && git -C "$target" rev-parse --git-dir >/dev/null 2>&1; then
+        info "reusing existing worktree"
+        echo "$target"
+        return
+    fi
+    mkdir -p "$(dirname "$target")"
+
+    if [[ "$fetch" == true ]]; then
+        info "fetching ${name}..."
+        git -C "$SOURCE_PATH" fetch --quiet origin >&2 2>&1 || info "fetch failed (offline?), using local refs"
+    fi
+
+    if git -C "$SOURCE_PATH" show-ref --verify --quiet "refs/heads/${branch}"; then
+        info "branch ${branch} exists → worktree from it"
+        git -C "$SOURCE_PATH" worktree add "$target" "$branch" >&2
+    else
+        [[ -z "$base" ]] && base=$(default_base "$SOURCE_PATH")
+        info "worktree ${name}/${task} on ${branch} (off ${base})"
+        git -C "$SOURCE_PATH" worktree add -b "$branch" "$target" "$base" >&2
+    fi
+
+    write_meta "$target" "$task" "$branch" "new ${name} ${task}"
+    echo "$target"
+}
+
+cmd_rm() {
+    local name="" task="" force=false keep_branch=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -f|--force)     force=true; shift ;;
+            --keep-branch)  keep_branch=true; shift ;;
+            */*)            name="${1%%/*}"; task="${1#*/}"; shift ;;
+            *) [[ -z "$name" ]] && name="$1" || task="$1"; shift ;;
+        esac
+    done
+    [[ -z "$name" || -z "$task" ]] && die "usage: grepo rm <name> <task> [-f] [--keep-branch]"
+
+    resolve_source "$name"
+    local branch="${BRANCH_PREFIX}/${task}"
+    local target="${TREES_DIR}/${name}/${task}"
+    [[ -d "$target" ]] || die "worktree not found: ${target}"
+
+    local rm_args=()
+    [[ "$force" == true ]] && rm_args+=(--force)
+    info "removing worktree ${name}/${task}..."
+    if ! git -C "$SOURCE_PATH" worktree remove "${rm_args[@]}" "$target" 2>/dev/null; then
+        die "worktree has changes — commit them or re-run with -f to discard"
+    fi
+
+    if [[ "$keep_branch" == false ]]; then
+        git -C "$SOURCE_PATH" branch -D "$branch" >/dev/null 2>&1 \
+            && info "deleted branch ${branch}" || true
+    fi
+    git -C "$SOURCE_PATH" worktree prune
+    info "done"
+}
+
+# echoes "dirty/ahead/behind" summary for a worktree
+wt_status() {
+    local wt="$1" parts=() dirty ahead behind
+    dirty=$(git -C "$wt" status --porcelain 2>/dev/null | wc -l)
+    (( dirty > 0 )) && parts+=("${dirty} dirty")
+    read -r ahead behind < <(git -C "$wt" rev-list --left-right --count '@{upstream}...HEAD' 2>/dev/null | awk '{print $2, $1}') || true
+    [[ -n "${ahead:-}" ]] && (( ahead > 0 ))  && parts+=("↑${ahead}")
+    [[ -n "${behind:-}" ]] && (( behind > 0 )) && parts+=("↓${behind}")
+    local IFS=', '; echo "${parts[*]:-clean}"
+}
+
+wt_meta() {
+    local wt="$1" gitdir
+    gitdir=$(git -C "$wt" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+    local f="${gitdir}/grepo_meta"
+    [[ -f "$f" ]] || return 0
+    python3 - "$f" <<'PY' 2>/dev/null || true
+import json, sys
+from datetime import datetime, timezone
+m = json.load(open(sys.argv[1]))
+t = datetime.fromisoformat(m["created"])
+if t.tzinfo is None: t = t.replace(tzinfo=timezone.utc)
+h = int((datetime.now(timezone.utc) - t).total_seconds() // 3600)
+age = f"{h}h" if h < 24 else f"{h//24}d"
+sess = (m.get("claude_session") or "")[:8]
+win = m.get("tmux_window") or "-"
+print(f"{age:>4}  {win:<16}  {sess}")
+PY
+}
+
+print_repo() {
+    local name="$1" src="$2" verbose="$3"
+    local prefix="${TREES_DIR}/${name}/"
+    local -a trees=()
+    while IFS= read -r line; do
+        [[ "$line" == "$prefix"* ]] && trees+=("$line")
+    done < <(git -C "$src" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print $2}')
+
+    (( ${#trees[@]} == 0 )) && return
+    printf "\n\033[1m%s\033[0m  (%s)\n" "$name" "$src"
+    local wt
+    for wt in "${trees[@]}"; do
+        local task branch st meta=""
+        task="${wt#$prefix}"
+        branch=$(git -C "$wt" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?")
+        st=$(wt_status "$wt")
+        [[ "$verbose" == true ]] && meta=$(wt_meta "$wt")
+        if [[ -n "$meta" ]]; then
+            printf "  %-28s  %-22s  %-18s  %s\n" "$task" "$branch" "$st" "$meta"
+        else
+            printf "  %-28s  %-22s  %s\n" "$task" "$branch" "$st"
+        fi
+    done
+}
+
+cmd_list() {
+    local verbose=false only=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -v|--verbose) verbose=true; shift ;;
+            *)            only="$1"; shift ;;
+        esac
+    done
+    [[ -f "$REGISTRY" ]] || { echo "no repos registered (grepo add <name> <url-or-path>)"; return; }
+
+    local name path
+    while IFS=$'\t' read -r name path; do
+        [[ -z "$name" ]] && continue
+        [[ -n "$only" && "$name" != "$only" ]] && continue
+        [[ -d "$path" ]] || continue
+        print_repo "$name" "$path" "$verbose"
+    done < "$REGISTRY"
+}
+
+cmd_cleanup() {
+    local only="${1:-}"
+    [[ -f "$REGISTRY" ]] || { info "nothing to clean"; return; }
+    local name path
+    while IFS=$'\t' read -r name path; do
+        [[ -z "$name" ]] && continue
+        [[ -n "$only" && "$name" != "$only" ]] && continue
+        [[ -d "$path" ]] || continue
+        local prefix="${TREES_DIR}/${name}/"
+        local wt
+        while IFS= read -r wt; do
+            [[ "$wt" == "$prefix"* ]] || continue
+            info "removing ${name}/${wt#$prefix}"
+            git -C "$path" worktree remove --force "$wt" 2>/dev/null || rm -rf "$wt"
+        done < <(git -C "$path" worktree list --porcelain 2>/dev/null | awk '/^worktree /{print $2}')
+        git -C "$path" worktree prune 2>/dev/null || true
+    done < "$REGISTRY"
+    info "done"
+}
+
+cmd_repos() {
+    [[ -f "$REGISTRY" ]] || { echo "no repos registered"; return; }
+    printf "\033[1m%-20s  %s\033[0m\n" "NAME" "SOURCE"
+    local name path
+    while IFS=$'\t' read -r name path; do
+        [[ -z "$name" ]] && continue
+        printf "%-20s  %s\n" "$name" "$path"
+    done < "$REGISTRY"
+}
+
+case "${1:-}" in
+    add)     shift; cmd_add "$@" ;;
+    new)     shift; cmd_new "$@" ;;
+    rm)      shift; cmd_rm "$@" ;;
+    list)    shift; cmd_list "$@" ;;
+    cleanup) shift; cmd_cleanup "$@" ;;
+    repos)   shift; cmd_repos "$@" ;;
+    *)       usage ;;
+esac

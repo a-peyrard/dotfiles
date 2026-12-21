@@ -1,0 +1,13 @@
+#compdef agent-inject
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '(--submit-only)--no-submit[paste without pressing Enter]' \
+    '--wait-ready[wait until the session is idle]' \
+    '--force[paste even over a dialog]' \
+    '(--no-submit 2)--submit-only[press Enter on the text already in the composer]' \
+    '--if-composer-empty[paste nothing when the composer holds text]' \
+    '--id[for a laptop pane: the swarm a failed paste is reported to]:swarm id:' \
+    '--name[for a laptop pane: the worker'\''s name in that swarm]:name:' \
+    '1:pane (%N or server:%N):_agent_panes' \
+    '2:prompt file (- for stdin):_files'

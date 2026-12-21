@@ -1,0 +1,552 @@
+#!/usr/bin/env bash
+# agent-freeze — Capture all coding-agent sessions before reboot for later resumption
+#
+# Multi-runtime: snapshots claude, muse and codex sessions (another runtime that
+# runs the agent-state hooks needs only a resume verb in agent-thaw).
+#
+# Resolves each session's tmux pane to window_name:pane_index (stable across
+# tmux-resurrect), tags it with its runtime, and writes a timestamped manifest
+# snapshot into snapshots/ with `last` pointing at it (tmux-resurrect style).
+# History is retained so a bad freeze never destroys an earlier good one.
+#
+# Discovery (unified): claude, muse and codex all write agent-state files in
+#   ~/.agent-sessions/state/<tmux_pid>/ (muse is wired via
+#   ~/.config/muse/settings.json, codex via ~/.codex/hooks.json: agent-codex-hooks).
+#   A single state-dir scan covers them. Runtime comes from the state file's
+#   `runtime` field (muse and codex set it; their ids are UUIDs like claude's); a
+#   file without one is claude's.
+#   Each session's cwd is read live from its tmux pane (#{pane_current_path}) —
+#   runtime-agnostic, no dependency on per-runtime registration files.
+#   Its paired nvim (an nvc card pane), asked of the nvim itself on its socket, at most 2 s
+#   (nvc's pairing files: nvc-me-<pane> names the session; never nvc, whose calls start an
+#   nvim): that nvim's pane, its index in the window and the file:line it shows, for
+#   agent-thaw to reopen it (tmux-resurrect brings it back unpaired, or not at all).
+#
+# Membership (N1): a state file counts only if its pane's process parents an agent
+# process (the rule agent-status-bar and the TUI use), and only the pane's newest
+# file (muse never sends SessionEnd, so old sessions pile up).
+#
+# GC: every freeze (resurrect's post-save hook, every 15 min) also removes state
+# files nobody will read again: pid dirs of dead tmux servers idle for an hour,
+# files of gone panes, and in live panes files idle for an hour that aren't a live
+# agent pane's newest. And swarm folders (swarm_root) nobody will resume: nothing written
+# in them for AGENT_SWARM_GC_DAYS and no worker alive (its pane carries its tag here, or
+# on its host; a host that doesn't answer keeps the folder), loose files there by age,
+# then the legacy root's links left dangling. A closed worker's folder stays for its
+# resume (swarm-close keeps it, swarm-resume reads it). --dry-run only reports.
+#
+# Beside each snapshot, frozen_<ts>.md (and last.md): the same sessions as a page a person reads
+# with no tools (place, cwd, runtime, id, the resume command, card, worker, nvim card pane), and
+# each window's layout from the tmux-resurrect save the snapshot names (resurrect_file: resurrect's
+# `last` when this runs, its post-save-all hook). A copy goes to a synced folder, in the
+# background: verified (cmp), a failure is a dead letter, the newest few kept.
+#
+# At a shutdown (a reboot, a user@ restart) tmux.service's ExecStop saves, and this runs, while
+# the agents die: their scopes aren't ordered after tmux.service, so each gets SIGTERM as the save
+# starts and its SessionEnd removes its state file. A freeze then with fewer sessions than last
+# stays history only: last, last.md and resurrect's last stay on the good save.
+#
+# Usage: agent-freeze [--dry-run] | --manifest SNAPSHOT
+# Env: AGENT_STATE_GC_MINUTES (idle time before the GC removes, default 60)
+#      AGENT_SWARM_GC_DAYS (days a swarm folder goes unwritten before the GC removes it, default 14)
+#      NVC_TMPDIR (nvc's session files, default /tmp)
+#      AGENT_SNAPSHOT_COPY_DIR (the copy's folder, <it>/<host>/; empty: no copy; default the
+#        site's: agent-site-lib's site_snapshot_copy_dir), AGENT_SNAPSHOT_COPY_KEEP (snapshots
+#        kept there, default 6), AGENT_SNAPSHOT_COPY_TIMEOUT (seconds per file, default 20)
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+SNAP_DIR="$HOME/.cache/agent-sessions/snapshots"
+LAST_LINK="$SNAP_DIR/last"
+STATE_BASE="$HOME/.agent-sessions/state"
+KEEP_N=200   # snapshots to retain (~2 days at the 15-min continuum cadence)
+GC_MINUTES="${AGENT_STATE_GC_MINUTES:-60}"
+SWARM_GC_DAYS="${AGENT_SWARM_GC_DAYS:-14}"
+NVC_TMP="${NVC_TMPDIR:-/tmp}"
+COPY_KEEP="${AGENT_SNAPSHOT_COPY_KEEP:-6}"
+COPY_TIMEOUT="${AGENT_SNAPSHOT_COPY_TIMEOUT:-20}"
+# The agent engines by process name (AGENT_ENGINES), as every tool counts them; the
+# unread marks (unread_marks); each runtime's resume command (resume_cmd_for).
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"
+# The site's copy folder (site_snapshot_copy_dir): agent-site-lib, private, as it names the site's path
+. "${AGENT_SITE_LIB:-${BASH_SOURCE[0]%/*}/agent-site-lib}" 2>/dev/null || true
+
+die() { echo "agent-freeze: $1" >&2; exit 1; }
+info() { echo "agent-freeze: $1" >&2; }
+
+DRY_RUN=false
+MANIFEST_OF=""
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --dry-run) DRY_RUN=true; shift ;;
+        --manifest) MANIFEST_OF="${2:-}"; shift 2 || die "--manifest needs a snapshot" ;;
+        -h|--help)
+            echo "Usage: agent-freeze [--dry-run] | --manifest SNAPSHOT"
+            echo ""
+            echo "Capture all running coding-agent sessions before a reboot."
+            echo "Covers claude, muse and codex; saves session IDs, pane"
+            echo "locations, runtime, and unread state to a manifest that"
+            echo "agent-thaw uses to resume sessions after tmux-resurrect;"
+            echo "and each agent's paired nvim (its pane index, the file:line"
+            echo "it shows), asked of that nvim within 2 s, for agent-thaw to"
+            echo "reopen it. Env: NVC_TMPDIR (nvc's session files, default /tmp)."
+            echo ""
+            echo "Beside each snapshot, frozen_<ts>.md (last.md: the newest): the sessions as"
+            echo "a page to read with no tools, each one's resume command, card, nvim card pane,"
+            echo "and the window layouts of the tmux-resurrect save it matches. A copy of both"
+            echo "(and that save) goes to AGENT_SNAPSHOT_COPY_DIR/<host>/ (default: the site's"
+            echo "synced folder) in the background, compared; a failed copy is a dead letter;"
+            echo "the newest AGENT_SNAPSHOT_COPY_KEEP (6) are kept there."
+            echo "While the user's service manager is stopping (a reboot), a freeze with fewer"
+            echo "sessions than last (the agents dying under the save) doesn't become last."
+            echo ""
+            echo "Options:"
+            echo "  --dry-run            Show what would be frozen without writing"
+            echo "  --manifest SNAPSHOT  Print the manifest of that snapshot (path or basename)"
+            echo ""
+            echo "Snapshots: $SNAP_DIR (newest = 'last')"
+            exit 0
+            ;;
+        *) die "unknown flag: $1" ;;
+    esac
+done
+
+# manifest_md <snapshot> — the snapshot as a page a person reads with no tools: per session its
+# place, cwd, runtime, id, resume command (agent-thaw's: cd + resume_cmd_for; a worker's
+# swarm-resume), card, nvim card pane; then each window's layout from the resurrect save it names
+manifest_md() {
+    local snap="$1" frozen_at res n when
+    local ts wi wn pi pid rt sid st ss cwd ur wk td ni nf resume qcwd
+    IFS=$'\x1f' read -r frozen_at res n < <(jq -r \
+        '[.frozen_at, (.resurrect_file // ""), (.sessions | length)] | map(tostring) | join("\u001f")' "$snap")
+    when=$(date -d "$frozen_at" '+%F %H:%M %Z' 2>/dev/null) || when="$frozen_at"
+    printf '# Agent sessions on %s, frozen %s (%s)\n\n' "${HOSTNAME%%.*}" "$when" "$frozen_at"
+    printf '%s sessions · snapshot `%s` · layouts `%s`\n\n' "$n" "${snap##*/}" "${res:+${res##*/}}"
+    printf 'All at once: the layouts back (tmux-resurrect restores that save), then\n'
+    printf '`agent-thaw --from %s`. One by hand: in its pane, at a shell, its resume line;\n' "${snap##*/}"
+    printf 'then its card (`tmux set -p @todo <card>`) and its nvim (`nvc <file:line>` from its pane).\n'
+
+    while IFS=$'\x1f' read -r ts wi wn pi pid rt sid st ss cwd ur wk td ni nf; do
+        printf '\n## %s:%s %s, pane %s%s\n' "$ts" "$wi" "$wn" "$pi" "${pid:+ ($pid)}"
+        printf -- '- %s session %s, %s%s\n' "$rt" "$sid" "$st" "${ss:+ since $ss}"
+        if [[ -n "$cwd" ]]; then printf -- '- cwd: %s\n' "$cwd"; fi
+        if resume=$(resume_cmd_for "$rt" "$sid"); then
+            printf -v qcwd '%q' "$cwd"
+            printf -- '- resume: `%s%s`\n' "${cwd:+cd $qcwd && }" "$resume"
+        else
+            printf -- '- resume: unknown runtime %s\n' "$rt"
+        fi
+        if [[ -n "$wk" ]]; then
+            printf -- '- swarm worker %s: `swarm-resume --id %s --name %s --session %s` (agent-thaw'"'"'s way; the resume above if it fails)\n' \
+                "$wk" "${wk%/*}" "${wk#*/}" "$sid"
+        fi
+        if [[ -n "$td" ]]; then printf -- '- card: %s\n' "$td"; fi
+        if [[ -n "$nf" ]]; then printf -- '- nvim card pane: pane %s, %s\n' "$ni" "$nf"; fi
+        if [[ "$ur" == true ]]; then printf -- '- unread\n'; fi
+    done < <(jq -r '.sessions | sort_by(.tmux_session, .window_index, .pane_index)[] |
+        [.tmux_session, .window_index, .window_name, .pane_index, (.pane_id // ""), (.runtime // "claude"),
+         .session_id, (.status // ""), (.status_since // ""), (.cwd // ""), (.unread // false),
+         (.swarm_worker // ""), (.todo // ""), (.nvim.pane_index // ""), (.nvim.file // "")]
+        | map(tostring) | join("\u001f")' "$snap")
+
+    if [[ -n "$res" && -f "$res" ]]; then
+        printf '\n## Window layouts (%s)\n\n' "${res##*/}"
+        printf 'One by hand: `tmux select-layout -t <workspace>:<window> '"'"'<layout>'"'"'`.\n\n'
+        awk -F'\t' '$1 == "window" { printf "- %s:%s %s: `%s`\n", $2, $3, substr($4, 2), $7 }' "$res"
+    else
+        printf '\n## Window layouts\n\nNo tmux-resurrect save %s: its windows are in the resurrect saves of that time.\n' \
+            "$([[ -n "$res" ]] && echo "left at $res" || echo "named in this snapshot (an older one)")"
+    fi
+}
+
+if [[ -n "$MANIFEST_OF" ]]; then
+    if [[ -f "$MANIFEST_OF" ]]; then manifest_md "$MANIFEST_OF"
+    elif [[ -f "$SNAP_DIR/$MANIFEST_OF" ]]; then manifest_md "$SNAP_DIR/$MANIFEST_OF"
+    else die "snapshot not found: $MANIFEST_OF"; fi
+    exit 0
+fi
+
+TMUX_PID=$(tmux display-message -p '#{pid}' 2>/dev/null) || die "not in tmux"
+STATE_DIR="$STATE_BASE/$TMUX_PID"
+
+unread_panes=$(unread_marks) || true   # pane ids; [] without a file
+
+# ── Live panes, and which of them run an agent (its engine: claude, muse, codex) ──
+declare -A agent_parent live_pane agent_pane kept_pane
+# The last part of ps's name: macOS prints full paths (/usr/local/bin/claude_code/claude)
+while read -r pid ppid comm; do
+    [[ -n "$comm" ]] && agent_engine "$comm" && agent_parent[$ppid]=$AGENT_ENGINE
+done < <(ps -eo pid=,ppid=,comm=)
+while IFS=$'\t' read -r pane_id pane_pid; do
+    live_pane[$pane_id]=1
+    [[ -n "${agent_parent[$pane_pid]:-}" ]] && agent_pane[$pane_id]=${agent_parent[$pane_pid]}
+done < <(tmux list-panes -a -F '#{pane_id}	#{pane_pid}' 2>/dev/null)
+
+# State files of the live server, newest first: the first one per pane is its current session.
+state_files_newest_first() { ls -1t "$STATE_DIR"/*.json 2>/dev/null || true; }
+
+# nvim_of <agent pane> — its paired nvim when it runs in the agent's window, as JSON: {pane,
+# pane_index, file} (file: path:line); nothing for none, or an nvim that doesn't answer in 2 s.
+# One question to the nvim on its socket (the pane it runs in, then what it shows); read-only.
+nvim_of() {
+    local sid sock answer pane file where
+    sid=$(cat "$NVC_TMP/nvc-me-$1" 2>/dev/null) && [[ -n "$sid" ]] || return 0
+    sock="$NVC_TMP/nvim-claude-${USER:-$(id -un)}-$sid.sock"
+    [[ -S "$sock" ]] || return 0
+    answer=$(timeout 2 nvim --server "$sock" --remote-expr "\$TMUX_PANE . ' ' . expand('%:p') . ':' . line('.')" 2>/dev/null) || return 0
+    pane="${answer%% *}" file="${answer#* }"
+    [[ "$pane" == %* && "$pane" != "$1" ]] || return 0
+    where=$(tmux display-message -t "$pane" -p '#{window_id} #{pane_index}' 2>/dev/null) || return 0
+    [[ "${where% *}" == "$(tmux display-message -t "$1" -p '#{window_id}' 2>/dev/null)" ]] || return 0
+    jq -nc --arg p "$pane" --argjson i "${where#* }" --arg f "$file" '{pane: $p, pane_index: $i, file: $f}'
+}
+
+# ── Shared accumulator ───────────────────────────────────────────────────────
+# Globals mutated by add_session: sessions, count, skipped.
+sessions="[]"
+count=0
+skipped=0
+
+# add_session <session_id> <pane_id> <status> <runtime> <status_since>
+# Resolves the pane to stable window/pane indices (+ live cwd from the pane) and
+# appends one entry, tagged with its runtime. Skips panes that are gone or stale.
+add_session() {
+    local session_id="$1" pane_id="$2" status="$3" runtime="$4" status_since="$5"
+    local pane_info window_name window_index pane_index tmux_session pane_cwd worker todo orchestrator swarm_quiet notify_quiet is_unread nvim
+
+    # \x1f between fields, not a tab: read merges consecutive tabs, so an empty field (no tag, a
+    # card) would shift the ones after it
+    pane_info=$(tmux display-message -t "$pane_id" \
+        -p $'#{window_name}\x1f#{window_index}\x1f#{pane_index}\x1f#{session_name}\x1f#{pane_current_path}\x1f#{@swarm_worker}\x1f#{@todo}\x1f#{@notify_orchestrator}\x1f#{@swarm_quiet}\x1f#{@notify_quiet}' \
+        2>/dev/null) || {
+        info "skip ${session_id:0:8} ($runtime) — pane $pane_id gone"
+        skipped=$((skipped + 1))
+        return
+    }
+
+    IFS=$'\x1f' read -r window_name window_index pane_index tmux_session pane_cwd worker todo orchestrator swarm_quiet notify_quiet <<< "$pane_info"
+
+    if [[ -z "$window_index" || -z "$pane_index" ]]; then
+        info "skip ${session_id:0:8} ($runtime) — pane $pane_id stale (empty tmux fields)"
+        skipped=$((skipped + 1))
+        return
+    fi
+
+    is_unread=$(echo "$unread_panes" | jq --arg p "$pane_id" 'index($p) != null')
+    nvim=$(nvim_of "$pane_id") || nvim=""
+
+    sessions=$(echo "$sessions" | jq \
+        --arg sid "$session_id" \
+        --arg rt "$runtime" \
+        --arg wn "$window_name" \
+        --argjson wi "$window_index" \
+        --argjson pi "$pane_index" \
+        --arg ts "$tmux_session" \
+        --arg st "$status" \
+        --arg ss "$status_since" \
+        --argjson ur "$is_unread" \
+        --arg cwd "$pane_cwd" \
+        --arg pid "$pane_id" \
+        --arg wk "$worker" \
+        --arg td "$todo" \
+        --arg oc "$orchestrator" \
+        --arg sq "$swarm_quiet" \
+        --arg nq "$notify_quiet" \
+        --arg nv "$nvim" \
+        '. + [{
+            session_id: $sid,
+            runtime: $rt,
+            window_name: $wn,
+            window_index: $wi,
+            pane_index: $pi,
+            tmux_session: $ts,
+            status: $st,
+            status_since: $ss,
+            unread: $ur,
+            cwd: (if $cwd == "" then null else $cwd end),
+            pane_id: $pid,
+            swarm_worker: (if $wk == "" then null else $wk end),
+            todo: (if $td == "" then null else $td end),
+            notify_orchestrator: (if $oc == "" then null else $oc end),
+            swarm_quiet: (if $sq == "" then null else $sq end),
+            notify_quiet: (if $nq == "" then null else $nq end),
+            nvim: (if $nv == "" then null else ($nv | fromjson) end)
+        }]')
+
+    count=$((count + 1))
+}
+
+# ── Discovery: state-tracked runtimes (claude, muse, codex) ──────────────────
+# agent-state writes one file per session into the live tmux server's state dir,
+# for every harness that runs its hooks. The `runtime` field names the harness;
+# claude's hooks omit it (agent-state without --runtime).
+discover_state_tracked() {
+    if [[ ! -d "$STATE_DIR" ]]; then
+        info "no state dir ($STATE_DIR) — nothing to freeze"
+        return
+    fi
+    local state_file session_id pane_id status runtime status_since
+    while IFS= read -r state_file; do
+        # \x1f, not a tab: IFS whitespace would merge an empty field into the next
+        IFS=$'\x1f' read -r session_id pane_id status runtime status_since < <(jq -r \
+            '[.session_id, .pane_id, .status, (.runtime // ""), (.status_since // "")] | join("\u001f")' "$state_file")
+        if [[ -z "${agent_pane[$pane_id]:-}" ]]; then
+            info "skip ${session_id:0:8} — pane $pane_id $([[ -n "${live_pane[$pane_id]:-}" ]] && echo "runs no agent" || echo gone)"
+            skipped=$((skipped + 1))
+            continue
+        fi
+        if [[ -n "${kept_pane[$pane_id]:-}" ]]; then
+            info "skip ${session_id:0:8} — older session in pane $pane_id (kept ${kept_pane[$pane_id]:0:8})"
+            skipped=$((skipped + 1))
+            continue
+        fi
+        kept_pane[$pane_id]=$session_id
+        [[ -n "$runtime" ]] || runtime=claude
+        add_session "$session_id" "$pane_id" "$status" "$runtime" "$status_since"
+    done < <(state_files_newest_first)
+}
+
+# ── GC: state files nobody will read again (N1, #4) ──────────────────────────
+# idle <path> — untouched for GC_MINUTES
+idle() { [[ -n "$(find "$1" -maxdepth 0 -mmin +"$GC_MINUTES" 2>/dev/null)" ]]; }
+# tmux_server <pid> — a live tmux: Linux's ps titles it "tmux: server", macOS's prints its path
+tmux_server() { local c; c=$(ps -o comm= -p "$1" 2>/dev/null) || return 1; c="${c##*/}"; [[ "$c" == tmux* ]]; }
+gc_rm() { $DRY_RUN || rm -rf "$1"; }
+
+gc_state() {
+    local dirs=0 dir_files=0 gone=0 idle_files=0 dir pid f pane_id
+    # 1. pid dirs of dead tmux servers (or a pid since reused), idle for an hour:
+    #    freeze has snapshotted anything useful in them already.
+    for dir in "$STATE_BASE"/*/; do
+        dir="${dir%/}"; pid="${dir##*/}"
+        [[ "$pid" =~ ^[0-9]+$ && "$pid" != "$TMUX_PID" ]] || continue
+        tmux_server "$pid" && continue
+        idle "$dir" || continue
+        dir_files=$((dir_files + $(find "$dir" -type f | wc -l)))
+        dirs=$((dirs + 1))
+        gc_rm "$dir"
+    done
+    # 2. the live server's dir. Never the newest file of a live agent pane.
+    declare -A newest_kept
+    while IFS= read -r f; do
+        pane_id=$(jq -r '.pane_id // empty' "$f" 2>/dev/null) || pane_id=""
+        if [[ -z "${live_pane[$pane_id]:-}" ]]; then
+            gone=$((gone + 1)); gc_rm "$f"; continue
+        fi
+        if [[ -n "${agent_pane[$pane_id]:-}" && -z "${newest_kept[$pane_id]:-}" ]]; then
+            newest_kept[$pane_id]=1; continue
+        fi
+        if idle "$f"; then idle_files=$((idle_files + 1)); gc_rm "$f"; fi
+    done < <(state_files_newest_first)
+    for f in "$STATE_DIR"/*.tmp.*; do
+        if [[ -e "$f" ]] && idle "$f"; then idle_files=$((idle_files + 1)); gc_rm "$f"; fi
+    done
+    info "gc: $($DRY_RUN && echo "would remove" || echo removed) $dirs dead-server dir(s) ($dir_files file(s)), $gone file(s) of gone panes, $idle_files idle file(s)"
+}
+
+# ── GC: swarm folders nobody will resume ──────────────────────────────────────
+# written_lately <path> — anything in it written in the last SWARM_GC_DAYS (a round, an answer,
+# a close's record, a worker's own file)
+written_lately() { [[ -n "$(find "$1" -mtime -"$SWARM_GC_DAYS" -print -quit 2>/dev/null)" ]]; }
+
+# swarm_in_use <folder> — a worker of that swarm may still run: its pane carries its tag here or
+# on its host; a host that doesn't answer may still run it
+swarm_in_use() {
+    local id="${1##*/}" pname server pane
+    [[ -f "$1/panes.txt" ]] || return 1
+    while IFS=: read -r -u 3 pname server pane; do
+        [[ -n "$pane" ]] || continue
+        if [[ "$server" != local ]] && ! swarm_tmux "$server" display-message -p '#{pid}' >/dev/null 2>&1; then
+            return 0
+        fi
+        swarm_worker_alive "$server" "$pane" "$id" "$pname" && return 0
+    done 3< <(swarm_panes "$1/panes.txt")
+    return 1
+}
+
+gc_swarms() {
+    local root legacy folders=0 files=0 links=0 entry
+    declare -A gone_folder=()
+    root=$(swarm_root); legacy=$(swarm_legacy_root)
+    for entry in "$root"/*; do
+        [[ -e "$entry" ]] || continue
+        written_lately "$entry" && continue
+        if [[ -d "$entry" ]]; then
+            swarm_in_use "$entry" && continue
+            folders=$((folders + 1)); gone_folder["$entry"]=1
+        else
+            files=$((files + 1))
+        fi
+        gc_rm "$entry"
+    done
+    # the legacy root's links to a folder gone (or going, in a dry run)
+    for entry in "$legacy"/*; do
+        [[ -L "$entry" ]] || continue
+        [[ ! -e "$entry" || -n "${gone_folder[$(readlink "$entry")]:-}" ]] || continue
+        links=$((links + 1)); gc_rm "$entry"
+    done
+    info "gc: $($DRY_RUN && echo "would remove" || echo removed) $folders swarm folder(s) and $files file(s) untouched for $SWARM_GC_DAYS days, no worker alive; $links dangling link(s)"
+}
+
+# ── The resurrect save, the shutdown guard, the copy ─────────────────────────
+# resurrect_last — the tmux-resurrect save this freeze matches: resurrect's `last` (its
+# post-save-all hook runs this), in resurrect's folder (@resurrect-dir, else ~/.tmux/resurrect if
+# there, else the XDG one); nothing without one
+resurrect_last() {
+    local d
+    d=$(tmux show -gqv @resurrect-dir 2>/dev/null) || d=""
+    d="${d/#\~/$HOME}"; d="${d//\$HOME/$HOME}"
+    if [[ -z "$d" ]]; then
+        if [[ -d "$HOME/.tmux/resurrect" ]]; then d="$HOME/.tmux/resurrect"; else d="${XDG_DATA_HOME:-$HOME/.local/share}/tmux/resurrect"; fi
+    fi
+    [[ -L "$d/last" ]] || return 0
+    echo "$d/$(readlink "$d/last")"
+}
+
+# shutdown_partial <count> — true when this freeze must not become last: it holds fewer sessions
+# than last while the user's service manager is stopping (a reboot, a user@ restart), the agents
+# dying under the save. Asks systemd only then: no fork on a freeze that holds as many.
+shutdown_partial() {
+    local before
+    before=$(jq '.sessions | length' "$LAST_LINK" 2>/dev/null) || return 1
+    [[ "$1" -lt "$before" ]] || return 1
+    [[ "$(timeout 2 systemctl --user is-system-running 2>/dev/null)" == stopping ]]
+}
+
+# keep_last <count> [<more>] — at a shutdown that left fewer sessions than last (shutdown_partial):
+# resurrect's last back on the save last holds (its save moved it), and why, said; last itself is
+# left alone. <more>: what the message adds.
+keep_last() {
+    local kept kept_res
+    kept=$(readlink "$LAST_LINK")
+    kept_res=$(jq -r '.resurrect_file // empty' "$LAST_LINK" 2>/dev/null) || kept_res=""
+    if [[ -n "$kept_res" && -f "$kept_res" ]]; then ln -sfn "${kept_res##*/}" "${kept_res%/*}/last"; fi
+    info "the user's service manager is stopping and this freeze holds $1 sessions, last $(jq '.sessions | length' "$LAST_LINK"): last kept ($kept${kept_res:+, resurrect: ${kept_res##*/}})${2:-}"
+}
+
+# copy_root — the copy's folder: AGENT_SNAPSHOT_COPY_DIR if set (empty: none), else the site's
+copy_root() {
+    if [[ -n "${AGENT_SNAPSHOT_COPY_DIR+set}" ]]; then echo "$AGENT_SNAPSHOT_COPY_DIR"
+    elif declare -F site_snapshot_copy_dir >/dev/null; then site_snapshot_copy_dir || true
+    fi
+}
+
+# copy_one <file> <dir> [<name>] — a verified copy: to a temp name, compared (a synced drive's mount
+# can drop a write), then renamed; else a dead letter, and nothing at the real name. Each step
+# bounded: a mount that hangs hangs them all.
+copy_one() {
+    local src="$1" dir="$2" name="${3:-${1##*/}}" tmp
+    tmp="$dir/.$name.tmp.$$"
+    if ! timeout "$COPY_TIMEOUT" cp "$src" "$tmp" 2>/dev/null; then
+        timeout 5 rm -f "$tmp" || true
+        deadletter post-save-all - "couldn't copy the snapshot's $name to $dir within $COPY_TIMEOUT s"
+        return 1
+    fi
+    if ! timeout "$COPY_TIMEOUT" cmp -s "$src" "$tmp"; then
+        timeout 5 rm -f "$tmp" || true
+        deadletter post-save-all - "the copy of the snapshot's $name in $dir differs from it (a dropped write): removed"
+        return 1
+    fi
+    if ! timeout 5 mv -f "$tmp" "$dir/$name"; then
+        timeout 5 rm -f "$tmp" || true
+        deadletter post-save-all - "couldn't rename the snapshot's $name into $dir: removed"
+        return 1
+    fi
+}
+
+# copy_out <snapshot> <manifest> [<resurrect save>] — the three, and last.md (a file: a synced drive
+# has no links), into <copy root>/<host>/; then the newest COPY_KEEP of each kind kept there.
+# Runs in the background: the save hook never waits for a drive.
+copy_out() {
+    local root dir host keep f
+    root=$(copy_root); [[ -n "$root" ]] || return 0
+    host=$(python3 "${BASH_SOURCE[0]%/*}/agent_sessions_common.py" servers --alias 2>/dev/null) || host=""
+    dir="$root/${host:-${HOSTNAME%%.*}}"
+    if ! timeout "$COPY_TIMEOUT" mkdir -p "$dir"; then
+        deadletter post-save-all - "couldn't make the snapshot copy's folder $dir within $COPY_TIMEOUT s"
+        return 1
+    fi
+    copy_one "$1" "$dir" && copy_one "$2" "$dir" && copy_one "$2" "$dir" last.md || return 1
+    if [[ -n "${3:-}" && -f "$3" ]]; then copy_one "$3" "$dir" || return 1; fi
+    for keep in 'frozen_*.json' 'frozen_*.md' 'tmux_resurrect_*.txt'; do
+        timeout "$COPY_TIMEOUT" bash -c 'cd "$1" && ls -1t $2 2>/dev/null | tail -n +$(($3 + 1)) | while IFS= read -r f; do rm -f -- "$f"; done' \
+            _ "$dir" "$keep" "$COPY_KEEP" || deadletter post-save-all - "couldn't prune $dir to its newest $COPY_KEEP $keep"
+    done
+}
+
+# ── Carry-over: an agent pane with no state file ─────────────────────────────
+# A codex fires its hooks only when a turn starts: resumed idle, it writes no state file (12-14:
+# four codex workers thawed idle on 12-13 were left out of the next freeze, and a reboot lost
+# them). An agent pane this freeze found no session for keeps the last snapshot's entry at its
+# place (workspace, window name, pane index: they survive a restart, pane ids don't) when that
+# entry is the pane's engine and its worker tag the pane's (none on both, or the same).
+carry_over_last() {
+    [[ -f "$LAST_LINK" ]] || return 0
+    local pane_id ws wn pi tag entry session_id status status_since
+    while IFS=$'\x1f' read -r pane_id ws wn pi tag; do
+        [[ -n "${agent_pane[$pane_id]:-}" && -z "${kept_pane[$pane_id]:-}" ]] || continue
+        entry=$(jq -r --arg ws "$ws" --arg wn "$wn" --argjson pi "$pi" --arg tag "$tag" --arg rt "${agent_pane[$pane_id]}" '
+            first(.sessions[] | select(.tmux_session == $ws and .window_name == $wn and .pane_index == $pi
+                and .runtime == $rt and (.swarm_worker // "") == $tag))
+            | [.session_id, .status, (.status_since // "")] | join("\u001f")' "$LAST_LINK" 2>/dev/null) || entry=""
+        [[ -n "$entry" ]] || continue
+        IFS=$'\x1f' read -r session_id status status_since <<< "$entry"
+        info "carried ${session_id:0:8} (${agent_pane[$pane_id]}) — pane $pane_id has no state file; the last snapshot had it there"
+        kept_pane[$pane_id]=$session_id
+        add_session "$session_id" "$pane_id" "$status" "${agent_pane[$pane_id]}" "$status_since"
+    done < <(tmux list-panes -a -F $'#{pane_id}\x1f#{session_name}\x1f#{window_name}\x1f#{pane_index}\x1f#{@swarm_worker}' 2>/dev/null)
+}
+
+# ── Runtime registry ─────────────────────────────────────────────────────────
+# Every runtime runs the agent-state hooks, so the state-dir scan above finds them
+# all; agent-hooks-lib's resume_cmd_for has each one's resume verb.
+discover_state_tracked
+carry_over_last
+gc_state
+gc_swarms
+
+if [[ $count -eq 0 ]]; then
+    # at a shutdown the agents may all be gone before this hook runs: last stays, resurrect's too
+    if ! $DRY_RUN && shutdown_partial 0; then keep_last 0; fi
+    info "no sessions found to freeze"
+    exit 0
+fi
+
+res_file=$(resurrect_last)
+manifest=$(jq -n \
+    --arg ts "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    --argjson tp "$TMUX_PID" \
+    --arg rf "$res_file" \
+    --argjson sessions "$sessions" \
+    '{frozen_at: $ts, tmux_pid: $tp, resurrect_file: (if $rf == "" then null else $rf end), sessions: $sessions}')
+
+if $DRY_RUN; then
+    info "DRY RUN — would freeze $count sessions ($skipped skipped):"
+else
+    mkdir -p "$SNAP_DIR"
+    snap="$SNAP_DIR/frozen_$(date -u +%Y%m%dT%H%M%SZ).json"
+    echo "$manifest" > "$snap"
+    md="${snap%.json}.md"
+    manifest_md "$snap" > "$md"
+    if shutdown_partial "$count"; then
+        # the good save stays the one a boot restores: resurrect's last too, which its save moved
+        keep_last "$count" "; this one stays as history"
+    else
+        ln -sfn "$(basename "$snap")" "$LAST_LINK"
+        ln -sfn "$(basename "$md")" "$SNAP_DIR/last.md"
+        copy_out "$snap" "$md" "$res_file" </dev/null >/dev/null 2>&1 &
+        disown
+    fi
+
+    # Keep newest KEEP_N snapshots; prune the rest. History means a bad/partial
+    # freeze (e.g. just after a reboot, before all sessions resume) never
+    # clobbers an earlier good one — thaw can fall back to it via --from.
+    mapfile -t stale < <(ls -1t "$SNAP_DIR"/frozen_*.json 2>/dev/null | tail -n +$((KEEP_N + 1)))
+    [[ ${#stale[@]} -gt 0 ]] && rm -f "${stale[@]}" "${stale[@]/%.json/.md}"
+
+    info "frozen $count sessions ($skipped skipped) → $snap (manifest ${md##*/})"
+fi
+
+echo "$manifest" | jq -r '.sessions | sort_by(.window_index, .pane_index)[] |
+    "  \(.tmux_session):\(.window_index).\(.pane_index) \(.window_name) [\(.runtime)/\(.status)] \(.session_id[0:8])\(if .unread then " (unread)" else "" end)"'

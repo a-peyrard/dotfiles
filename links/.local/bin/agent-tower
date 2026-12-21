@@ -1,0 +1,16 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["textual==8.2.8"]
+# ///
+"""agent-tower — every agent session of every host in one tree, one node per workspace, with the
+selected session's TODO card on the right (v1 prototype, read-only). The code: agent_tower.py
+beside this file; README.md says how to run it and what it reads."""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from agent_tower import main  # noqa: E402
+
+main()

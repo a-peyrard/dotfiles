@@ -1,0 +1,6 @@
+#compdef swarm-list
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--id[only this swarm]:swarm id:_agent_swarm_ids' \
+    '-v[pane, alive/dead, window]'

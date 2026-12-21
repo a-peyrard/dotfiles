@@ -1,0 +1,6 @@
+#compdef agent-mac-jump
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--client[the tmux client that pressed the key: the line shows there]:client:' \
+    '1:jump:((back\:"back where the last jump left (prefix BSpace)" ping\:"to the last ping'"'"'s session"))'

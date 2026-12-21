@@ -1,0 +1,10 @@
+#compdef agent-peer
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '1:command:((post\:"post a message into a claude session'"'"'s inbox" find\:"the claude session in a pane, as JSON" delivered\:"is a posted uuid in its transcript"))' \
+    '--pane[the pane'"'"'s id (this host)]:pane:_agent_panes' \
+    '--priority[when a busy session takes it]:priority:(next now later)' \
+    '--wait[seconds to wait until delivered]:seconds:' \
+    '--uuid[the uuid to send or look for]:uuid:' \
+    '2:message file (- for stdin):_files'

@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# swarm-attach — make a session started by hand a swarm's worker, under that worker's name
+#
+# Usage: swarm-attach --id <swarm-id> --name <name> --pane <pane>
+#
+# For a worker whose place another session took (started by hand, not by swarm-resume): its
+# panes.txt line still names the old pane and the new one has no tag, so swarm-send by name,
+# swarm-wait, swarm-close and swarm-list don't see it. swarm-attach makes <pane> the worker: its
+# panes.txt line names the pane (under the panes lock), the pane gets the tag (@swarm_worker
+# <id>/<name>) and, when the worker's launcher was quiet, the quiet mark; a record swarm-close left
+# (closed-<name>.txt) goes, so no later resume brings back the old conversation. The session
+# keeps no SWARM_* environment: it hands its answers in with swarm-respond --id <id> --name <name>.
+#
+# Refuses while the worker still runs in its own pane (close it first: swarm-close --id --name),
+# for a pane that runs no agent (claude, muse, codex) and for another worker's pane. A pane on
+# this host: on another one, run it there (tmux-remote exec <alias> "swarm-attach ...").
+#
+# Exit: 0 attached (prints the pane), 1 can't, 2 usage.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+usage() { sed -n '2,/^$/{/^$/d;s/^# \{0,1\}//;p}' "$0"; }
+[[ "${1:-}" =~ ^(-h|--help)$ ]] && { usage; exit 0; }
+
+id="" name="" pane=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --id) id="${2:-}"; shift 2 ;;
+        --name) name="${2:-}"; shift 2 ;;
+        --pane) pane="${2:-}"; shift 2 ;;
+        *) echo "swarm-attach: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+[ -n "$id" ] && [ -n "$name" ] && [ -n "$pane" ] || { usage >&2; exit 2; }
+
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # swarm_dir, swarm_panes, swarm_worker_alive, swarm_worker_tag, agent_pane_engine
+die() { echo "swarm-attach: $*" >&2; exit 1; }
+
+dir="$(swarm_dir "$id")"
+panes_file="$dir/panes.txt"
+tag="$(swarm_worker_tag "$id" "$name")"
+[ -d "$dir" ] || die "no swarm $id here ($dir)"
+
+# The pane: here, running an agent, nobody else's worker
+engine=$(agent_pane_engine "$pane")
+[ -n "$engine" ] || die "no pane $pane on this host"
+[ "$engine" != unknown ] || die "$pane runs no agent (claude, muse, codex)"
+other=$(tmux show -pv -t "$pane" @swarm_worker 2>/dev/null) || other=""
+[ -z "$other" ] || [ "$other" = "$tag" ] || die "$pane is already worker $other"
+
+# The worker: not alive in its own pane
+if line=$(swarm_panes "$panes_file" | grep "^${name}:" | head -1); then
+    IFS=: read -r _ old_server old_pane <<< "$line"
+    if [ "$old_pane" != "$pane" ] && swarm_worker_alive "$old_server" "$old_pane" "$id" "$name"; then
+        die "$name is alive in ${old_server}:${old_pane}: close it first (swarm-close --id $id --name $name)"
+    fi
+fi
+
+tmux set -p -t "$pane" @swarm_worker "$tag"
+if grep -qx 'export SWARM_QUIET=1' "$dir/launch-$name.sh" 2>/dev/null; then tmux set -p -t "$pane" @swarm_quiet 1; fi
+touch "$panes_file"
+(
+    flock -x 200
+    { grep -v "^${name}:" "$panes_file" || true; echo "${name}:local:${pane}"; } > "$panes_file.tmp"
+    mv -f "$panes_file.tmp" "$panes_file"
+) 200>"$dir/.panes.lock"
+rm -f "$dir/closed-$name.txt"
+
+echo "swarm-attach: $pane ($engine) is worker $name of $id; it hands answers in with: swarm-respond --id $id --name $name <file>" >&2
+echo "$pane"

@@ -1,0 +1,9 @@
+#compdef agent-jump-link
+
+# The Mac's listener for a Slack ping's jump link: no arguments, runs until killed
+_agent-jump-link() {
+    _arguments \
+        '(- *)'{-h,--help}'[Show help]'
+}
+
+_agent-jump-link "$@"

@@ -1,0 +1,9 @@
+#compdef agent-refresh
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--prompt[the kick-off prompt (written within the last hour)]:kick-off:_files' \
+    '--pane[the session'\''s pane (default: this one)]:pane:_agent_panes' \
+    '(--window --name)--timeout[how long to wait for the turn to end (s)]:seconds:' \
+    '(--timeout)--window[start a successor in a new window instead]' \
+    '(--timeout)--name[the successor'\''s name (with --window)]:name:'

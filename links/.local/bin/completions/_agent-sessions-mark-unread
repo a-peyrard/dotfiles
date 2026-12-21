@@ -1,0 +1,3 @@
+#compdef agent-sessions-mark-unread
+
+_arguments '(- *)'{-h,--help}'[show the help]' || _message 'no arguments: toggles unread on the current pane'

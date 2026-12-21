@@ -1,0 +1,7 @@
+#compdef swarm-attach
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--id[the swarm]:swarm id:_agent_swarm_ids' \
+    '--name[the worker whose place the session took]:name:_agent_swarm_names' \
+    '--pane[the session'"'"'s pane]:pane:_agent_panes'

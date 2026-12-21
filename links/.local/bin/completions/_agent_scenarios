@@ -1,0 +1,6 @@
+#autoload
+# a suite's scenarios: its scenario_<name> functions
+local -a scenarios
+local suite=${commands[$service]:-${commands[${words[1]}]}}
+[[ -r $suite ]] && scenarios=(${(f)"$(sed -n 's/^scenario_\([A-Za-z0-9_]*\)().*/\1/p' $suite)"})
+_describe -t scenarios scenario scenarios

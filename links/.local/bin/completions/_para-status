@@ -1,0 +1,17 @@
+#compdef para-status
+
+# the project folders in ~/gdrive/01_projects (para-status's PATTERN is a regex on their names)
+_para_status_projects() {
+    local -a projects
+    projects=(${PARA_STATUS_ROOT:-$HOME/gdrive/01_projects}/*(N/:t))
+    _describe -t projects project projects
+}
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '(--recent)--stale[only stale blocks (older than 7 days) and projects without one]' \
+    '(--stale)--recent[only blocks dated today or yesterday (a range may follow: 2d, 1w)]' \
+    '--full[also print each project'"'"'s Start here line]' \
+    '(- *)--board[your ranked projects, one line each, from the priorities file]' \
+    '(- *)--template[print an empty Status block dated today]' \
+    '1:project (case-insensitive regex):_para_status_projects'

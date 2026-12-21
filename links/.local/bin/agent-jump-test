@@ -1,0 +1,911 @@
+#!/usr/bin/env bash
+# agent-jump-test — agent-jump: bring an agent session in front (its host's tmux window and pane,
+# then the Mac's Ghostty tab for its workspace)
+# Covers: agent-jump
+#
+# Usage: agent-jump-test              Run all scenarios (seconds)
+#        agent-jump-test <name>...    Run those scenarios, in order
+#        agent-jump-test --list       List available scenarios
+#        agent-jump-test --help       This help
+#
+# Exit code = failed checks. Built on agent-test-lib: a private tmux server is this host
+# ("here"), fake_remote's is another devserver ("far"), and a sandbox HOME's servers.toml names
+# them and the laptop ("mac"). devbridge is faked on PATH: each call is logged to $T/calls and it
+# answers what the scenario scripted ($T/mac.out, $T/mac.err, $T/mac.rc), so nothing reaches the
+# real Mac.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REAL_PYTHON="$(command -v python3)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-jump-test
+fake_remote far
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+
+# fresh — a new sandbox: HOME with servers.toml (here = this host, far, the laptop mac), the
+# fake devbridge answering "focused", and the session "oncall" on this host with two windows,
+# the first one current (its pane ONCALL_FIRST); ONCALL_PANE is the second window's pane
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+    mkdir -p "$T/home/.config/agent-sessions" "$T/fake"
+    cat > "$T/home/.config/agent-sessions/servers.toml" <<EOF
+default = "here"
+
+[servers.here]
+host = "$(hostname -f)"
+
+[servers.far]
+host = "far.invalid"
+
+[servers.mac]
+host = "augustin-mac"
+laptop = true
+EOF
+    cat > "$T/fake/devbridge" <<EOF
+#!/bin/bash
+echo "devbridge \$*" >> "$T/calls"
+if [ -f "$T/mac.err" ]; then cat "$T/mac.err" >&2; fi
+if [ -f "$T/mac.out" ]; then cat "$T/mac.out"; fi
+exit \$(cat "$T/mac.rc" 2>/dev/null || echo 0)
+EOF
+    chmod +x "$T/fake/devbridge"
+    # tmux-remote doesn't know the laptop (servers() leaves it out on a devserver)
+    printf '#!/bin/bash\necho "$*" >> %q\ncase "$1 $2" in "--server mac"|"exec mac") echo "tmux-remote: unknown server '"'"'mac'"'"'" >&2; exit 1 ;; esac\nexec %q "$@"\n' \
+        "$T/tr-calls" "$FAR_ROOT/bin/tmux-remote" > "$T/fake/tmux-remote"
+    chmod +x "$T/fake/tmux-remote"
+    given_mac_answers '{"result": "focused", "title": "🏢 here · oncall"}'
+
+    tmux kill-session -t =oncall 2>/dev/null || true
+    ONCALL_FIRST=$(tmux new-session -d -s oncall -x 150 -y 40 -P -F '#{pane_id}')
+    ONCALL_PANE=$(tmux new-window -d -t oncall -P -F '#{pane_id}')
+}
+
+# given_mac_answers <json> — the Mac's jump handler answers that line (devbridge exits 0)
+given_mac_answers() {
+    rm -f "$T/mac.err"
+    printf '%s\n' "$1" > "$T/mac.out"
+    echo 0 > "$T/mac.rc"
+}
+
+# given_devbridge_fails <stderr line> — devbridge send fails (exit 1) with that line, as it
+# logs it: "[time] <line>"
+given_devbridge_fails() {
+    rm -f "$T/mac.out"
+    printf '[2026-11-29 22:30:00] %s\n' "$1" > "$T/mac.err"
+    echo 1 > "$T/mac.rc"
+}
+
+# jump <args>… — agent-jump with the sandbox HOME and the fakes first on PATH: its stdout in
+# OUT, its stderr in ERR, its exit code in RC
+jump() {
+    RC=0
+    OUT=$(env HOME="$T/home" PATH="$T/fake:$FAR_ROOT/bin:$PATH" "$BIN_DIR/agent-jump" "$@" 2> "$T/err") || RC=$?
+    ERR=$(cat "$T/err")
+}
+
+calls() { cat "$T/calls" 2>/dev/null || true; }
+current_window() { tmux display-message -p -t "$1:" '#{window_index}'; }
+
+scenario_a_pane_here_gets_its_window_and_pane_selected_then_its_tab_focused() {
+    echo "Scenario: a bare %N is this host's: tmux selects its window and pane, then devbridge asks the Mac's jump handler for its workspace's tab; one line on stdout, exit 0"
+
+    # given: oncall's first window is current, the pane is in the second
+    fresh
+    local other
+    other=$(tmux split-window -d -t "$ONCALL_PANE" -P -F '#{pane_id}')
+    tmux select-pane -t "$other"
+
+    # when
+    jump "$ONCALL_PANE"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "oncall's window 1 is current (got: $(current_window oncall))" '[ "$(current_window oncall)" = 1 ]'
+    check "its pane is the active one" '[ "$(tmux display-message -p -t "$ONCALL_PANE" "#{pane_active}")" = 1 ]'
+    check "the Mac was asked for here's oncall tab, with the pane it left (got: $(calls))" \
+        '[ "$(calls)" = "devbridge send jump alias=here workspace=oncall from=$ONCALL_FIRST" ]'
+    check "stdout: the tab, the window, the pane (got: $OUT)" '[ "$OUT" = "🏢 here · oncall: window 1, pane $ONCALL_PANE" ]'
+}
+
+scenario_a_pane_on_another_devserver_is_selected_there() {
+    echo "Scenario: far:%N selects the window and pane on far's tmux, not this host's, and asks for far's main tab (workspace main: devs focus titles it 🏢 far)"
+
+    # given: far's session main with a second window, its first current
+    fresh
+    given_mac_answers '{"result": "focused", "title": "🏢 far"}'
+    local far_pane
+    far_pane=$("$FAR_TMUX" new-window -d -t main -P -F '#{pane_id}')
+    local far_from
+    far_from=$("$FAR_TMUX" display-message -p -t main: '#{pane_id}')
+
+    # when
+    jump "far:$far_pane"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "far's main: window 1 current (got: $("$FAR_TMUX" display-message -p -t main: "#{window_index}"))" \
+        '[ "$("$FAR_TMUX" display-message -p -t main: "#{window_index}")" = 1 ]'
+    check "this host's oncall untouched (got: $(current_window oncall))" '[ "$(current_window oncall)" = 0 ]'
+    check "the Mac was asked for far's main tab, with far's pane it left (got: $(calls))" \
+        '[ "$(calls)" = "devbridge send jump alias=far workspace=main from=$far_from" ]'
+    check "stdout (got: $OUT)" '[ "$OUT" = "🏢 far: window 1, pane $far_pane" ]'
+}
+
+scenario_it_tells_the_mac_the_pane_the_jump_leaves() {
+    echo "Scenario: the Mac's handler gets from=<the workspace's active pane before the select>, for the jump back (prefix BSpace): the pane left, not the target, both ways (a toggle)"
+
+    # given: oncall's window 0 is current, split in two, its second pane the active one (listed
+    # after the first: the active pane, not the window's first)
+    fresh
+    local extra
+    extra=$(tmux split-window -d -t "$ONCALL_FIRST" -P -F '#{pane_id}')
+    tmux select-pane -t "$extra"
+
+    # when: a jump to window 1
+    jump "$ONCALL_PANE"
+
+    # then
+    check "to window 1: from= window 0's active pane (got: $(calls))" \
+        '[ "$(calls)" = "devbridge send jump alias=here workspace=oncall from=$extra" ]'
+
+    # when: back to window 0, window 1 current now
+    : > "$T/calls"
+    jump "$ONCALL_FIRST"
+
+    # then
+    check "back to window 0: from= window 1's pane (got: $(calls))" \
+        '[ "$(calls)" = "devbridge send jump alias=here workspace=oncall from=$ONCALL_PANE" ]'
+    check "window 0 is current again" '[ "$(current_window oncall)" = 0 ]'
+}
+
+scenario_a_gone_pane_exits_2_and_asks_the_mac_nothing() {
+    echo "Scenario: a pane that isn't there (a stale row) exits 2 with one line; nothing selected, the Mac not asked"
+
+    # given
+    fresh
+
+    # when
+    jump "%99999"
+
+    # then
+    check "exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    check "says which pane on which host (got: $ERR)" '[ "$ERR" = "agent-jump: no pane %99999 on here" ]'
+    check "the Mac not asked (got: $(calls))" '[ -z "$(calls)" ]'
+    check "oncall untouched" '[ "$(current_window oncall)" = 0 ]'
+
+    # when: the same on far (its one call goes through tmux-remote exec)
+    jump "far:%99999"
+
+    # then
+    check "far: exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    check "far: says which pane on which host (got: $ERR)" '[ "$ERR" = "agent-jump: no pane %99999 on far" ]'
+    check "far: the Mac not asked (got: $(calls))" '[ -z "$(calls)" ]'
+}
+
+scenario_no_tab_for_the_workspace_exits_3_with_the_devs_command() {
+    echo "Scenario: the Mac has no tab for the workspace: exit 3, the handler's line (with the devs command) on stderr; the window is selected anyway (a tab opened later shows it); no tab is opened (Augustin, 2026-11-29: report it)"
+
+    # given
+    fresh
+    given_mac_answers '{"result": "no-tab", "title": "🏢 here · oncall", "message": "no tab \"🏢 here · oncall\" on the Mac: devs here --workspace oncall"}'
+
+    # when
+    jump "here:$ONCALL_PANE"
+
+    # then
+    check "exit 3 (got: $RC)" '[ "$RC" -eq 3 ]'
+    check "stderr: the handler's line (got: $ERR)" '[ "$ERR" = "agent-jump: no tab \"🏢 here · oncall\" on the Mac: devs here --workspace oncall" ]'
+    check "nothing on stdout (got: $OUT)" '[ -z "$OUT" ]'
+    check "the window selected anyway" '[ "$(current_window oncall)" = 1 ]'
+}
+
+scenario_the_mac_not_answering_exits_4() {
+    echo "Scenario: devbridge can't reach the Mac (connection refused, or timed out): exit 4, one line saying the Mac doesn't answer"
+
+    local why
+    for why in "Connection refused on localhost:19998 — is devbridge server running?" "Connection timed out to localhost:19998"; do
+        # given
+        fresh
+        given_devbridge_fails "$why"
+
+        # when
+        jump "$ONCALL_PANE"
+
+        # then
+        check "${why%% *} ${why#* }: exit 4 (got: $RC)" '[ "$RC" -eq 4 ]'
+        check "${why%% *}: says the Mac doesn't answer (got: $ERR)" \
+            '[ "$ERR" = "agent-jump: the Mac doesn'"'"'t answer on localhost:19998 (asleep, or devs'"'"'s bridge is down)" ]'
+    done
+}
+
+scenario_a_failing_handler_or_a_strange_answer_exits_1() {
+    echo "Scenario: the Mac answers but its handler fails (none deployed yet, or it crashed), or answers something that isn't its JSON line: exit 1 with the reason"
+
+    # given: no jump handler on the Mac
+    fresh
+    given_devbridge_fails "No handler found: /Users/augustin/.config/devbridge/handlers/jump"
+
+    # when
+    jump "$ONCALL_PANE"
+
+    # then
+    check "no handler: exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    check "no handler: says it, with devbridge's line (got: $ERR)" \
+        '[ "$ERR" = "agent-jump: the Mac'"'"'s jump handler failed: No handler found: /Users/augustin/.config/devbridge/handlers/jump" ]'
+
+    # given: an answer that isn't the handler's JSON line
+    given_mac_answers "pong"
+
+    # when
+    jump "$ONCALL_PANE"
+
+    # then
+    check "strange answer: exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    check "strange answer: quotes it (got: $ERR)" '[ "$ERR" = "agent-jump: the Mac'"'"'s jump handler answered: pong" ]'
+}
+
+scenario_an_unreachable_host_exits_5() {
+    echo "Scenario: the pane's host doesn't answer (tmux-remote's master is dead, or no answer in time): exit 5, one line with the fix (prefix C); the Mac not asked"
+
+    local why
+    for why in "tmux-remote: ControlMaster dead for far.invalid — run: tmux-remote connect --all (or prefix C in tmux)" \
+               "tmux-remote: far.invalid: no answer within 5 s; the command may still have run there (--timeout N for a longer one)"; do
+        # given: a tmux-remote whose far fails that way
+        fresh
+        printf '#!/bin/bash\ncase "$1 $2" in "--server far"|"exec far") echo %q >&2; exit 1 ;; esac\nexec %q "$@"\n' \
+            "$why" "$FAR_ROOT/bin/tmux-remote" > "$T/fake/tmux-remote"
+        chmod +x "$T/fake/tmux-remote"
+
+        # when
+        jump "far:%5"
+
+        # then
+        check "${why:13:18}…: exit 5 (got: $RC)" '[ "$RC" -eq 5 ]'
+        check "${why:13:18}…: says far is unreachable, and the fix (got: $ERR)" '[ "$ERR" = "agent-jump: far unreachable: prefix C reopens it" ]'
+        check "${why:13:18}…: the Mac not asked" '[ -z "$(calls)" ]'
+    done
+}
+
+scenario_a_mac_pane_goes_to_the_mac_s_handler_alone() {
+    echo "Scenario: mac:%N (the laptop's own tmux): no devserver tmux call, the Mac's handler gets the pane and selects it there; its no-pane answer exits 2"
+
+    # given: the Mac's 👻 tab, window 3
+    fresh
+    given_mac_answers '{"result": "focused", "title": "👻", "window": "3"}'
+
+    # when
+    jump "mac:%12"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "the Mac was asked for its pane (got: $(calls))" '[ "$(calls)" = "devbridge send jump alias=mac pane=%12" ]'
+    check "stdout (got: $OUT)" '[ "$OUT" = "👻: window 3, pane %12" ]'
+
+    # given: the pane is gone on the Mac
+    given_mac_answers '{"result": "no-pane"}'
+
+    # when
+    jump "mac:%12"
+
+    # then
+    check "gone: exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    check "gone: says so (got: $ERR)" '[ "$ERR" = "agent-jump: no pane %12 on mac" ]'
+}
+
+scenario_dry_run_says_what_it_would_do_and_does_nothing() {
+    echo "Scenario: --dry-run prints what it would select and ask the Mac, selects nothing, asks nothing; a gone pane still exits 2"
+
+    # given
+    fresh
+
+    # when
+    jump --dry-run "$ONCALL_PANE"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "the selection it would make (got: $OUT)" 'grep -qxF "would select window 1 of oncall and pane $ONCALL_PANE on here" <<< "$OUT"'
+    check "what it would ask the Mac (got: $OUT)" 'grep -qxF "would ask the Mac: devbridge send jump alias=here workspace=oncall from=$ONCALL_FIRST" <<< "$OUT"'
+    check "nothing selected" '[ "$(current_window oncall)" = 0 ]'
+    check "the Mac not asked (got: $(calls))" '[ -z "$(calls)" ]'
+
+    # when: a gone pane; and the Mac's own pane
+    jump --dry-run "%99999"
+    check "gone: exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    jump --dry-run "mac:%12"
+    check "mac: what it would ask (got: $OUT)" '[ "$OUT" = "would ask the Mac: devbridge send jump alias=mac pane=%12" ]'
+    check "mac: the Mac not asked" '[ -z "$(calls)" ]'
+}
+
+# given_session <tmux> <session id> <pane> [<status_since>] — that agent session's state file on
+# the host whose tmux <tmux> runs (here: tmux; far: $FAR_TMUX), as the agent-state hooks write it:
+# ~/.agent-sessions/state/<that tmux server's pid>/<session id>.json
+given_session() {
+    local dir
+    dir="$T/home/.agent-sessions/state/$("$1" display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    printf '{"session_id": "%s", "pane_id": "%s", "status": "idle", "status_since": "%s"}\n' \
+        "$2" "$3" "${4:-2026-12-01T10:00:00-08:00}" > "$dir/$2.json"
+}
+
+scenario_it_works_from_a_short_path() {
+    echo "Scenario: run with a plain ssh's PATH (no ~/.local/bin: the clickable pings' way back), agent-jump still finds tmux-remote beside it and jumps"
+
+    # given: a PATH with the fakes, the private tmux and the system folders only
+    fresh
+
+    # when
+    RC=0
+    OUT=$(env HOME="$T/home" PATH="$T/fake:$TEST_TMUX_BIN:/usr/local/bin:/usr/bin:/bin" "$BIN_DIR/agent-jump" "$ONCALL_PANE" 2> "$T/err") || RC=$?
+    ERR=$(cat "$T/err")
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "oncall's window 1 is current" '[ "$(current_window oncall)" = 1 ]'
+    check "the Mac was asked (got: $(calls))" '[ "$(calls)" = "devbridge send jump alias=here workspace=oncall from=$ONCALL_FIRST" ]'
+}
+
+scenario_session_still_in_its_pane_jumps_there() {
+    echo "Scenario: --session <id> with the pane that still runs it: the jump goes there"
+
+    # given
+    fresh
+    given_session tmux s-1111 "$ONCALL_PANE"
+
+    # when
+    jump --session s-1111 "$ONCALL_PANE"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "stdout (got: $OUT)" '[ "$OUT" = "🏢 here · oncall: window 1, pane $ONCALL_PANE" ]'
+}
+
+scenario_session_that_moved_is_found_in_its_new_pane() {
+    echo "Scenario: --session <id> with a pane that no longer runs it (a tmux restart, a thaw, a resume elsewhere): the jump goes to the pane its state file names now, and says it moved"
+
+    # given: the session now runs in a third window of oncall; the ping's pane is window 1
+    fresh
+    local moved
+    moved=$(tmux new-window -d -t oncall -P -F '#{pane_id}')
+    given_session tmux s-2222 "$moved"
+
+    # when
+    jump --session s-2222 "$ONCALL_PANE"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "oncall's window 2 is current (got: $(current_window oncall))" '[ "$(current_window oncall)" = 2 ]'
+    check "stdout: its new pane, and that it moved (got: $OUT)" \
+        '[ "$OUT" = "🏢 here · oncall: window 2, pane $moved (the session moved from $ONCALL_PANE)" ]'
+}
+
+scenario_session_gone_exits_2() {
+    echo "Scenario: --session <id> that no pane runs any more (no state file, its pane gone, or a newer session in its pane): exit 2, that session is gone; nothing selected, the Mac not asked"
+
+    local case
+    for case in none pane-gone replaced; do
+        # given
+        fresh
+        case "$case" in
+            none) ;;
+            pane-gone) given_session tmux s-3333 "%99999" ;;
+            replaced) given_session tmux s-3333 "$ONCALL_PANE" 2026-12-01T10:00:00-08:00
+                      given_session tmux s-4444 "$ONCALL_PANE" 2026-12-01T11:00:00-08:00 ;;
+        esac
+
+        # when
+        jump --session s-3333 "$ONCALL_PANE"
+
+        # then
+        check "$case: exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+        check "$case: says the session is gone (got: $ERR)" '[ "$ERR" = "agent-jump: that session is gone: s-3333 on here" ]'
+        check "$case: nothing selected" '[ "$(current_window oncall)" = 0 ]'
+        check "$case: the Mac not asked" '[ -z "$(calls)" ]'
+    done
+}
+
+# given_closed_worker <root> <swarm id> <name> <session id> <window id or ""> [<master pane>] — a
+# swarm worker closed by swarm-close on that host: its close record (closed-<name>.txt, session and
+# window) in <root>/<swarm id>/, and the swarm's meta.txt naming its master pane
+given_closed_worker() {
+    mkdir -p "$1/$2"
+    printf 'session=%s\nwindow=%s\n' "$4" "$5" > "$1/$2/closed-$3.txt"
+    printf 'created_at=2026-12-01T20:00:00-08:00\nmaster_pane=%s\n' "${6:-}" > "$1/$2/meta.txt"
+}
+
+scenario_a_closed_worker_s_session_goes_to_the_window_it_was_in() {
+    echo "Scenario: --session of a swarm worker swarm-close closed (a ping clicked after the close): no pane runs it, so the jump goes to the window its close record names, where its lead is (Augustin, 2026-12-01: 'land somewhere close'); exit 0, and stdout says so"
+
+    # given: the worker ran in oncall's window 1, beside its lead (ONCALL_PANE), and was closed
+    fresh
+    local win
+    win=$(tmux display-message -p -t "$ONCALL_PANE" '#{window_id}')
+    given_closed_worker "$SWARM_ROOT" swarm-j1 fix1 s-6666 "$win" "$ONCALL_FIRST"
+
+    # when
+    jump --session s-6666 "%99999"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "oncall's window 1 is current" '[ "$(current_window oncall)" = 1 ]'
+    check "stdout: that window's pane, and why (got: $OUT)" \
+        '[ "$OUT" = "🏢 here · oncall: window 1, pane $ONCALL_PANE (fix1 was closed: its window)" ]'
+    rm -rf "${SWARM_ROOT:?}/swarm-j1"
+}
+
+scenario_a_closed_worker_whose_window_is_gone_goes_to_its_master() {
+    echo "Scenario: the closed worker's window is gone too: the jump goes to its swarm's master pane (meta.txt); no master left either: exit 2, that session is gone"
+
+    # given: its window @99999 is gone; the master is oncall's window 0 pane
+    fresh
+    given_closed_worker "$SWARM_ROOT" swarm-j2 fix2 s-7777 "@99999" "$ONCALL_FIRST"
+
+    # when
+    jump --session s-7777 "$ONCALL_PANE"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "stdout: the master's pane, and why (got: $OUT)" \
+        '[ "$OUT" = "🏢 here · oncall: window 0, pane $ONCALL_FIRST (fix2 was closed: its master)" ]'
+
+    # given: the master gone too
+    printf 'master_pane=%%99998\n' > "$SWARM_ROOT/swarm-j2/meta.txt"
+
+    # when
+    jump --session s-7777 "$ONCALL_PANE"
+
+    # then
+    check "no master: exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    check "no master: the session is gone (got: $ERR)" '[ "$ERR" = "agent-jump: that session is gone: s-7777 on here" ]'
+    rm -rf "${SWARM_ROOT:?}/swarm-j2"
+}
+
+scenario_a_worker_gone_without_a_close_goes_to_its_master() {
+    echo "Scenario: a worker that ended without swarm-close (no close record) but whose turn ends recorded its session (session-<name>.txt, swarm-hook-stop): the jump goes to its swarm's master, and says it's gone"
+
+    # given
+    fresh
+    mkdir -p "$SWARM_ROOT/swarm-j3"
+    echo s-8888 > "$SWARM_ROOT/swarm-j3/session-fix3.txt"
+    printf 'master_pane=%s\n' "$ONCALL_FIRST" > "$SWARM_ROOT/swarm-j3/meta.txt"
+
+    # when
+    jump --session s-8888 "$ONCALL_PANE"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "stdout (got: $OUT)" '[ "$OUT" = "🏢 here · oncall: window 0, pane $ONCALL_FIRST (fix3 is gone: its master)" ]'
+    rm -rf "${SWARM_ROOT:?}/swarm-j3"
+}
+
+scenario_a_closed_worker_on_another_host_is_found_there() {
+    echo "Scenario: a worker closed on far: its close record is read on far (far's swarm folders), and far's window is selected"
+
+    # given: on far, the worker's window still holds its lead
+    fresh
+    given_mac_answers '{"result": "focused", "title": "🏢 far"}'
+    local lead win
+    lead=$("$FAR_TMUX" new-window -d -t main -P -F '#{pane_id}')
+    win=$("$FAR_TMUX" display-message -p -t "$lead" '#{window_id}')
+    given_closed_worker "$FAR_ROOT/swarm" swarm-j4 fix4 s-9999 "$win"
+
+    # when
+    jump --session s-9999 "far:%99999"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "stdout: far's window, and why (got: $OUT)" 'grep -qF "pane $lead (fix4 was closed: its window)" <<< "$OUT"'
+    check "this host's records untouched" '[ ! -e "$SWARM_ROOT/swarm-j4" ]'
+
+    "$FAR_TMUX" kill-window -t "$lead" 2>/dev/null || true
+    rm -rf "$FAR_ROOT/swarm/swarm-j4"
+}
+
+scenario_session_on_another_host_is_looked_up_there() {
+    echo "Scenario: --session <id> for far: its state files on far are read (far's tmux server), and far's pane is selected"
+
+    # given: on far, the session runs in a second window of main
+    fresh
+    given_mac_answers '{"result": "focused", "title": "🏢 far"}'
+    local far_pane
+    far_pane=$("$FAR_TMUX" new-window -d -t main -P -F '#{pane_id}')
+    given_session "$FAR_TMUX" s-5555 "$far_pane"
+
+    # when: the ping named far's first window
+    jump --session s-5555 "far:$("$FAR_TMUX" display-message -p -t main:0 '#{pane_id}')"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    local want_win
+    want_win=$("$FAR_TMUX" display-message -p -t "$far_pane" '#{window_index}')
+    check "far's main: the session's window $want_win is current" \
+        '[ "$("$FAR_TMUX" display-message -p -t main: "#{window_index}")" = "$want_win" ]'
+    check "stdout names far's pane (got: $OUT)" 'grep -qF "window $want_win, pane $far_pane (the session moved from" <<< "$OUT"'
+
+    "$FAR_TMUX" kill-window -t "$far_pane" 2>/dev/null || true
+}
+
+scenario_a_session_on_another_host_takes_one_round_trip_there() {
+    echo "Scenario: --session <id> for far: one call to far finds the session's pane and selects it (it took two, ~300 ms to a devserver: the tower's lead, 12-12); the Mac then gets far's workspace and the pane the jump leaves; a dry run: one call too, nothing selected"
+
+    # given: far's main on its first window, the session in a second one
+    fresh
+    given_mac_answers '{"result": "focused", "title": "🏢 far"}'
+    local first far_pane want_win
+    first=$("$FAR_TMUX" display-message -p -t main:0 '#{pane_id}')
+    "$FAR_TMUX" select-window -t main:0
+    far_pane=$("$FAR_TMUX" new-window -d -t main -P -F '#{pane_id}')
+    want_win=$("$FAR_TMUX" display-message -p -t "$far_pane" '#{window_index}')
+    given_session "$FAR_TMUX" s-6666 "$far_pane"
+
+    # when
+    jump --session s-6666 "far:$first"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "one call to far (got: $(cat "$T/tr-calls"))" '[ "$(wc -l < "$T/tr-calls")" -eq 1 ]'
+    check "far's main shows the session's pane" '[ "$("$FAR_TMUX" display-message -p -t main: "#{pane_id}")" = "$far_pane" ]'
+    check "the Mac asked for far's main, from its first pane (got: $(calls))" \
+        '[ "$(calls)" = "devbridge send jump alias=far workspace=main from=$first" ]'
+
+    # when: a dry run, far's first window current again
+    "$FAR_TMUX" select-window -t main:0
+    : > "$T/tr-calls"
+    jump --dry-run --session s-6666 "far:$first"
+
+    # then
+    check "dry run: exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "dry run: one call to far (got: $(cat "$T/tr-calls"))" '[ "$(wc -l < "$T/tr-calls")" -eq 1 ]'
+    check "dry run: nothing selected" '[ "$("$FAR_TMUX" display-message -p -t main: "#{pane_id}")" = "$first" ]'
+    check "dry run: the window it would select (got: $OUT)" 'grep -qF "would select window $want_win" <<< "$OUT"'
+
+    "$FAR_TMUX" kill-window -t "$far_pane" 2>/dev/null || true
+}
+
+# given_unread <pane>… — those panes unread, the first also protected and dwelling (this host's
+# sandbox cache: here and far share HOME in this suite)
+given_unread() {
+    local c="$T/home/.cache/agent-sessions"
+    mkdir -p "$c"
+    printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(length > 0))' > "$c/unread.json"
+    printf '["%s"]\n' "$1" > "$c/unread-protected.json"
+    printf '{"%s": 1.0}\n' "$1" > "$c/unread-dwell.json"
+}
+marks() { jq -c 'sort' "$T/home/.cache/agent-sessions/unread.json"; }
+# settled — wait out a detached mark-read (D24: ~0.1-0.2 s here) before a "kept" check, which an
+# unwanted one landing late would otherwise pass vacuously
+settled() { sleep 1; }
+
+scenario_read_marks_the_pane_read_after_the_jump() {
+    echo "Scenario: --read (a clicked ping is a deliberate read; Augustin, 12-02): after a jump that lands on the pane, its unread mark, protection and dwell go at once on its host; without --read, or when the jump doesn't land (no tab: exit 3), nothing changes"
+
+    # given: the pane and another unread
+    fresh
+    given_unread "$ONCALL_PANE" "%42"
+
+    # when: no --read
+    jump "$ONCALL_PANE"
+
+    # then
+    settled
+    check "without --read: marks kept (got: $(marks))" '[ "$(marks)" = "$(printf "[\"%s\",\"%%42\"]" "$ONCALL_PANE" | jq -c sort)" ]'
+
+    # when: --read, but the Mac has no tab
+    given_mac_answers '{"result": "no-tab", "message": "no tab"}'
+    jump --read "$ONCALL_PANE"
+
+    # then
+    check "no tab: exit 3 (got: $RC)" '[ "$RC" -eq 3 ]'
+    settled
+    check "no tab: marks kept" '[ "$(marks)" = "$(printf "[\"%s\",\"%%42\"]" "$ONCALL_PANE" | jq -c sort)" ]'
+
+    # when: --read, the tab focused
+    given_mac_answers '{"result": "focused", "title": "🏢 here · oncall"}'
+    jump --read "$ONCALL_PANE"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "its mark gone (once the detached mark-read ran), the other kept (got: $(marks))" \
+        'wait_for "[ \"\$(marks)\" = '"'"'[\"%42\"]'"'"' ]" 30 0.1'
+    check "its protection and dwell gone" \
+        '[ "$(jq -c . "$T/home/.cache/agent-sessions/unread-protected.json")" = "[]" ] && [ "$(jq -c . "$T/home/.cache/agent-sessions/unread-dwell.json")" = "{}" ]'
+}
+
+# given_mark_read_takes <seconds> [fails] — the pane's host marks read through a fake
+# agent_sessions_common.py first on PATH: it waits that long, then writes $T/marked (the pane), or
+# fails as a mark-read can (the host's python gone, a lock held)
+given_mark_read_takes() {
+    cat > "$T/fake/agent_sessions_common.py" <<EOF
+import pathlib, sys, time
+time.sleep($1)
+if "${2:-}" == "fails":
+    sys.exit("mark-read: the unread lock is held")
+pathlib.Path("$T/marked").write_text(sys.argv[2])
+EOF
+}
+
+scenario_read_doesn_t_hold_the_caller_while_it_marks() {
+    echo "Scenario: --read's mark-read runs detached once the tab is focused (or, --tmux-only, once selected): the jump returns without waiting its round trip (~110 ms; the tower's status line, a click), the mark lands a moment later; a mark-read that fails says so in the dead-letter log, not on a stderr nobody reads any more"
+
+    local mode t0 ms
+    for mode in tab tmux-only; do
+        # given: a mark-read that takes 3 s
+        fresh
+        given_mark_read_takes 3
+
+        # when
+        t0=${EPOCHREALTIME/[.,]/}
+        if [ "$mode" = tab ]; then jump --read "$ONCALL_PANE"; else jump --tmux-only --read "$ONCALL_PANE"; fi
+        ms=$(( (${EPOCHREALTIME/[.,]/} - t0) / 1000 ))
+
+        # then
+        check "$mode: exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+        check "$mode: back before the mark-read ends (${ms} ms, it takes 3000)" '[ "$ms" -lt 2000 ]'
+        check "$mode: not marked yet when it returns" '[ ! -e "$T/marked" ]'
+        check "$mode: marked a moment later (the pane)" 'wait_for "[ \"\$(cat $T/marked 2>/dev/null)\" = $ONCALL_PANE ]" 60 0.1'
+    done
+
+    # given: a mark-read that fails
+    fresh
+    given_mark_read_takes 0 fails
+
+    # when
+    jump --read "$ONCALL_PANE"
+
+    # then
+    local dl="$T/home/.cache/agent-sessions/hooks-deadletter.log"
+    check "a failing mark-read: the jump still exit 0, stderr empty (got: $RC, $ERR)" '[ "$RC" -eq 0 ] && [ -z "$ERR" ]'
+    check "a failing mark-read: a dead letter names the pane and why" \
+        'wait_for "grep -q \"couldn.t mark $ONCALL_PANE read on here: mark-read: the unread lock is held\" \"$dl\"" 30 0.1'
+}
+
+scenario_read_doesn_t_mark_a_fallback_read() {
+    echo "Scenario: --read with --session that lands on a closed worker's window (the fallback): that window's pane isn't marked read (he didn't read the worker; the lead may have its own news); a moved session's new pane is"
+
+    # given: the lead (ONCALL_PANE) unread; a closed worker whose window is the lead's
+    fresh
+    given_unread "$ONCALL_PANE"
+    given_closed_worker "$SWARM_ROOT" swarm-r1 fixr s-r111 "$(tmux display-message -p -t "$ONCALL_PANE" '#{window_id}')"
+
+    # when
+    jump --read --session s-r111 "%99999"
+
+    # then
+    check "fallback: exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    settled
+    check "fallback: the lead's mark kept (got: $(marks))" '[ "$(marks)" = "[\"$ONCALL_PANE\"]" ]'
+    rm -rf "${SWARM_ROOT:?}/swarm-r1"
+
+    # given: a session that moved to the lead's pane
+    given_session tmux s-r222 "$ONCALL_PANE"
+
+    # when
+    jump --read --session s-r222 "%99999"
+
+    # then
+    check "moved: its new pane marked read (got: $(marks))" 'wait_for "[ \"\$(marks)\" = [] ]" 30 0.1'
+}
+
+scenario_read_for_a_mac_pane_is_passed_to_its_handler() {
+    echo "Scenario: --read for a laptop pane: passed to its handler as read=1 (the Mac marks its own panes, mark_read there); --dry-run says what it would mark"
+
+    # given
+    fresh
+    given_mac_answers '{"result": "focused", "title": "👻", "window": "3"}'
+
+    # when
+    jump --read "mac:%12"
+
+    # then
+    check "the handler got read=1 (got: $(calls))" '[ "$(calls)" = "devbridge send jump alias=mac pane=%12 read=1" ]'
+
+    # when
+    jump --dry-run --read "$ONCALL_PANE"
+
+    # then
+    check "dry run: says it would mark it read (got: $OUT)" 'grep -qxF "would mark $ONCALL_PANE read on here" <<< "$OUT"'
+}
+
+# py_calls — what python3 ran (a logging python3 in $T/fake, given_logged_python)
+given_logged_python() {
+    printf '#!/bin/bash\necho "$*" >> %q\nexec %q "$@"\n' "$T/py-calls" "$REAL_PYTHON" > "$T/fake/python3"
+    chmod +x "$T/fake/python3"
+}
+py_calls() { cat "$T/py-calls" 2>/dev/null || true; }
+
+scenario_tmux_only_selects_and_prints_a_json_line() {
+    echo "Scenario: --tmux-only (the click: the Mac focuses the tab itself, in parallel; Augustin, 12-02: one round trip): the tmux part only, one JSON line (workspace, window, pane, the pane it left, a note), the Mac never asked"
+
+    # given
+    fresh
+
+    # when
+    jump --tmux-only "$ONCALL_PANE"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "the JSON line (got: $OUT)" \
+        '[ "$OUT" = "{\"workspace\":\"oncall\",\"window\":\"1\",\"pane\":\"$ONCALL_PANE\",\"from\":\"$ONCALL_FIRST\",\"note\":null}" ]'
+    check "oncall's window 1 is current" '[ "$(current_window oncall)" = 1 ]'
+    check "the Mac not asked (got: $(calls))" '[ -z "$(calls)" ]'
+}
+
+scenario_tmux_only_with_a_bare_pane_reads_no_registry() {
+    echo "Scenario: --tmux-only %N (a bare pane, run on its host): plain tmux, not one Python registry read (~105 ms each); a gone pane still says which host"
+
+    # given
+    fresh
+    given_logged_python
+
+    # when
+    jump --tmux-only "$ONCALL_PANE"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "no python ran (got: $(py_calls))" '[ -z "$(py_calls)" ]'
+    check "no tmux-remote ran (its own registry read; got: $(cat "$T/tr-calls" 2>/dev/null))" '[ ! -s "$T/tr-calls" ]'
+
+    # when: a gone pane
+    jump --tmux-only "%99999"
+
+    # then
+    check "gone: exit 2 (got: $RC)" '[ "$RC" -eq 2 ]'
+    check "gone: names this host (got: $ERR)" '[ "$ERR" = "agent-jump: no pane %99999 on here" ]'
+}
+
+scenario_tmux_only_carries_the_note_and_marks_read() {
+    echo "Scenario: --tmux-only --session: a moved session's note in the line; --read marks the pane read right after the select (it can't see the tab; the click is the read), not a closed worker's fallback"
+
+    # given: the session moved to window 1's pane; that pane unread
+    fresh
+    given_session tmux s-t111 "$ONCALL_PANE"
+    given_unread "$ONCALL_PANE"
+
+    # when
+    jump --tmux-only --read --session s-t111 "%99999"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "the note (got: $OUT)" '[ "$(jq -r .note <<< "$OUT")" = "the session moved from %99999" ]'
+    check "marked read (got: $(marks))" 'wait_for "[ \"\$(marks)\" = [] ]" 30 0.1'
+
+    # given: a closed worker whose window is window 1's, that pane unread again
+    given_unread "$ONCALL_PANE"
+    given_closed_worker "$SWARM_ROOT" swarm-t2 fixt s-t222 "$(tmux display-message -p -t "$ONCALL_PANE" '#{window_id}')"
+
+    # when
+    jump --tmux-only --read --session s-t222 "%99999"
+
+    # then
+    check "fallback: its note (got: $OUT)" '[ "$(jq -r .note <<< "$OUT")" = "fixt was closed: its window" ]'
+    settled
+    check "fallback: not marked read (got: $(marks))" '[ "$(marks)" = "[\"$ONCALL_PANE\"]" ]'
+    rm -rf "${SWARM_ROOT:?}/swarm-t2"
+}
+
+scenario_tmux_only_refuses_a_laptop_pane() {
+    echo "Scenario: --tmux-only mac:%N: refused (exit 1): the laptop's panes are its own handler's"
+
+    # given
+    fresh
+
+    # when
+    jump --tmux-only "mac:%12"
+
+    # then
+    check "exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    check "says why (got: $ERR)" 'grep -qF -- "--tmux-only is for a devserver'"'"'s pane" <<< "$ERR"'
+    check "the Mac not asked" '[ -z "$(calls)" ]'
+}
+
+scenario_a_devserver_jump_skips_the_laptop_read() {
+    echo "Scenario: a jump to a devserver's pane reads the laptop's alias only if tmux-remote doesn't know the alias (~105 ms saved); mac:%N still reaches the laptop's handler that way"
+
+    # given
+    fresh
+    given_logged_python
+
+    # when
+    jump "here:$ONCALL_PANE"
+
+    # then
+    check "exit 0 (got: $RC, stderr: $ERR)" '[ "$RC" -eq 0 ]'
+    check "no laptop read (got: $(py_calls))" '! grep -qF -- "--laptop" <<< "$(py_calls)"'
+
+    # when
+    : > "$T/calls"
+    given_mac_answers '{"result": "focused", "title": "👻", "window": "3"}'
+    jump "mac:%12"
+
+    # then
+    check "mac: the handler asked (got: $(calls))" '[ "$(calls)" = "devbridge send jump alias=mac pane=%12" ]'
+}
+
+# trace_log — the sandbox's jump trace (agent-trace-lib's ~/.cache/devbridge/jump-trace.log)
+trace_log() { cat "$T/home/.cache/devbridge/jump-trace.log" 2>/dev/null || true; }
+
+scenario_a_traced_jump_logs_its_steps() {
+    echo "Scenario: with \$JUMP_TRACE set (a chain's id: the click passes it), agent-jump logs its steps through agent-trace-lib (start, tmux, devbridge with its result, end rc= and ms=) and passes trace= to the Mac's handler (Augustin, 12-02: trace every jump for a while)"
+
+    # given
+    fresh
+
+    # when
+    RC=0
+    OUT=$(env JUMP_TRACE=t-click1 HOME="$T/home" PATH="$T/fake:$FAR_ROOT/bin:$PATH" "$BIN_DIR/agent-jump" "$ONCALL_PANE" 2> "$T/err") || RC=$?
+
+    # then
+    check "exit 0 (got: $RC, $(cat "$T/err"))" '[ "$RC" -eq 0 ]'
+    check "the handler got trace= (got: $(calls))" \
+        '[ "$(calls)" = "devbridge send jump alias=here workspace=oncall from=$ONCALL_FIRST trace=t-click1" ]'
+    local step
+    for step in "agent-jump start target=$ONCALL_PANE" "agent-jump tmux via=local window=1 pane=$ONCALL_PANE from=$ONCALL_FIRST" \
+                "agent-jump devbridge result=focused" "agent-jump end rc=0 ms="; do
+        check "logged '$step' (got: $(trace_log | tail -6))" 'grep -qF " here t-click1 $step" <<< "$(trace_log)"'
+    done
+}
+
+scenario_tracing_turned_on_traces_every_jump() {
+    echo "Scenario: no \$JUMP_TRACE but tracing on (jump-trace-until in the future: agent-jump-trace on): agent-jump makes the id, <host>-<epoch ms>; a failing jump logs its end rc=2; off (no file): nothing logged, no trace= sent"
+
+    # given: tracing off
+    fresh
+
+    # when
+    jump "$ONCALL_PANE"
+
+    # then
+    check "off: nothing logged" '[ -z "$(trace_log)" ]'
+    check "off: no trace= (got: $(calls))" '! grep -qF "trace=" <<< "$(calls)"'
+
+    # given: on for an hour
+    mkdir -p "$T/home/.cache/agent-sessions"
+    echo $(( $(date +%s) + 3600 )) > "$T/home/.cache/agent-sessions/jump-trace-until"
+    : > "$T/calls"
+
+    # when
+    jump "$ONCALL_PANE"
+
+    # then
+    check "on: trace=here-<ms> sent (got: $(calls))" 'grep -qE " trace=here-[0-9]{13}$" <<< "$(calls)"'
+    check "on: its end logged (got: $(trace_log | tail -2))" 'grep -qE " here here-[0-9]{13} agent-jump end rc=0 ms=[0-9]+$" <<< "$(trace_log)"'
+
+    # when: a gone pane
+    jump "%99999"
+
+    # then
+    check "a failure: end rc=2 (got: $(trace_log | tail -1))" 'grep -qE " agent-jump end rc=2 ms=[0-9]+$" <<< "$(trace_log | tail -1)"'
+}
+
+scenario_bad_arguments_exit_1_with_the_usage() {
+    echo "Scenario: no argument, two, a pane that isn't %N, an unknown flag, an unknown server: exit 1 and one line; --help prints the usage, exit 0"
+
+    # given
+    fresh
+
+    # when / then
+    local args
+    for args in "" "%1 %2" "here:42" "oncall:1" "--open %1" "--session %1" "--session a;b %1"; do
+        # shellcheck disable=SC2086
+        jump $args
+        check "'$args': exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+        check "'$args': points to --help (got: $ERR)" 'grep -q "see --help" <<< "$ERR"'
+    done
+    # an alias the registry doesn't know: tmux-remote refuses it
+    printf '#!/bin/bash\ncase "$1 $2" in "--server nowhere"|"exec nowhere") echo "tmux-remote: unknown server '"'"'nowhere'"'"'" >&2; exit 1 ;; esac\nexec %q "$@"\n' \
+        "$FAR_ROOT/bin/tmux-remote" > "$T/fake/tmux-remote"
+    chmod +x "$T/fake/tmux-remote"
+    jump "nowhere:%1"
+    check "unknown server: exit 1 (got: $RC)" '[ "$RC" -eq 1 ]'
+    check "unknown server: says so (got: $ERR)" '[ "$ERR" = "agent-jump: unknown server nowhere (tmux-remote servers lists them)" ]'
+    check "nothing asked of the Mac (got: $(calls))" '[ -z "$(calls)" ]'
+    jump --help
+    check "--help: exit 0 (got: $RC)" '[ "$RC" -eq 0 ]'
+    check "--help: the usage (got: $OUT)" 'grep -q "^Usage: agent-jump" <<< "$OUT"'
+}
+
+run_suite "agent-jump tests" "$@"

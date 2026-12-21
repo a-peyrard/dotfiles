@@ -1,0 +1,114 @@
+#!/bin/bash
+# vq — quick Neovim question, answered from your nvim cheatsheet in 2-3 seconds
+#
+# Usage: vq <question...>                Ask: your config's keymaps first, then stock Vim
+#        vq [-c]                         On a terminal: prompts vq> for the question (no quoting)
+#        vq -c|--continue <question...>  Follow up on the last question (here or nvim's <leader>?)
+#        vq -e|--edit <request...>       An edit, as JSON: {command | replacement, explanation}
+#        vq --help                       This help
+#
+# Asks a bare `claude -p` (no hooks, plugins, CLAUDE.md or AGENTS.md: --bare skips both names,
+# checked 2026-11-09) on Sonnet, with ~/.config/nvim/nvim-cheatsheet.md as the system prompt.
+# nvim's <leader>? (new) and <leader>. (follow-up) call it too, and <leader>cq calls --edit (the
+# request holds the instruction, the numbered target lines and the cursor context; nvim previews
+# the edit, then applies it). Claude gets no tools: it can only answer. Each question is a claude
+# session, run from ~/.cache/vq so it stays out of your projects' resume lists;
+# ~/.cache/vq/last-session holds the one -c continues (VQ_STATE_DIR moves that dir: tests only).
+# In zsh, ~/.env.d's `alias vq='noglob vq'` lets you type the question without quotes (? and *
+# aren't globbed; an apostrophe still opens a quote). A question with an apostrophe: type `vq`
+# alone, then the question at its vq> prompt, where the shell doesn't parse it.
+# Measured 2026-10-15: 2-3 s, vs 12-15 s for a plain `claude -p` (hooks) and ~1 min in a session;
+# ~2 s of it is the CLI start + the gateway round trip, so Haiku is no faster. Tests: vq-test.
+
+set -euo pipefail
+
+CHEATSHEET="$HOME/.config/nvim/nvim-cheatsheet.md"
+STATE_DIR="${VQ_STATE_DIR:-$HOME/.cache/vq}"
+INSTRUCTIONS="You answer quick Neovim questions about the user's own config. The system prompt above is \
+their cheatsheet: prefer their keymaps, then stock Vim/Neovim keys. Answer in at most 3 short lines, \
+keys in backticks, no preamble. If neither the cheatsheet nor Vim has a way, say so."
+
+EDIT_INSTRUCTIONS="You edit the user's Neovim buffer. The message has an instruction, then the \
+edit target (numbered lines) and the cursor context. Answer with \"command\": one Ex command that \
+does the whole edit (substitute, global, sort, normal...), with an explicit range: the target's line \
+numbers (like 10,14), or % when the instruction is about the whole file. When no single Ex command \
+does it (rewording, reformatting, restructuring), answer with \"replacement\" instead: the full new \
+text of the target lines (without the line numbers), nothing else. Always add one short \
+\"explanation\". Never shell commands \
+(:!), :write, :lua or :call."
+EDIT_SCHEMA='{"type":"object","required":["explanation"],"additionalProperties":false,'\
+'"properties":{"command":{"type":"string"},"replacement":{"type":"string"},'\
+'"explanation":{"type":"string"}}}'
+
+usage() { sed -n 's/^# \{0,1\}//; 4,8p' "$0"; }
+
+resume=()
+edit=""
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+    -e|--edit) edit=1; shift ;;
+    -c|--continue)
+        shift
+        if [ ! -s "$STATE_DIR/last-session" ]; then
+            echo "vq: no previous question to continue" >&2
+            exit 1
+        fi
+        resume=(--resume "$(cat "$STATE_DIR/last-session")")
+        ;;
+esac
+
+# No question: on a terminal, read it from a prompt, where the shell doesn't parse it (an
+# apostrophe opened a quote); elsewhere (nvim, scripts), the usage
+if [ $# -eq 0 ]; then
+    if [ ! -t 0 ]; then
+        usage >&2
+        exit 1
+    fi
+    question=""
+    read -r -e -p 'vq> ' question || true
+    if [ -z "$question" ]; then
+        exit 1
+    fi
+    set -- "$question"
+fi
+
+if [ -z "$edit" ] && [ ! -f "$CHEATSHEET" ]; then
+    echo "vq: no cheatsheet at $CHEATSHEET" >&2
+    exit 1
+fi
+
+# An edit is one-shot (no session: -c keeps following the questions) with a JSON schema
+args=(--bare -p --model sonnet --output-format json --tools "")
+if [ -n "$edit" ]; then
+    args+=(--no-session-persistence --system-prompt "$EDIT_INSTRUCTIONS" --json-schema "$EDIT_SCHEMA")
+else
+    # ${resume[@]+...}: macOS's bash 3.2 calls an empty array unbound under set -u
+    args+=(${resume[@]+"${resume[@]}"} --system-prompt-file "$CHEATSHEET" --append-system-prompt "$INSTRUCTIONS")
+fi
+
+# The launcher prints a banner on stderr: show claude's stderr only when it fails
+mkdir -p "$STATE_DIR"
+err=$(mktemp)
+trap 'rm -f "$err"' EXIT
+rc=0
+out=$(cd "$STATE_DIR" && claude "${args[@]}" "$*" 2>"$err") || rc=$?
+if [ "$rc" -ne 0 ]; then
+    cat "$err" >&2
+    exit "$rc"
+fi
+
+if [ "$(jq -r .is_error <<< "$out")" = true ]; then
+    jq -r .result <<< "$out" >&2
+    exit 1
+fi
+
+if [ -n "$edit" ]; then
+    if ! jq -e '.structured_output | type == "object"' <<< "$out" >/dev/null; then
+        echo "vq: no edit in claude's answer: $(jq -r .result <<< "$out")" >&2
+        exit 1
+    fi
+    jq -c .structured_output <<< "$out"
+    exit 0
+fi
+jq -r .session_id <<< "$out" > "$STATE_DIR/last-session"
+jq -r .result <<< "$out"

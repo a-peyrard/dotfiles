@@ -1,0 +1,1373 @@
+#!/usr/bin/env bash
+# devs-test — devs: a server's tunnel and its terminal tabs, from the laptop
+# Covers: devs
+#
+# Usage: devs-test              Run all scenarios
+#        devs-test <name>...    Run those scenarios
+#        devs-test --list       List available scenarios
+#
+# devs reads servers.toml. devs tunnel <alias> runs the server's tunnel (an ET session with no
+# terminal) in its own process session, shows its output until its port answers, connects
+# tmux-remote, waits for Enter before reopening it, closes it when stuck, and ends it with its
+# window. devs <alias> [--workspace <name>] is a tab: an ssh over the tunnel into tmux,
+# reconnecting. On a terminal both show cards (the tunnel's window, the tab's reconnection, the
+# picker); the events log has the wakes, the tunnel's opens and ends, the tabs' drops and
+# returns. Sandbox HOME; the ET command, ssh, ps and tmux-remote are fakes; the tunnels are local
+# listeners on free ports.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+DEVS="$BIN_DIR/devs"
+
+T="" HOLDER="" BG_PID="" RC=""
+suite_teardown() {
+    if [ -n "$BG_PID" ]; then kill "$BG_PID" 2>/dev/null || true; wait "$BG_PID" 2>/dev/null || true; BG_PID=""; fi
+    exec 3>&-
+    if [ -n "$HOLDER" ]; then kill "$HOLDER" 2>/dev/null || true; HOLDER=""; fi
+    if [ -n "$T" ]; then
+        # what a failed scenario's fake tunnels left
+        cat "$T/et-runs" "$T/et-child" "$T/bridge-pids" 2>/dev/null | xargs kill 2>/dev/null || true
+        rm -rf "$T"
+    fi
+}
+
+# fresh — a sandbox: free ports TUN, FWD, REV, TUN2 (nothing listens until a fake ET or listen
+# does), servers.toml (main: tunnel + forward + reverse, the default; second: a tunnel; lap: the
+# laptop, its key agent), a fake ET command, ssh and tmux-remote that log their argv
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+    mkdir -p "$T/home/.config/agent-sessions" "$T/fake"
+    read -r TUN FWD REV TUN2 < <(python3 -c 'import socket
+ss = [socket.socket() for _ in range(4)]
+for s in ss: s.bind(("127.0.0.1", 0))
+print(*(s.getsockname()[1] for s in ss))')
+    cat > "$T/home/.config/agent-sessions/servers.toml" <<EOF
+default = "main"
+et_command = ["fake-et", "-et"]
+
+[servers.main]
+host = "fake1.invalid"
+ssh_tunnel = $TUN
+forward = ["$FWD:$FWD"]
+reverse = ["$REV:$REV"]
+
+[servers.second]
+host = "fake2.invalid"
+ssh_tunnel = $TUN2
+
+[servers.lap]
+host = "laptop.invalid"
+laptop = true
+ssh_agent = "~/agent.sock"
+EOF
+    # The fake ET: logs its argv (et-argv, one per line) and its pid (et-runs, one line per run),
+    # starts a child in its process group (its pid in et-child), prints a line, then (0.8 s
+    # later: the touch) listens on its -t's first port, as $T/et-mode (default ssh) says:
+    #   ssh            greets each connection as sshd would, for 30 s
+    #   silent [<s>]   takes connections, never greets (a stuck tunnel), or not for <s> s
+    #   deaf           greets, but closes its listener a second after it's up, and stays
+    #   exit <rc> <s>  greets, and exits <rc> after <s> s
+    #   touching       never listens (its touch never comes)
+    #   passcode       asks for one on its terminal (/dev/tty), 1.5 s in, saves the line
+    #                  (et-passcode), then greets, as ssh's keyboard-interactive second factor
+    # As the ET command's ssh, it needs a controlling terminal: without one, its second factor is denied.
+    # A second after it listens, it prints a line the window shouldn't show.
+    cat > "$T/fake/fake-et" <<EOF
+#!/usr/bin/env python3
+import os, socket, subprocess, sys, threading, time
+T = "$T"
+open(T + "/et-argv", "w").write("\n".join(sys.argv[1:]) + "\n")
+open(T + "/et-runs", "a").write(f"{os.getpid()}\n")
+open(T + "/et-child", "w").write(f"{subprocess.Popen(['sleep', '30']).pid}\n")
+mode = open(T + "/et-mode").read().split() if os.path.exists(T + "/et-mode") else ["ssh"]
+try:
+    tty = os.open("/dev/tty", os.O_RDWR)
+except OSError:
+    print("Permission denied (keyboard-interactive).", flush=True)
+    sys.exit(255)
+print("Connecting to the server", flush=True)
+if mode[0] == "passcode":
+    time.sleep(1.5)   # the server's round trips before its second factor asks
+    os.write(tty, b"Enter a passcode: ")
+    typed = b""
+    while not typed.endswith(b"\n"):
+        typed += os.read(tty, 64)
+    open(T + "/et-passcode", "w").write(typed.decode().strip())
+time.sleep(0.8)   # the touch
+if mode[0] == "touching":
+    time.sleep(30)
+    sys.exit(0)
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[sys.argv.index("-t") + 1].split(":")[0]))); s.listen()
+held = []
+quiet_until = (time.time() + float(mode[1]) if len(mode) > 1 else float("inf")) if mode[0] == "silent" else 0
+def serve():
+    while True:
+        try:
+            c, _ = s.accept()
+        except OSError:
+            return
+        if time.time() >= quiet_until:
+            c.sendall(b"SSH-2.0-fake\r\n")
+        held.append(c)
+threading.Thread(target=serve, daemon=True).start()
+time.sleep(1)
+print("after the tunnel is up", flush=True)
+if mode[0] == "deaf":
+    s.close()
+if mode[0] == "exit":
+    time.sleep(float(mode[2]))
+    sys.exit(int(mode[1]))
+time.sleep(30)
+EOF
+    # The fake tmux-remote: logs its arguments (tr-calls); exec with a live master ($T/master: up)
+    # prints a line from the remote shell's rc files, then $T/sessions in its -F format; with a dead
+    # one, fails at once, as tmux-remote's own check does
+    cat > "$T/fake/tmux-remote" <<EOF
+#!/bin/bash
+echo "\$*" >> "$T/tr-calls"
+if [ "\$1" = exec ]; then
+    [ "\$(cat "$T/master" 2>/dev/null)" = up ] || { echo "tmux-remote: ControlMaster dead for \$2" >&2; exit 1; }
+    format=\$(sed -E "s/.*-F '(.*)'/\\1/" <<< "\$3")
+    echo "a line from the remote shell's rc files"
+    while read -r name; do echo "\${format//'#{session_name}'/\$name}"; done < "$T/sessions"
+fi
+EOF
+    # The fake osascript: logs its script (osascript-script), a line per call, its first argument
+    # (osascript-calls), and the last call's arguments (osascript-args); answers $T/osascript-out (else "none": no tab by that name); with a code
+    # in $T/osascript-rc, says why on stderr and exits with it; no scenario drives the real Ghostty
+    cat > "$T/fake/osascript" <<EOF
+#!/bin/bash
+printf '%s\n' "\$2" > "$T/osascript-script"
+echo "\$3" >> "$T/osascript-calls"
+echo "\${*:3}" > "$T/osascript-args"
+rc=\$(cat "$T/osascript-rc" 2>/dev/null || echo 0)
+[ "\$rc" = 0 ] || { echo "execution error: Ghostty got an error (-1743)" >&2; exit "\$rc"; }
+cat "$T/osascript-out" 2>/dev/null || echo none
+EOF
+    # The fake aerospace: logs its arguments (aerospace-calls); list-windows prints $T/windows (a
+    # window per line, as its --format asks); with a code in $T/aerospace-rc, says why on stderr
+    # and exits with it
+    cat > "$T/fake/aerospace" <<EOF
+#!/bin/bash
+echo "\$*" >> "$T/aerospace-calls"
+rc=\$(cat "$T/aerospace-rc" 2>/dev/null || echo 0)
+[ "\$rc" = 0 ] || { echo "Can't connect to AeroSpace server" >&2; exit "\$rc"; }
+[ "\$1" != list-windows ] || cat "$T/windows" 2>/dev/null
+EOF
+    # The fake ssh: with nothing listening on its -p port, it's refused (exit 255, a line in
+    # ssh-refused). As the bridge (-N), it logs its argv (bridge-argv) and pid (bridge-pids), then
+    # as $T/bridge-rcs's next line says: up (or none) says on stderr what ssh -v says once
+    # authenticated, each -R granted, and stays; <rc>:<message> says <message> and exits <rc>.
+    # As a tmux ls (a line per call in ls-calls; ls-delay s long), it logs its argv (ls-argv),
+    # prints a line from the remote shell's rc files, then $T/sessions in its -F format, and exits 0,
+    # else (ls-rc) fails. Else it logs its argv (ssh-argv), a line per call (ssh-calls); the codes in ssh-rcs,
+    # one per call (then 0): <rc> exits at once (255: saying on stderr why it didn't get in);
+    # s<rc> is a session (the terminal raw for 0.5 s, as ssh's), then exits <rc>
+    cat > "$T/fake/ssh" <<EOF
+#!/bin/bash
+prev="" port=""
+for arg in "\$@"; do [ "\$prev" = -p ] && port=\$arg; prev=\$arg; done
+if ! lsof -nP -iTCP:"\$port" -sTCP:LISTEN > /dev/null 2>&1; then
+    echo refused >> "$T/ssh-refused"
+    echo "ssh: connect to host localhost port \$port: Connection refused" >&2
+    exit 255
+fi
+if [[ "\${@: -1}" == "tmux ls"* ]]; then
+    echo call >> "$T/ls-calls"
+    sleep "\$(cat "$T/ls-delay" 2>/dev/null || echo 0)"
+    printf '%s\n' "\$@" > "$T/ls-argv"
+    rc=\$(cat "$T/ls-rc" 2>/dev/null || echo 0)
+    format=\$(sed -E "s/.*-F '(.*)'/\\1/" <<< "\${@: -1}")
+    echo "a line from the remote shell's rc files"
+    if [ "\$rc" = 0 ]; then
+        while read -r name; do echo "\${format//'#{session_name}'/\$name}"; done < "$T/sessions"
+    else
+        echo "no server here" >&2
+    fi
+    exit \$rc
+fi
+if [[ " \$* " == *" -N "* ]]; then
+    printf '%s\n' "\$@" > "$T/bridge-argv"
+    echo \$\$ >> "$T/bridge-pids"
+    code=\$(head -1 "$T/bridge-rcs" 2>/dev/null); sed -i 1d "$T/bridge-rcs" 2>/dev/null
+    if [ -n "\$code" ] && [ "\$code" != up ]; then echo "\${code#*:}" >&2; exit "\${code%%:*}"; fi
+    echo 'Authenticated to localhost ([127.0.0.1]:1) using "publickey".' >&2
+    prev=""
+    for arg in "\$@"; do
+        [ "\$prev" = -R ] && echo "debug1: remote forward success for: listen \${arg%%:*}, connect 127.0.0.1:\${arg##*:}" >&2
+        prev=\$arg
+    done
+    exec sleep 30
+fi
+printf '%s\n' "\$@" > "$T/ssh-argv"
+echo call >> "$T/ssh-calls"
+code=\$(head -1 "$T/ssh-rcs" 2>/dev/null); sed -i 1d "$T/ssh-rcs" 2>/dev/null
+case "\$code" in
+    s*) stty raw -echo 2>/dev/null; sleep 0.5; stty sane 2>/dev/null; exit \${code#s} ;;
+    255) echo "Connection closed by 127.0.0.1 port 1" >&2 ;;
+esac
+exit \${code:-0}
+EOF
+    chmod +x "$T/fake/"*
+}
+
+devs() { HOME="$T/home" PATH="$T/fake:$PATH" "$DEVS" "$@"; }
+
+# tunnel_bg [VAR=value...] <alias> [flags...] — devs tunnel <alias> [flags...] in the background
+# (BG_PID), with those variables, its output in $T/tunnel-out; its stdin the fifo $T/keys, which
+# fd 3 holds open: `echo >&3` presses Enter, `exec 3>&-` is EOF
+tunnel_bg() {
+    local vars=()
+    while [[ "${1:-}" == *=* ]]; do vars+=("$1"); shift; done
+    mkfifo "$T/keys"
+    env HOME="$T/home" PATH="$T/fake:$PATH" ${vars[@]+"${vars[@]}"} "$DEVS" tunnel "$@" \
+        < "$T/keys" > "$T/tunnel-out" 2>&1 &
+    BG_PID=$!
+    exec 3> "$T/keys"
+}
+
+# window_bg [VAR=value...] -- <args...> — devs <args> on a terminal (a pseudo-terminal, 100x40)
+# in the background (BG_PID; ended after 60 s), with those variables; what it shows goes to
+# $T/screen; what's written to the fifo $T/keys reaches it as keys: `key q`.
+# Not tty_run: macOS's script won't read a fifo (tcgetattr: "Operation not supported").
+window_bg() {
+    local vars=()
+    while [ "$1" != -- ]; do vars+=("$1"); shift; done
+    shift
+    mkfifo "$T/keys"
+    env COLUMNS=100 LINES=40 TERM=xterm-256color HOME="$T/home" PATH="$T/fake:$PATH" ${vars[@]+"${vars[@]}"} python3 -c 'import fcntl, os, pty, select, struct, sys, termios, time
+T, argv = sys.argv[1], sys.argv[2:]
+pid, fd = pty.fork()
+if pid == 0:
+    fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 100, 0, 0))
+    os.execv(argv[0], argv)
+keys = os.open(T + "/keys", os.O_RDWR)   # read-write: never EOF
+with open(T + "/screen", "ab") as screen:
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        ready = select.select([fd, keys], [], [], 0.1)[0]
+        if keys in ready:
+            os.write(fd, os.read(keys, 64))
+        if fd in ready:
+            try:
+                data = os.read(fd, 65536)
+            except OSError:
+                break
+            if not data:
+                break
+            screen.write(data)
+            screen.flush()
+    else:
+        os.kill(pid, 15)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))' "$T" "$DEVS" "$@" > /dev/null 2>&1 &
+    BG_PID=$!
+}
+
+# key <keys> — <keys> to window_bg's devs; 5 s at most (once it has ended, nothing reads them)
+key() { timeout 5 bash -c 'printf "$1" > "$2"' _ "$1" "$T/keys" || true; }
+
+# plain <file> — what a terminal showed, its escapes dropped
+plain() { sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g; s/\x1b\][^\x07]*\x07//g' "$1"; }
+
+# shows <pattern> — window_bg's screen has shown <pattern>: through a file, not a pipe into grep -q,
+# whose early exit fails the pipeline under pipefail once the screen is long (sed gets SIGPIPE)
+shows() { plain "$T/screen" > "$T/shown"; grep -q -- "$1" "$T/shown"; }
+
+# events — the server's events log (devs's), its times dropped
+events() { cut -d' ' -f3- "$T/home/.cache/agent-sessions/devs/$1.log" 2>/dev/null; }
+
+# bg_rc — RC: the background devs's exit code, once it has ended (10 s at most)
+bg_rc() {
+    wait_for '! kill -0 "$BG_PID"' 33 || true
+    RC=0
+    wait "$BG_PID" || RC=$?
+    BG_PID=""
+}
+
+# answers <port> — something listens on it
+answers() { python3 -c 'import socket, sys; sys.exit(socket.socket().connect_ex(("127.0.0.1", int(sys.argv[1]))))' "$1"; }
+
+# fake_ps — $T/fake/ps prints $T/ps-out's lines ("<pid> <ppid> <args>"); with -p <pid>, that
+# process's "<ppid> <args>" (devs asks it about the tunnel it recorded)
+fake_ps() {
+    cat > "$T/fake/ps" <<EOF
+#!/bin/bash
+if [[ " \$* " =~ \ -p\ ([0-9]+)\  ]]; then
+    awk -v p="\${BASH_REMATCH[1]}" '\$1 == p { \$1 = ""; sub(/^ /, ""); print; found = 1 } END { exit !found }' "$T/ps-out"
+else
+    cat "$T/ps-out" 2>/dev/null
+fi
+EOF
+    chmod +x "$T/fake/ps"
+}
+
+# record <alias> <pid> — devs's record of the tunnel it started for <alias>: <pid>
+record() { mkdir -p "$T/home/.cache/agent-sessions/devs"; echo "$2" > "$T/home/.cache/agent-sessions/devs/$1-tunnel.pid"; }
+
+# alive <pid> — the process runs (a zombie doesn't count)
+alive() { [ -n "$1" ] && ps -o stat= -p "$1" 2>/dev/null | grep -qv Z; }
+
+# listen <port> — a listener on <port> (a tunnel), until the scenario ends (120 s at most): each
+# connection it takes is a line in $T/accepts
+listen() {
+    python3 -c 'import socket, sys, threading
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); print("up", flush=True)
+threading.Timer(120, lambda: sys.exit(0)).start()
+while True:
+    c, _ = s.accept(); open(sys.argv[2], "a").write("accept\n"); c.close()' "$1" "$T/accepts" > "$T/listening" 2>&1 &
+    HOLDER=$!
+    wait_for '[ -s "$T/listening" ]' 10 || true
+}
+
+scenario_the_tunnel_is_an_et_session_with_no_terminal_in_a_session_of_its_own() {
+    echo "Scenario: devs tunnel <alias> runs <et_command> <host> -N -t <ssh_tunnel>:22 -x in a process session of its own, then the bridge (devbridge's ports, over ssh through it) (a Ctrl-C in a tab never reaches it); its output shows until its port answers (the touch prompt), then goes to its log only; tmux-remote connects; SIGTERM ends its whole process group (report §4.2, Tunnel)"
+
+    local et_pid
+    # given
+    fresh
+
+    # when
+    tunnel_bg second
+    wait_for 'grep -q "tunnel is up" "$T/tunnel-out"' 33 || true
+    sleep 1.5
+
+    # then
+    et_pid=$(head -1 "$T/et-runs" 2>/dev/null)
+    check "the ET command, exactly: port 22 alone, -x (got: $(tr '\n' ' ' < "$T/et-argv" 2>/dev/null))" \
+        '[ "$(cat "$T/et-argv")" = "$(printf "%s\n" -et fake2.invalid -N -t "$TUN2:22" -x)" ]'
+    check "the bridge: ssh through the tunnel, devbridge's way back (got: $(tr '\n' ' ' < "$T/bridge-argv" 2>/dev/null))" \
+        '[ "$(cat "$T/bridge-argv")" = "$(printf "%s\n" -v -N -p "$TUN2" -o HostKeyAlias=fake2.invalid -o "IdentityAgent=$T/home/agent.sock" -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o BatchMode=yes -o ExitOnForwardFailure=yes -R 19998:127.0.0.1:19998 localhost)" ]'
+    check "says it's up (got: $(cat "$T/tunnel-out"))" 'grep -qx "devs: second'"'"'s tunnel is up: its tabs connect through it (Ctrl-C closes it)" "$T/tunnel-out"'
+    check "its output shows, nothing else (got: $(cat "$T/tunnel-out"))" \
+        '[ "$(grep -v "^devs: " "$T/tunnel-out" | tr -d "\r")" = "Connecting to the server" ]'
+    check "what it prints once up doesn't, but its log has it" \
+        '! grep -q "after the tunnel is up" "$T/tunnel-out" && grep -q "after the tunnel is up" "$T/home/.cache/agent-sessions/devs/second-tunnel.log"'
+    check "a process group of its own (got $(ps -o pgid= -p "$et_pid" 2>/dev/null) vs devs's $(ps -o pgid= -p "$BG_PID" 2>/dev/null))" \
+        '[ "$(ps -o pgid= -p "$et_pid" | tr -d " ")" = "$et_pid" ]'
+    check "tmux-remote connects second" 'wait_for "grep -qx \"connect --batch second\" \"$T/tr-calls\" 2>/dev/null" 10'
+    check "the events log: it opened, it's up, the bridge too (got: $(events second | tr '\n' '|'))" \
+        '[ "$(events second | tr "\n" "|")" = "tunnel opening|tunnel up|bridge connecting|bridge up|" ]'
+
+    # when
+    kill -TERM "$BG_PID"
+    bg_rc
+
+    # then
+    check "SIGTERM: exit 143 (got $RC)" '[ "$RC" = 143 ]'
+    check "the tunnel and its child ended, its port quiet, the bridge too" \
+        '! alive "$et_pid" && ! alive "$(cat "$T/et-child")" && wait_for "! answers $TUN2" 10 && ! alive "$(tail -1 "$T/bridge-pids")"'
+}
+
+scenario_the_tunnel_stays_up_without_tmux_remote() {
+    echo "Scenario: when tmux-remote can't run (devs started with a short PATH), the tunnel stays up and the events log says so"
+
+    # given: a PATH with the fakes and python, not tmux-remote
+    fresh; rm "$T/fake/tmux-remote"
+
+    # when
+    mkfifo "$T/keys"
+    env HOME="$T/home" PATH="$T/fake:$(dirname "$(command -v python3)"):/usr/bin:/bin" "$DEVS" tunnel second \
+        < "$T/keys" > "$T/tunnel-out" 2>&1 &
+    BG_PID=$!
+    exec 3> "$T/keys"
+    wait_for 'grep -q "tunnel is up" "$T/tunnel-out"' 33 || true
+    sleep 1
+
+    # then
+    check "still up (got: $(cat "$T/tunnel-out"))" 'alive "$BG_PID" && alive "$(head -1 "$T/et-runs")" && ! grep -q Traceback "$T/tunnel-out"'
+    check "the events log says so (got: $(events second | grep tmux-remote))" 'events second | grep -q "^tmux-remote: can'"'"'t run it"'
+}
+
+scenario_closing_the_tunnel_s_window_ends_its_process_group() {
+    echo "Scenario: the tunnel's window closing (SIGHUP) ends its process group: no tunnel outlives its window (report §4.2, Orphans)"
+
+    # given
+    fresh
+    tunnel_bg second
+    wait_for 'grep -q "tunnel is up" "$T/tunnel-out"' 33 || true
+
+    # when
+    kill -HUP "$BG_PID"
+    bg_rc
+
+    # then
+    check "exit 129 (got $RC)" '[ "$RC" = 129 ]'
+    check "the tunnel and its child ended" '! alive "$(head -1 "$T/et-runs")" && ! alive "$(cat "$T/et-child")"'
+}
+
+scenario_the_tunnel_has_a_terminal_for_its_passcode() {
+    echo "Scenario: the ET command runs on a terminal of devs's (in a session of its own): the server's second factor asks for a passcode there, and what devs reads while the tunnel opens goes to it; its prompt shows, and goes to the log (live test, 2026-11-24: with no terminal, ssh's keyboard-interactive was denied at once)"
+
+    # given: a tunnel that asks for a passcode
+    fresh; echo passcode > "$T/et-mode"
+
+    # when
+    tunnel_bg second
+    wait_for 'grep -q "Enter a passcode" "$T/tunnel-out"' 33 || true
+    ( trap '' PIPE; printf 'lrq-123\n' >&3 ) 2>/dev/null || true   # devs may be gone (red)
+    wait_for 'grep -q "tunnel is up" "$T/tunnel-out"' 33 || true
+
+    # then
+    check "the prompt shows (got: $(cat "$T/tunnel-out"))" 'grep -q "Enter a passcode" "$T/tunnel-out"'
+    check "the touch asked for after the prompt, not at the open" \
+        'grep -qx "devs: opening second'"'"'s tunnel" "$T/tunnel-out" && [ "$(grep -bo "Enter a passcode" "$T/tunnel-out" | cut -d: -f1)" -lt "$(grep -bo "the server asks for its passcode: touch your security key" "$T/tunnel-out" | cut -d: -f1)" ]'
+    check "the passcode reached it (got: $(cat "$T/et-passcode" 2>/dev/null))" '[ "$(cat "$T/et-passcode" 2>/dev/null)" = lrq-123 ]'
+    check "up, in its log" 'grep -q "tunnel is up" "$T/tunnel-out" && grep -q "Enter a passcode" "$T/home/.cache/agent-sessions/devs/second-tunnel.log"'
+}
+
+scenario_et_carries_port_22_alone_and_the_bridge_devbridge_s_ports() {
+    echo "Scenario: the ET command carries the ssh tunnel to port 22 alone, with -x (it ends the server's dead ET session first); the bridge, ssh -N through it, carries the entry's forwards (not one to the ET server, 8080) and reverses, devbridge's way back by default, reverse = [] none; with nothing to carry, no bridge; --dry-run prints both (the live test, 2026-11-24: a dead session's -r 19998 made the ET server abort at the next open)"
+
+    local out
+    # given: second also forwards to its ET server; a server opting out of reverse forwards
+    fresh
+    sed -i "/^ssh_tunnel = $TUN2\$/a forward = [\"28081:8080\"]" "$T/home/.config/agent-sessions/servers.toml"
+    printf '\n[servers.bare]\nhost = "fake3.invalid"\nssh_tunnel = 1\nreverse = []\n' >> "$T/home/.config/agent-sessions/servers.toml"
+    local bridge="-o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o BatchMode=yes -o ExitOnForwardFailure=yes"
+
+    # when/then
+    out=$(devs --dry-run tunnel main 2>&1) || true
+    check "main: ET, then its forward and its own reverse on the bridge (got: $out)" \
+        '[ "$out" = "$(printf "%s\n" "fake-et -et fake1.invalid -N -t $TUN:22 -x" "ssh -v -N -p $TUN -o HostKeyAlias=fake1.invalid -o IdentityAgent=$T/home/agent.sock $bridge -L $FWD:127.0.0.1:$FWD -R $REV:127.0.0.1:$REV localhost")" ]'
+    out=$(devs --dry-run tunnel second 2>&1) || true
+    check "second: no forward to the ET server, devbridge's reverse (got: $out)" \
+        '[ "$out" = "$(printf "%s\n" "fake-et -et fake2.invalid -N -t $TUN2:22 -x" "ssh -v -N -p $TUN2 -o HostKeyAlias=fake2.invalid -o IdentityAgent=$T/home/agent.sock $bridge -R 19998:127.0.0.1:19998 localhost")" ]'
+    out=$(devs --dry-run tunnel bare 2>&1) || true
+    check "bare: no bridge (got: $out)" '[ "$out" = "fake-et -et fake3.invalid -N -t 1:22 -x" ]'
+}
+
+scenario_the_bridge_reconnects_and_goes_with_the_tunnel() {
+    echo "Scenario: the bridge reconnects 2 s (DEVS_RECONNECT_PAUSE) after any exit: a dropped connection, a reverse a stale sshd still holds (refused); it stops when the tunnel ends and comes back with it, no touch; the events log has its connects, ups and ends, with ssh's last message"
+
+    local first
+    # given: the bridge drops once, then its reverse is refused once, then it holds; a tunnel that
+    # ends a few seconds after it's up
+    fresh
+    printf '255:Connection closed by remote host\n255:Error: remote port forwarding failed for listen port 19998\nup\n' > "$T/bridge-rcs"
+    echo "exit 3 3" > "$T/et-mode"
+
+    # when
+    tunnel_bg DEVS_RECONNECT_PAUSE=0.3 second
+    wait_for 'events second | grep -qx "bridge up"' 33 || true
+
+    # then
+    check "it reconnected after each exit, saying why (got: $(events second | grep bridge | tr '\n' '|'))" \
+        '[ "$(wc -l < "$T/bridge-pids")" -eq 3 ] && events second | grep -qx "bridge ended (exit 255): Connection closed by remote host" && events second | grep -qx "bridge ended (exit 255): Error: remote port forwarding failed for listen port 19998" && events second | grep -qx "bridge up"'
+
+    # when: the tunnel ends
+    wait_for 'grep -q "down (exit 3)" "$T/tunnel-out"' 33 || true
+    sleep 1
+
+    # then
+    first=$(tail -1 "$T/bridge-pids" 2>/dev/null || true)
+    check "it went with it, no new one while it's down (got $(wc -l < "$T/bridge-pids") bridges)" \
+        '! alive "$first" && [ "$(wc -l < "$T/bridge-pids")" -eq 3 ] && events second | grep -q "^bridge stopped"'
+
+    # when: Enter reopens the tunnel
+    echo ssh > "$T/et-mode"
+    echo >&3
+
+    # then
+    check "it came back with it" 'wait_for "[ \"\$(wc -l < \"$T/bridge-pids\")\" -eq 4 ]" 33 && wait_for "[ \"\$(events second | grep -cx \"bridge up\")\" -eq 2 ]" 20'
+}
+
+scenario_the_tunnel_refuses_a_port_in_use_but_closes_one_a_killed_devs_left() {
+    echo "Scenario: when one of the tunnel's ports answers, devs tunnel refuses (another window holds it); but the tunnel devs recorded, whose devs was killed (SIGKILL, launchd adopted it: parent 1), is closed, even one still waiting for its touch, and the tunnel opens; a process devs didn't record is never touched (report §4.2, Orphans; the codex review: one with the same arguments was killed)"
+
+    local rc orphan
+    # given: second's port held by a process whose parent lives
+    fresh; listen "$TUN2"
+
+    # when
+    rc=0; devs tunnel second < /dev/null > "$T/out" 2>&1 || rc=$?
+
+    # then
+    check "exit 1, the message (got $rc: $(cat "$T/out"))" '[ $rc -eq 1 ] && grep -qx "devs: second'"'"'s tunnel is already open (port $TUN2 answers)" "$T/out"'
+    check "the holder lives, no tunnel started" 'alive "$HOLDER" && [ ! -e "$T/et-argv" ]'
+
+    # given/when: only main's forward port is taken (devbridge's, held by another session)
+    kill "$HOLDER"; HOLDER=""; listen "$FWD"
+    rc=0; devs tunnel main < /dev/null > "$T/out" 2>&1 || rc=$?
+
+    # then
+    check "a forward port too (got $rc: $(cat "$T/out"))" '[ $rc -eq 1 ] && grep -q "port $FWD answers" "$T/out" && [ ! -e "$T/et-argv" ]'
+    suite_teardown
+
+    # given: the tunnel devs recorded, on second's port, in its own process group, adopted by launchd
+    fresh; fake_ps
+    python3 -c 'import os, socket, sys, time
+os.setsid()
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); print("up", flush=True); time.sleep(60)' "$TUN2" > "$T/listening" &
+    orphan=$!; HOLDER=$orphan
+    wait_for '[ -s "$T/listening" ]' 10 || true
+    echo "$orphan 1 fake-et -et fake2.invalid -N -t $TUN2:22 -x" > "$T/ps-out"
+    record second "$orphan"
+
+    # when
+    tunnel_bg second
+    wait_for 'grep -q "tunnel is up" "$T/tunnel-out"' 33 || true
+
+    # then
+    check "says it closes it (got: $(cat "$T/tunnel-out"))" \
+        'grep -qx "devs: closing a tunnel to second left by a devs that was killed (process group $orphan)" "$T/tunnel-out"'
+    check "the leftover ended, a new tunnel is up" '! alive "$orphan" && [ -s "$T/et-argv" ] && grep -q "tunnel is up" "$T/tunnel-out"'
+    suite_teardown
+
+    # given: the same, but devs didn't record it (another program's, with the same arguments)
+    fresh; fake_ps
+    python3 -c 'import os, socket, sys, time
+os.setsid()
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); print("up", flush=True); time.sleep(60)' "$TUN2" > "$T/listening" &
+    orphan=$!; HOLDER=$orphan
+    wait_for '[ -s "$T/listening" ]' 10 || true
+    echo "$orphan 1 fake-et -et fake2.invalid -N -t $TUN2:22 -x" > "$T/ps-out"
+
+    # when
+    rc=0; devs tunnel second < /dev/null > "$T/out" 2>&1 || rc=$?
+
+    # then
+    check "untouched: refused, it lives (got $rc: $(cat "$T/out"))" '[ $rc -eq 1 ] && alive "$orphan" && grep -q "port $TUN2 answers" "$T/out"'
+    suite_teardown
+
+    # given: the tunnel devs recorded, still waiting for its touch: no port answers yet
+    fresh; fake_ps
+    python3 -c 'import os, time; os.setsid(); time.sleep(60)' > /dev/null 2>&1 &
+    orphan=$!; HOLDER=$orphan
+    echo "$orphan 1 fake-et -et fake2.invalid -N -t $TUN2:22 -x" > "$T/ps-out"
+    record second "$orphan"
+
+    # when
+    tunnel_bg second
+    wait_for 'grep -q "tunnel is up" "$T/tunnel-out"' 33 || true
+
+    # then
+    check "closed too, not left to race the new one (got: $(head -1 "$T/tunnel-out"))" \
+        '! alive "$orphan" && grep -q "closing a tunnel to second left by a devs that was killed" "$T/tunnel-out"'
+    suite_teardown
+
+    # given: the bridge devs recorded, adopted by launchd, holding main's forward port
+    fresh; fake_ps
+    python3 -c 'import os, socket, sys, time
+os.setsid()
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); print("up", flush=True); time.sleep(60)' "$FWD" > "$T/listening" &
+    orphan=$!; HOLDER=$orphan
+    wait_for '[ -s "$T/listening" ]' 10 || true
+    echo "$orphan 1 ssh -v -N -p $TUN -o HostKeyAlias=fake1.invalid -L $FWD:127.0.0.1:$FWD localhost" > "$T/ps-out"
+    mkdir -p "$T/home/.cache/agent-sessions/devs"; echo "$orphan" > "$T/home/.cache/agent-sessions/devs/main-bridge.pid"
+
+    # when
+    tunnel_bg main
+    wait_for 'grep -q "tunnel is up" "$T/tunnel-out"' 33 || true
+
+    # then
+    check "the leftover bridge closed, the tunnel up (got: $(head -2 "$T/tunnel-out" | tr '\n' '|'))" \
+        '! alive "$orphan" && grep -qx "devs: closing a bridge to main left by a devs that was killed (process group $orphan)" "$T/tunnel-out" && grep -q "tunnel is up" "$T/tunnel-out"'
+}
+
+scenario_a_second_devs_tunnel_refuses_while_the_first_waits_for_its_touch() {
+    echo "Scenario: while devs's tunnel to a server waits for its touch in one window (no port answers yet), devs tunnel for that server in another refuses, rather than open a second ET session (the codex review)"
+
+    local rc
+    # given: a tunnel waiting for its touch
+    fresh; echo touching > "$T/et-mode"
+    tunnel_bg second
+    wait_for '[ -s "$T/et-runs" ]' 20 || true
+
+    # when (10 s at most: a second tunnel would wait for its touch)
+    rc=0; timeout 10 env HOME="$T/home" PATH="$T/fake:$PATH" "$DEVS" tunnel second < /dev/null > "$T/out" 2>&1 || rc=$?
+
+    # then
+    check "exit 1, the message (got $rc: $(cat "$T/out"))" \
+        '[ $rc -eq 1 ] && grep -qx "devs: second'"'"'s tunnel is already open in another window (process $(head -1 "$T/et-runs"))" "$T/out"'
+    check "one ET session, still waiting" '[ "$(wc -l < "$T/et-runs")" -eq 1 ] && alive "$(head -1 "$T/et-runs")"'
+}
+
+scenario_when_the_tunnel_ends_it_says_so_and_waits_for_enter_before_reopening() {
+    echo "Scenario: when the tunnel ends (an ET server crash), devs says so and waits for Enter before reopening it (another touch): a failing reopen never chains into touch prompts; at EOF it exits (report §4.2, Death)"
+
+    # given: a tunnel that exits 3 a moment after it's up
+    fresh; echo "exit 3 1" > "$T/et-mode"
+
+    # when
+    tunnel_bg second
+    wait_for 'grep -q "down" "$T/tunnel-out"' 33 || true
+    sleep 1.5
+
+    # then
+    check "says so (got: $(cat "$T/tunnel-out"))" \
+        'grep -qx "devs: tunnel to second down (exit 3)" "$T/tunnel-out" && grep -q "press Enter to reopen the tunnel to second (touch your key)" "$T/tunnel-out"'
+    check "no reopen without Enter (got $(wc -l < "$T/et-runs") runs)" '[ "$(wc -l < "$T/et-runs")" -eq 1 ]'
+    check "the events log says so" 'events second | grep -qx "tunnel down (exit 3)"'
+
+    # when: Enter
+    echo >&3
+
+    # then
+    check "Enter reopens it" 'wait_for "[ \"\$(wc -l < \"$T/et-runs\")\" -eq 2 ]" 20'
+
+    # when: it ends again, then EOF
+    wait_for '[ "$(grep -c "down (exit 3)" "$T/tunnel-out")" -eq 2 ]' 33 || true
+    exec 3>&-
+    bg_rc
+
+    # then
+    check "EOF: exit 0, no third run (got $RC, $(wc -l < "$T/et-runs") runs)" '[ "$RC" = 0 ] && [ "$(wc -l < "$T/et-runs")" -eq 2 ]'
+}
+
+scenario_a_stuck_tunnel_is_flagged_and_offered_for_reopening_but_left_open() {
+    echo "Scenario: a tunnel through which the server's sshd hasn't greeted for DEVS_STUCK_AFTER s (its ET client retrying forever, or its listener gone) is flagged, with Enter offered to reopen it, but left open: a network slow to come back after a wake looks the same, and ET gets through that by itself; once sshd greets again, the flag goes; one through which sshd greets is never flagged (report §4.2, Stuck; the review: a kill there cost a touch)"
+
+    # given: a silent tunnel
+    fresh; echo silent > "$T/et-mode"
+
+    # when
+    tunnel_bg DEVS_STUCK_AFTER=1.5 DEVS_PROBE_EVERY=0.3 second
+    wait_for 'grep -q "seems stuck" "$T/tunnel-out"' 40 || true
+
+    # then
+    check "says so, offers Enter (got: $(cat "$T/tunnel-out"))" \
+        'grep -q "^devs: tunnel to second seems stuck: the server'"'"'s ssh hasn'"'"'t greeted through it for 1.5 s" "$T/tunnel-out" && grep -q "press Enter to reopen it (touch your key)$" "$T/tunnel-out"'
+    check "left open" 'alive "$(head -1 "$T/et-runs")" && alive "$BG_PID"'
+    check "the events log says so" 'events second | grep -qx "tunnel stuck"'
+
+    # when: Enter, the new tunnel greeting
+    echo ssh > "$T/et-mode"
+    echo >&3
+
+    # then
+    check "Enter reopens it" 'wait_for "[ \"\$(wc -l < \"$T/et-runs\")\" -eq 2 ]" 20 && ! alive "$(head -1 "$T/et-runs")"'
+
+    # when: another Enter, once the new one is up
+    wait_for '[ "$(grep -c "tunnel is up" "$T/tunnel-out")" -eq 2 ]' 33 || true
+    echo >&3
+    sleep 1.5
+
+    # then
+    check "the offer went with the stuck tunnel (got $(wc -l < "$T/et-runs") runs)" '[ "$(wc -l < "$T/et-runs")" -eq 2 ]'
+    suite_teardown
+
+    # given/when: a tunnel that stays silent 3 s, then greets
+    fresh; echo "silent 3" > "$T/et-mode"
+    tunnel_bg DEVS_STUCK_AFTER=1.5 DEVS_PROBE_EVERY=0.3 second
+    wait_for 'grep -q "answers again" "$T/tunnel-out"' 40 || true
+
+    # then
+    check "flagged, then not (got: $(grep -c . "$T/tunnel-out") lines)" \
+        'grep -q "seems stuck" "$T/tunnel-out" && grep -qx "devs: tunnel to second answers again" "$T/tunnel-out" && events second | grep -qx "tunnel answers again"'
+    check "the same tunnel all along" '[ "$(wc -l < "$T/et-runs")" -eq 1 ] && alive "$(head -1 "$T/et-runs")"'
+    suite_teardown
+
+    # given/when: a tunnel whose listener goes while its ET command runs
+    fresh; echo deaf > "$T/et-mode"
+    tunnel_bg DEVS_STUCK_AFTER=1.5 DEVS_PROBE_EVERY=0.3 second
+    wait_for 'grep -q "seems stuck" "$T/tunnel-out"' 40 || true
+
+    # then
+    check "flagged too" 'grep -q "seems stuck" "$T/tunnel-out"'
+    suite_teardown
+
+    # given/when: a tunnel that greets
+    fresh
+    tunnel_bg DEVS_STUCK_AFTER=1.5 DEVS_PROBE_EVERY=0.3 second
+    wait_for 'grep -q "tunnel is up" "$T/tunnel-out"' 33 || true
+    sleep 4
+
+    # then
+    check "never flagged (got: $(cat "$T/tunnel-out"))" '! grep -q stuck "$T/tunnel-out" && alive "$(head -1 "$T/et-runs")"'
+}
+
+scenario_a_tab_is_an_ssh_over_the_tunnel_into_its_tmux_session() {
+    echo "Scenario: devs <alias> is a tab on tmux session main, devs <alias> --workspace <name> on <name>: ssh over the tunnel (localhost:<ssh_tunnel>, the host key checked as the server's, the laptop's key agent used and forwarded: the servers' tools need it, keepalives, never a prompt: the card would hide it), tmux new -A -s there; titled 🏢 <alias> (nvim-remote-open focuses it) or 🏢 <alias> · <name>; piped, no title"
+
+    local rc out want
+    # given: main's tunnel up
+    fresh; listen "$TUN"
+    tab_want() { printf '%s\n' -t -p "$TUN" -o HostKeyAlias=fake1.invalid -o "IdentityAgent=$T/home/agent.sock" -o "ForwardAgent=$T/home/agent.sock" \
+        -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o BatchMode=yes localhost "tmux new -A -s $1"; }
+
+    # when
+    rc=0; tty_run env HOME="$T/home" PATH="$T/fake:$PATH" "$DEVS" main > "$T/tty-out" 2>&1 || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $(cat "$T/tty-out"))" '[ $rc -eq 0 ]'
+    check "the ssh into main (got: $(tr "\n" " " < "$T/ssh-argv" 2>/dev/null))" '[ "$(cat "$T/ssh-argv")" = "$(tab_want main)" ]'
+    check "the main tab's title" 'grep -qF "$(printf "\033]2;🏢 main\007")" "$T/tty-out"'
+    check "no ET" '[ ! -e "$T/et-argv" ]'
+
+    # when
+    rc=0; tty_run env HOME="$T/home" PATH="$T/fake:$PATH" "$DEVS" main --workspace oncall > "$T/tty-out" 2>&1 || rc=$?
+
+    # then
+    check "the ssh into oncall (got: $(tr "\n" " " < "$T/ssh-argv" 2>/dev/null))" '[ $rc -eq 0 ] && [ "$(cat "$T/ssh-argv")" = "$(tab_want oncall)" ]'
+    check "the workspace tab's title" 'grep -qF "$(printf "\033]2;🏢 main · oncall\007")" "$T/tty-out"'
+
+    # when: --dry-run, then piped
+    out=$(devs --dry-run main --workspace oncall 2>&1) || true
+    devs main > "$T/out" 2>&1 || true
+
+    # then
+    check "--dry-run prints the ssh (got: $out)" \
+        '[ "$out" = "ssh -t -p $TUN -o HostKeyAlias=fake1.invalid -o IdentityAgent=$T/home/agent.sock -o ForwardAgent=$T/home/agent.sock -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o ConnectTimeout=10 -o BatchMode=yes localhost '"'"'tmux new -A -s oncall'"'"'" ]'
+    check "no title when piped" '! grep -qF "$(printf "\033]2;")" "$T/out"'
+}
+
+scenario_a_tab_reconnects_when_its_connection_drops_and_never_gives_up() {
+    echo "Scenario: a tab's ssh drops (255: the laptop slept): the terminal's modes are put back (tmux's mouse reporting left on filled the tab with red escape codes, nothing selectable: Augustin, 2026-11-18) and it reconnects to the same workspace, however many tries don't get in while the tunnel answers; the drop, the return and ssh's messages go to the events log (piped, to the screen); a detach (0) or another exit ends the tab (report §4.2, Terminals)"
+
+    local rc
+    # given: the tunnel up; a session that drops, six tries that don't get in, a session ending in a detach
+    fresh; listen "$TUN"
+    printf 's255\n255\n255\n255\n255\n255\n255\ns0\n' > "$T/ssh-rcs"
+
+    # when
+    rc=0; tty_run env HOME="$T/home" PATH="$T/fake:$PATH" DEVS_RECONNECT_PAUSE=0.1 "$DEVS" main --workspace oncall > "$T/tty-out" 2>&1 || rc=$?
+
+    # then
+    check "reconnected each time: eight ssh, exit 0 (got $(wc -l < "$T/ssh-calls") ssh, exit $rc)" '[ "$(wc -l < "$T/ssh-calls")" -eq 8 ] && [ $rc -eq 0 ]'
+    check "it never connected to the tunnel itself (got $(wc -l < "$T/accepts" 2>/dev/null || echo 0)): sshd counts a connection that doesn't log in against its source, which every tab shares" \
+        '[ ! -s "$T/accepts" ]'
+    check "the events log: it left, with the exit" 'events main | grep -qx "tab oncall: left (exit 0)"'
+    check "the mouse reporting turned off after the drop" 'grep -qF "$(printf "\033[?1000l")" "$T/tty-out" && grep -qF "$(printf "\033[?1006l")" "$T/tty-out"'
+    check "the events log: the drop, ssh's messages, the return at the 7th try (got: $(events main | tr '\n' '|'))" \
+        'events main | grep -qx "tab oncall: dropped (exit 255)" && events main | grep -qx "tab oncall: ssh: Connection closed by 127.0.0.1 port 1" && events main | grep -qE "^tab oncall: back after [0-9]+ s \(try 7\)$"'
+
+    # given/when: a detach at once
+    rm -f "$T/ssh-calls"; printf '0\n' > "$T/ssh-rcs"
+    rc=0; tty_run env HOME="$T/home" PATH="$T/fake:$PATH" DEVS_RECONNECT_PAUSE=0.1 "$DEVS" main --workspace oncall > "$T/tty-out" 2>&1 || rc=$?
+
+    # then
+    check "a detach ends the tab: one ssh, exit 0 (got $(wc -l < "$T/ssh-calls") ssh, exit $rc)" '[ "$(wc -l < "$T/ssh-calls")" -eq 1 ] && [ $rc -eq 0 ]'
+    check "no mode reset after a detach (tmux put them back)" '! grep -qF "$(printf "\033[?1000l")" "$T/tty-out"'
+
+    # given/when: piped
+    rm -f "$T/ssh-calls"; printf '255\n0\n' > "$T/ssh-rcs"
+    rc=0; DEVS_RECONNECT_PAUSE=0.1 devs main --workspace oncall > "$T/out" 2>&1 || rc=$?
+
+    # then
+    check "piped, it says it reconnects, and ssh's message (got: $(cat "$T/out"))" \
+        'grep -qx "devs: the connection to main'"'"'s workspace oncall dropped (exit 255): reconnecting (Ctrl-C to stop)" "$T/out" && grep -qx "Connection closed by 127.0.0.1 port 1" "$T/out"'
+
+    # given/when: the workspace's command fails
+    rm -f "$T/ssh-calls"; printf '1\n' > "$T/ssh-rcs"
+    rc=0; devs main > "$T/out" 2>&1 || rc=$?
+
+    # then
+    check "another exit ends the tab with it (got $(wc -l < "$T/ssh-calls") ssh, exit $rc)" '[ "$(wc -l < "$T/ssh-calls")" -eq 1 ] && [ $rc -eq 1 ]'
+}
+
+scenario_a_tab_shows_a_card_on_the_alternate_screen_while_its_link_is_lost() {
+    echo "Scenario: once a tab's link has been lost for a second, it shows a card on the alternate screen, so nothing goes to the scrollback: Reconnecting, the tunnel up, the try, ssh's last message; a quick reconnect shows nothing; without the tunnel, the card says to run devs tunnel <alias> (mockups 1 and 2, v1)"
+
+    # given: a session that drops, three slow tries that don't get in, a session ending in a detach
+    fresh; listen "$TUN"
+    printf 's255\n255\n255\n255\ns0\n' > "$T/ssh-rcs"
+
+    # when
+    tty_run env COLUMNS=100 LINES=30 HOME="$T/home" PATH="$T/fake:$PATH" DEVS_RECONNECT_PAUSE=0.5 "$DEVS" main --workspace oncall > "$T/tty-out" 2>&1 || true
+
+    # then
+    plain "$T/tty-out" > "$T/seen"
+    check "on the alternate screen" 'grep -qF "$(printf "\033[?1049h")" "$T/tty-out"'
+    check "the card: its title, Reconnecting, the tunnel up, the try, ssh's message, its key" \
+        'grep -q "main · oncall" "$T/seen" && grep -q Reconnecting "$T/seen" && grep -q "tunnel *● up" "$T/seen" && grep -qE "connecting · try [2-4]" "$T/seen" && grep -q "Connection closed by 127.0.0.1 port 1" "$T/seen" && grep -q "Ctrl-C stop" "$T/seen"'
+    check "no line of devs's own" '! grep -q "devs: " "$T/seen"'
+
+    # given/when: a reconnect quicker than DEVS_CARD_AFTER (10 s: on a loaded Mac, the fake ssh alone
+    # outlasted the default 1 s, and the card rightly showed)
+    rm -f "$T/ssh-calls"; printf 's255\ns0\n' > "$T/ssh-rcs"
+    tty_run env HOME="$T/home" PATH="$T/fake:$PATH" DEVS_RECONNECT_PAUSE=0.1 DEVS_CARD_AFTER=10 "$DEVS" main --workspace oncall > "$T/tty-out" 2>&1 || true
+
+    # then
+    check "no card (got $(wc -l < "$T/ssh-calls") ssh)" '[ "$(wc -l < "$T/ssh-calls")" -eq 2 ] && ! grep -qF "$(printf "\033[?1049h")" "$T/tty-out" && ! grep -q Reconnecting "$T/tty-out"'
+
+    # given/when: second's tunnel isn't open; it opens 2 s later
+    rm -f "$T/ssh-calls"; : > "$T/ssh-rcs"; kill "$HOLDER"
+    ( sleep 2; exec python3 -c 'import socket, sys, time
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", int(sys.argv[1]))); s.listen(); time.sleep(60)' "$TUN2" ) > /dev/null 2>&1 &
+    HOLDER=$!
+    tty_run timeout 20 env COLUMNS=100 LINES=30 HOME="$T/home" PATH="$T/fake:$PATH" "$DEVS" second > "$T/tty-out" 2>&1 || true
+
+    # then
+    plain "$T/tty-out" > "$T/seen"
+    check "the card says to open it" \
+        'grep -q "Waiting for the tunnel" "$T/seen" && grep -q "tunnel *○ not open" "$T/seen" && grep -q "Run devs tunnel second in a window of your" "$T/seen"'
+    check "then it connects" '[ -s "$T/ssh-calls" ]'
+}
+
+scenario_a_tab_waits_for_the_tunnel_saying_so() {
+    echo "Scenario: a tab opened while the server's tunnel is closed (ssh refused) says so (run devs tunnel <alias>) and waits, looking at the port, not trying ssh again; it connects once the tunnel answers"
+
+    # given: no tunnel
+    fresh
+
+    # when
+    env HOME="$T/home" PATH="$T/fake:$PATH" "$DEVS" second > "$T/out" 2>&1 &
+    BG_PID=$!
+    sleep 1.5
+
+    # then
+    check "says so (got: $(cat "$T/out"))" \
+        'grep -qx "devs: second'"'"'s tunnel isn'"'"'t open: run devs tunnel second in a window of your laptop'"'"'s tmux; this tab connects once it answers (Ctrl-C to stop)" "$T/out"'
+    check "one ssh, refused; no other try while nothing listens (got $(wc -l < "$T/ssh-refused" 2>/dev/null || echo 0))" \
+        '[ "$(wc -l < "$T/ssh-refused")" -eq 1 ] && [ ! -e "$T/ssh-calls" ]'
+
+    # when: the tunnel opens
+    listen "$TUN2"
+
+    # then
+    check "it connects" 'wait_for "[ -s \"$T/ssh-calls\" ]" 20'
+    bg_rc
+    check "the ssh's exit (got $RC)" '[ "$RC" = 0 ]'
+}
+
+scenario_with_open_tabs_the_tunnel_opens_a_tab_for_each_workspace_without_one() {
+    echo "Scenario: with --open-tabs, once the tunnel is up, devs lists the server's tmux sessions through it (tmux ls, never prompting) and opens a Ghostty tab for each one with no tab on the laptop (ps), typing devs <alias> [--workspace <name>] into its shell (osascript); a failed listing opens none and says why in the events log; one that ps can't list opens none; a tunnel up again while it runs gets its own (Augustin's idea, devs v1; the reviews)"
+
+    # given: second has main and oncall; no --open-tabs
+    fresh
+    printf 'main\noncall\n' > "$T/sessions"
+
+    # when
+    tunnel_bg second
+    wait_for 'grep -q "tunnel is up" "$T/tunnel-out"' 33 || true
+    sleep 2
+
+    # then
+    check "without it, the tunnel alone: no listing, no tab (got $(wc -l < "$T/ls-calls" 2>/dev/null || echo 0) listings)" \
+        '[ ! -e "$T/ls-calls" ] && [ ! -e "$T/osascript-calls" ]'
+    suite_teardown
+
+    # given: second has, in tmux ls's order, lark, main, oncall, wren and one whose
+    # name tmux would read ("odd name;"); the laptop has a tab on oncall
+    fresh
+    printf 'lark\nmain\noncall\nwren\nodd name;\n' > "$T/sessions"
+    printf '#!/bin/bash\necho "1 1 python3 /x/devs second --workspace oncall"\n' > "$T/fake/ps"; chmod +x "$T/fake/ps"
+
+    # when
+    tunnel_bg second --open-tabs
+    wait_for '[ "$(wc -l < "$T/osascript-calls" 2>/dev/null)" -ge 3 ]' 33 || true
+    sleep 1
+
+    # then
+    check "tmux ls through the tunnel, never prompting (got: $(tr '\n' ' ' < "$T/ls-argv" 2>/dev/null))" \
+        'grep -qx "$TUN2" "$T/ls-argv" && grep -qx "BatchMode=yes" "$T/ls-argv" && [ "$(tail -1 "$T/ls-argv")" = "tmux ls -F '"'"'devs-session:#{session_name}'"'"'" ] && ! grep -qx -- -t "$T/ls-argv"'
+    check "a tab for main first, then lark and wren, none for oncall, the rc files' line or the odd name (got: $(tr '\n' '|' < "$T/osascript-calls" 2>/dev/null))" \
+        '[ "$(cat "$T/osascript-calls")" = "$(printf "%s\n" "devs second" "devs second --workspace lark" "devs second --workspace wren")" ]'
+    check "Ghostty's new tab, the command its initial input" \
+        'grep -q "new tab in front window with configuration" "$T/osascript-script" && grep -q "initial input of config" "$T/osascript-script"'
+    check "the events log says so" \
+        'events second | grep -qx "discovery: opened a tab on main" && events second | grep -qx "discovery: opened a tab on wren" && events second | grep -qx "discovery: no tab on odd name;: a workspace name takes letters, digits, - and _"'
+    suite_teardown
+
+    # given/when: tmux ls fails
+    fresh; echo 255 > "$T/ls-rc"
+    tunnel_bg second --open-tabs
+    wait_for 'events second | grep -q "discovery:"' 33 || true
+
+    # then
+    check "no tab, the events log says why (got: $(events second | grep discovery))" \
+        '[ ! -e "$T/osascript-calls" ] && events second | grep -qx "discovery: tmux ls failed (exit 255): no server here"'
+    suite_teardown
+
+    # given/when: ps fails (no way to know the open tabs)
+    fresh; printf 'main\n' > "$T/sessions"
+    printf '#!/bin/bash\nexit 1\n' > "$T/fake/ps"; chmod +x "$T/fake/ps"
+    tunnel_bg second --open-tabs
+    wait_for 'events second | grep -q "discovery:"' 33 || true
+
+    # then
+    check "no tab, rather than one for every workspace (got: $(events second | grep discovery))" \
+        '[ ! -e "$T/osascript-calls" ] && events second | grep -qx "discovery: no tab opened: ps failed"'
+    suite_teardown
+
+    # given/when: a slow listing; the tunnel ends and is reopened while it runs
+    fresh; printf 'main\n' > "$T/sessions"; echo 5 > "$T/ls-delay"; echo "exit 3 0.3" > "$T/et-mode"
+    tunnel_bg second --open-tabs
+    wait_for 'grep -q "down (exit 3)" "$T/tunnel-out"' 33 || true
+    echo ssh > "$T/et-mode"
+    echo >&3
+
+    # then
+    check "it runs again for the reopened tunnel, once the first is done (got $(wc -l < "$T/ls-calls" 2>/dev/null || echo 0) listings)" \
+        'wait_for "[ \"\$(wc -l < \"$T/ls-calls\")\" -eq 2 ]" 40'
+}
+
+scenario_the_tunnel_s_window_shows_it_opening_up_and_closed() {
+    echo "Scenario: on a terminal, the tunnel's window is a card on the alternate screen: opening (the touch prompt, its output dimmed), connected (the host, the ET command, its ports, what they carry), closed (when, r to reopen); r reopens it, q closes it and quits, Esc or a Ctrl-C in its output (l) doesn't (mockups 4, 5, 7)"
+
+    # given: a tunnel that exits 3 a moment after it's up, then one that stays
+    fresh; echo "exit 3 1" > "$T/et-mode"
+
+    # when
+    window_bg DEVBRIDGE_MAC_PORT=19998 -- tunnel second
+    wait_for 'shows "Tunnel closed"' 40 || true
+
+    # then
+    plain "$T/screen" > "$T/seen"
+    check "opening: the host, its output dimmed, no touch asked for (the server never asked for a passcode)" \
+        'grep -q "Opening  fake2.invalid" "$T/seen" && grep -q "┊ Connecting to the server" "$T/seen" && grep -q "Wait for the server to ask for its passcode" "$T/seen" && ! grep -q "Touch your security key" "$T/seen"'
+    check "connected: the host and the ET command, its ports and what they carry, devbridge's on the bridge, up" \
+        'grep -q "●  Connected" "$T/seen" && grep -q "fake2.invalid · ET through fake-et" "$T/seen" && grep -q "$TUN2 → :22 *ssh: tabs, status bar" "$T/seen" && grep -q "Bridge *ssh through the tunnel *● up" "$T/seen" && grep -q "19998 ← :19998 *devbridge back to the Mac" "$T/seen"'
+    check "closed: when, how to reopen" 'grep -q "fake-et exited at [0-9][0-9]:[0-9][0-9]" "$T/seen" && grep -q "Press r to reopen (touch your security key)" "$T/seen" && grep -q "r reopen · l log · q quit" "$T/seen"'
+    check "on the alternate screen" 'grep -qF "$(printf "\033[?1049h")" "$T/screen"'
+
+    # when: r
+    echo ssh > "$T/et-mode"
+    key r
+
+    # then
+    check "r reopens it" 'wait_for "[ \"\$(wc -l < \"$T/et-runs\")\" -eq 2 ]" 20'
+
+    # when: once it's up, Esc, then a Ctrl-C in its output (less: a Ctrl-C stops a follow or a search)
+    wait_for 'shows "q close tunnel" && answers "$TUN2"' 33 || true
+    key '\033'; sleep 1
+    key l; sleep 1.5
+    key '\003'; sleep 1
+    key q; sleep 1
+
+    # then
+    check "neither closes it" 'alive "$(ps -o ppid= -p "$(tail -1 "$T/et-runs")" | tr -d " ")" && alive "$(tail -1 "$T/et-runs")"'
+
+    # when: q
+    key q
+    bg_rc
+
+    # then
+    check "q: exit 0, the tunnel closed, the screen put back (got $RC)" \
+        '[ "$RC" = 0 ] && ! alive "$(tail -1 "$T/et-runs")" && grep -qF "$(printf "\033[?1049l")" "$T/screen"'
+}
+
+scenario_in_the_tunnel_s_window_the_passcode_s_letters_aren_t_keys() {
+    echo "Scenario: on a terminal, the opening card asks for the touch only once the command's output asks for a passcode (before, wait); while the tunnel opens, every key goes to the ET command: the passcode the security key types has letters (l, r, q are the window's keys once it's up) and an Enter; then the keys are the window's again"
+
+    # given: a tunnel that asks for a passcode
+    fresh; echo passcode > "$T/et-mode"
+
+    # when: it opens
+    window_bg -- tunnel second
+    wait_for 'shows "Wait for the server"' 33 || true
+    plain "$T/screen" > "$T/early"
+    wait_for 'shows "Enter a passcode"' 33 || true
+    sleep 0.5
+
+    # then
+    check "no touch asked for before the prompt (ssh throws away what was typed before it: a touch lost, 2026-11-24)" \
+        'grep -q "Wait for the server to ask for its passcode" "$T/early" && ! grep -q "Touch your security key" "$T/early" && ! grep -q "Enter a passcode" "$T/early"'
+    check "the touch asked for once it's there" 'shows "Touch your security key"'
+
+    # when: the key types lrq-123 and Enter
+    key 'lrq-123\r'
+    wait_for 'shows Connected' 33 || true
+
+    # then
+    check "the passcode reached it (got: $(cat "$T/et-passcode" 2>/dev/null))" '[ "$(cat "$T/et-passcode" 2>/dev/null)" = lrq-123 ]'
+    check "its prompt on the opening card" 'shows "┊ Enter a passcode"'
+    check "up, the same tunnel, devs still there" \
+        'shows Connected && [ "$(wc -l < "$T/et-runs")" -eq 1 ] && alive "$BG_PID"'
+
+    # when: q, now a key
+    key q
+    bg_rc
+
+    # then
+    check "q quits (got $RC)" '[ "$RC" = 0 ]'
+}
+
+scenario_the_tunnel_s_window_flags_a_stuck_tunnel() {
+    echo "Scenario: on a terminal, a stuck tunnel's window says so (since when, why it may be stuck, r to reopen it) and keeps it open"
+
+    # given: a silent tunnel
+    fresh; echo silent > "$T/et-mode"
+
+    # when
+    window_bg DEVS_STUCK_AFTER=1.5 DEVS_PROBE_EVERY=0.3 -- tunnel second
+    wait_for 'shows "Stuck?"' 40 || true
+    key q
+    bg_rc
+
+    # then
+    plain "$T/screen" > "$T/seen"
+    check "Stuck?, since when, r to reopen" \
+        'grep -q "Stuck? *no ssh through it since [0-9][0-9]:[0-9][0-9]" "$T/seen" && grep -q "Press r to reopen (touch your security key)" "$T/seen" && grep -q "q close tunnel" "$T/seen"'
+    check "q: exit 0 (got $RC)" '[ "$RC" = 0 ]'
+}
+
+scenario_closing_the_tunnel_s_window_on_a_terminal_ends_its_process_group() {
+    echo "Scenario: the tunnel's window on a terminal closing (its terminal hangs up: SIGHUP) ends the tunnel's process group, as the piped one does"
+
+    local devs_pid
+    # given
+    fresh
+    window_bg -- tunnel second
+    wait_for 'shows Connected' 33 || true
+    devs_pid=$(ps -o ppid= -p "$(head -1 "$T/et-runs")" | tr -d " ")
+
+    # when: the terminal goes (the pseudo-terminal's other side closes)
+    kill "$BG_PID"
+
+    # then
+    check "devs and the tunnel ended, its child too" \
+        'wait_for "! alive $devs_pid && ! alive $(head -1 "$T/et-runs") && ! alive $(cat "$T/et-child")" 20'
+}
+
+scenario_the_tunnel_s_window_shows_the_tabs_and_the_wakes() {
+    echo "Scenario: the tunnel's window lists the server's tabs open on the laptop (from ps: connected while their ssh runs) and, from the events log, the last wake and how soon the tabs that dropped were back (or how many aren't), and today's wakes, the slowest, the tunnel's drops; a dark wake (asleep again within 30 s) doesn't count"
+
+    local day
+    # given: tabs on main (one connected), and processes that aren't (a tunnel, a dry run, an editor, another
+    # server's tab); the events log of a day
+    fresh
+    cat > "$T/fake/ps" <<EOF
+#!/bin/bash
+cat <<PS
+900 1 /usr/bin/python3 /x/devs main
+901 900 ssh -t -p $TUN localhost tmux new -A -s main
+902 1 python3 /x/devs main --workspace oncall
+903 1 python3 /x/devs tunnel main
+904 1 python3 /x/devs second --workspace wren
+905 1 python3 /x/devs --workspace logs
+906 1 nvim devs
+907 1 python3 /x/devs --dry-run main --workspace dry
+PS
+EOF
+    chmod +x "$T/fake/ps"
+    day=$(date +%F); mkdir -p "$T/home/.cache/agent-sessions/devs"
+    cat > "$T/home/.cache/agent-sessions/devs/main.log" <<EOF
+$day 07:00:00 wake after 600 s asleep
+$day 07:00:01 tab main: dropped (exit 255)
+$day 07:00:02 tab oncall: dropped (exit 255)
+$day 07:00:03 tab main: back after 2 s (try 1)
+$day 07:00:06 tab oncall: back after 4 s (try 2)
+$day 07:30:00 wake after 1700 s asleep
+$day 07:45:00 wake after 890 s asleep
+$day 07:45:01 tab main: dropped (exit 255)
+$day 07:45:01 tab logs: dropped (exit 255)
+$day 07:45:02 tab logs: left (exit 130)
+$day 07:45:04 tab main: back after 3 s (try 1)
+$day 08:00:00 tunnel down (exit 1)
+$day 09:00:00 wake after 3000 s asleep
+$day 09:00:01 tab main: dropped (exit 255)
+$day 09:00:01 tab oncall: dropped (exit 255)
+$day 09:00:03 tab main: back after 2 s (try 1)
+EOF
+
+    # when
+    window_bg -- tunnel main
+    wait_for 'shows "Last wake"' 33 || true
+    sleep 2.5
+    key q
+    bg_rc
+
+    # then
+    plain "$T/screen" > "$T/seen"
+    check "the tabs: main connected, then logs and oncall waiting; not the tunnel, a dry run, an editor or second's" \
+        'grep -q "Tabs   ● main  ◌ logs  ◌ oncall *│" "$T/seen" && ! grep -q wren "$T/seen"'
+    check "the last wake, a tab that dropped not back" 'grep -q "Last wake  09:00:00 · 1 tab not back" "$T/seen"'
+    check "today: three wakes (not the dark one), the slowest return (a tab closed after its drop counts as done), one drop" \
+        'grep -q "Today      3 wakes · slowest 6 s · 1 tunnel drop" "$T/seen"'
+}
+
+scenario_devs_tunnel_with_no_alias_picks_the_server() {
+    echo "Scenario: devs tunnel with no alias, on a terminal, shows the servers but the laptop with their tunnel's state; the arrows and Enter pick one, whose tunnel opens, with --open-tabs if given; q quits (mockup 3)"
+
+    # given: second has a workspace main
+    fresh; printf 'main\n' > "$T/sessions"
+
+    # when: --open-tabs too
+    window_bg -- tunnel --open-tabs
+    wait_for 'shows "devs tunnel"' 20 || true
+    key '\033[B'
+    sleep 0.5
+    key '\r'
+    wait_for 'shows Connected' 33 || true
+    wait_for '[ -s "$T/osascript-calls" ]' 33 || true
+    key q
+    bg_rc
+
+    # then
+    plain "$T/screen" > "$T/seen"
+    check "the servers, their state, not the laptop" \
+        'grep -q "❯ main *fake1.invalid *○ not open" "$T/seen" && grep -q "❯ second *fake2.invalid *○ not open" "$T/seen" && ! grep -q "laptop.invalid" "$T/seen"'
+    check "down, Enter: second's tunnel (got: $(tr '\n' ' ' < "$T/et-argv" 2>/dev/null))" '[ "$(sed -n 2p "$T/et-argv")" = fake2.invalid ]'
+    check "--open-tabs went along: a tab on its workspace (got: $(cat "$T/osascript-calls" 2>/dev/null))" \
+        'grep -qx "devs second" "$T/osascript-calls"'
+    check "exit 0 (got $RC)" '[ "$RC" = 0 ]'
+    suite_teardown
+
+    # given/when: q in the picker
+    fresh
+    window_bg -- tunnel
+    wait_for 'shows "devs tunnel"' 20 || true
+    key q
+    bg_rc
+
+    # then
+    check "q: exit 0, no tunnel (got $RC)" '[ "$RC" = 0 ] && [ ! -e "$T/et-argv" ]'
+}
+
+scenario_devs_workspace_with_no_name_picks_one() {
+    echo "Scenario: devs [alias] --workspace with no name, on a terminal, shows the server's workspaces (tmux ls through the tunnel, as --open-tabs lists them), ● for one with a tab on the laptop (ps), and + new workspace…; the arrows and Enter open one in this tab, a new one asks for its name; q opens nothing; no tunnel: run devs tunnel <alias>; not on a terminal, a name is needed"
+
+    # given: main's tunnel up, its workspaces, in tmux ls's order, oncall (a tab on the laptop),
+    # main, wren and one devs won't take
+    fresh; listen "$TUN"; fake_ps
+    printf 'oncall\nmain\nwren\nodd name;\n' > "$T/sessions"
+    echo "1 1 python3 /x/devs main --workspace oncall" > "$T/ps-out"
+
+    # when: down twice, Enter
+    window_bg -- main --workspace
+    wait_for 'shows "main · workspaces"' 20 || true
+    key '\033[B'; sleep 0.3; key '\033[B'; sleep 0.3; key '\r'
+    wait_for '[ -s "$T/ssh-argv" ]' 20 || true
+    bg_rc
+
+    # then
+    plain "$T/screen" > "$T/seen"
+    check "the workspaces, main first, then alphabetically, the tabs open, a new one; not the odd name (got: $(grep -m4 -o "main *○\|oncall *●\|wren *○\|+ new" "$T/seen" | tr '\n' '|'))" \
+        '[ "$(grep -m4 -o "main *○\|oncall *● open in a tab\|wren *○\|+ new workspace…" "$T/seen" | sed "s/ .*//" | tr "\n" " ")" = "main oncall wren + " ] && ! grep -q "odd name" "$T/seen"'
+    check "Enter opened wren in this tab (got: $(tail -1 "$T/ssh-argv" 2>/dev/null))" \
+        '[ "$(tail -1 "$T/ssh-argv")" = "tmux new -A -s wren" ] && grep -qF "$(printf "\033]2;🏢 main · wren\007")" "$T/screen" && [ "$RC" = 0 ]'
+    suite_teardown
+
+    # given/when: the default server; + new workspace…, a name
+    fresh; listen "$TUN"; fake_ps; : > "$T/ps-out"
+    printf 'main\noncall\n' > "$T/sessions"
+    window_bg -- --workspace
+    wait_for 'shows "main · workspaces"' 20 || true
+    key '\033[B'; sleep 0.3; key '\033[B'; sleep 0.3; key '\r'
+    wait_for 'shows "new workspace'"'"'s name"' 20 || true
+    key 'scratch-1\r'
+    wait_for '[ -s "$T/ssh-argv" ]' 20 || true
+    bg_rc
+
+    # then
+    check "the new one opened (got: $(tail -1 "$T/ssh-argv" 2>/dev/null))" '[ "$(tail -1 "$T/ssh-argv")" = "tmux new -A -s scratch-1" ]'
+    suite_teardown
+
+    # given/when: q
+    fresh; listen "$TUN"; printf 'main\n' > "$T/sessions"
+    window_bg -- main --workspace
+    wait_for 'shows "main · workspaces"' 20 || true
+    key q
+    bg_rc
+
+    # then
+    check "q: exit 0, nothing opened (got $RC)" '[ "$RC" = 0 ] && [ ! -e "$T/ssh-argv" ]'
+    suite_teardown
+
+    # given/when: no tunnel
+    fresh
+    window_bg -- main --workspace
+    bg_rc
+
+    # then
+    check "no tunnel: 1, run devs tunnel (got $RC: $(plain "$T/screen" | tr -d "\r"))" \
+        '[ "$RC" = 1 ] && shows "devs: main'"'"'s tunnel isn'"'"'t open: run devs tunnel main"'
+
+    # when: not on a terminal, or a dry run
+    local rc=0 out
+    out="$(devs main --workspace < /dev/null 2>&1)" || rc=$?
+    check "not on a terminal: 2, a name is needed (got $rc: $out)" \
+        '[ $rc -eq 2 ] && [ "$out" = "devs: --workspace needs a name: its picker runs on a terminal" ]'
+    rc=0; out="$(devs --dry-run main --workspace 2>&1)" || rc=$?
+    check "a dry run: 2 too (got $rc)" '[ $rc -eq 2 ]'
+}
+
+scenario_list_workspaces_asks_the_master_first_then_the_tunnel() {
+    echo "Scenario: devs --list-workspaces [alias] (its completion's) prints the server's workspaces, one per line: first over tmux-remote's connection to it (its ControlMaster, fast), a dead one failing at once, then through the tunnel (ssh, ConnectTimeout 2 s); with no tunnel, nothing at all; the default server without an alias; names devs won't take left out"
+
+    local out err rc
+    # given: a live master; main's workspaces, one devs won't take
+    fresh; echo up > "$T/master"
+    printf 'main\noncall\nodd name;\n' > "$T/sessions"
+
+    # when
+    out=$(devs --list-workspaces main 2> "$T/err") || true
+
+    # then
+    check "the master answers: the names, nothing through the tunnel (got: $(echo $out))" \
+        '[ "$out" = "$(printf "main\noncall")" ] && grep -q "^exec main tmux ls" "$T/tr-calls" && [ ! -e "$T/ls-calls" ]'
+
+    # given/when: a dead master, the tunnel up
+    rm "$T/master"; listen "$TUN"
+    out=$(devs --list-workspaces 2> "$T/err") || true
+
+    # then
+    check "the master dead: through the tunnel, the default server, a 2 s ConnectTimeout (got: $(echo $out))" \
+        '[ "$out" = "$(printf "main\noncall")" ] && [ -s "$T/ls-calls" ] && grep -qx "ConnectTimeout=2" "$T/ls-argv" && [ "$(grep -m1 ConnectTimeout "$T/ls-argv")" = ConnectTimeout=2 ]'
+
+    # given/when: no tunnel either
+    kill "$HOLDER"; HOLDER=""; sleep 0.3
+    rc=0; out=$(devs --list-workspaces main 2> "$T/err") || rc=$?
+
+    # then
+    check "no tunnel: nothing, on stdout or stderr (got $rc: [$out] [$(cat "$T/err")])" '[ -z "$out" ] && [ ! -s "$T/err" ]'
+}
+
+scenario_devs_focus_finds_a_tab_whose_title_carries_marks() {
+    echo "Scenario: devs focus finds a tab whose title carries the status bar's marks after it (needs input 🔴, unread 🟡, snoozed 💤, each with its count: 🏢 <alias> · <name> 🔴2 🟡1, 12-12 item 6): its title, or its title, a space and a mark; oncall's marks don't make it main's tab, nor does another suffix; Ghostty's AppleScript gets the marks and matches the same way"
+
+    local out rc
+    # given: main's oncall tab, with a mark, listed before its main tab; another suffix
+    fresh
+    printf '11|🏢 main · oncall 🔴 2\n15|🏢 main extra\n12|🏢 main 🔸 1 💤 1\n14|👻 🔴 1\n' > "$T/windows"
+
+    # when / then
+    rc=0; out=$(devs focus 2> "$T/err") || rc=$?
+    check "main's tab with its marks, not oncall's nor another suffix (got $rc: $out $(cat "$T/err"))" \
+        '[ $rc -eq 0 ] && [ "$out" = "🏢 main" ] && [ "$(tail -1 "$T/aerospace-calls")" = "focus --window-id 12" ]'
+    rc=0; out=$(devs focus main --workspace oncall 2> "$T/err") || rc=$?
+    check "oncall's tab with its mark (got $rc: $out)" \
+        '[ $rc -eq 0 ] && [ "$out" = "🏢 main · oncall" ] && [ "$(tail -1 "$T/aerospace-calls")" = "focus --window-id 11" ]'
+    rc=0; out=$(devs focus lap 2> "$T/err") || rc=$?
+    check "the laptop's tab with its mark (got $rc: $out)" \
+        '[ $rc -eq 0 ] && [ "$out" = "👻" ] && [ "$(tail -1 "$T/aerospace-calls")" = "focus --window-id 14" ]'
+
+    # given / when: only another suffix listed
+    printf '15|🏢 main extra\n' > "$T/windows"
+    : > "$T/aerospace-calls"
+    rc=0; out=$(devs focus 2> "$T/err") || rc=$?
+
+    # then
+    check "another suffix isn't the tab: Ghostty asked, none there: 3 (got $rc: $(cat "$T/err"))" \
+        '[ $rc -eq 3 ] && ! grep -q "^focus" "$T/aerospace-calls" && [ "$(cat "$T/osascript-calls")" = "🏢 main" ]'
+    check "Ghostty's AppleScript got the title, then the marks (got: $(cat "$T/osascript-args" 2>/dev/null))" \
+        '[ "$(cat "$T/osascript-args")" = "🏢 main 🔴 🟡 🔸 💤" ]'
+    check "it takes a tab named exactly, or the name, a space and a mark" \
+        'grep -q "set marks to rest of argv" "$T/osascript-script" && grep -q "starts with (wanted & \" \" & m)" "$T/osascript-script"'
+}
+
+scenario_devs_focus_brings_the_tab_to_the_front() {
+    echo "Scenario: devs focus [alias] [--workspace <name>] (nvim-remote-open's) brings that tab to the front through AeroSpace, which sees each Ghostty tab as a window titled as the tab: the first whose title is exactly the tab's (🏢 <alias>, 🏢 <alias> · <name>; the laptop's, its own tmux's: 👻), 0 and the title; a tab AeroSpace doesn't list (it drops Ghostty's background tabs), through Ghostty's AppleScript; no such tab in either: 3 and the command that opens it; AeroSpace or the AppleScript failing: 1, one line"
+
+    local out rc
+    # given: Ghostty's tabs, main's oncall tab listed before its main tab, and the laptop's
+    fresh
+    printf '11|🏢 main · oncall\n12|🏢 main\n13|🏢 second\n14|👻\n' > "$T/windows"
+
+    # when
+    rc=0; out=$(devs focus 2> "$T/err") || rc=$?
+
+    # then
+    check "no alias: the default's main tab, its exact title, not oncall's (got $rc: $out $(cat "$T/err"))" \
+        '[ $rc -eq 0 ] && [ "$out" = "🏢 main" ] && [ "$(tail -1 "$T/aerospace-calls")" = "focus --window-id 12" ]'
+    check "Ghostty's windows, on every monitor" \
+        'grep -qxF "list-windows --monitor all --app-bundle-id com.mitchellh.ghostty --format %{window-id}|%{window-title}" "$T/aerospace-calls"'
+
+    # when/then: a workspace's tab, the laptop's
+    rc=0; out=$(devs focus main --workspace oncall 2> "$T/err") || rc=$?
+    check "--workspace: that workspace's tab (got $rc: $out)" \
+        '[ $rc -eq 0 ] && [ "$out" = "🏢 main · oncall" ] && [ "$(tail -1 "$T/aerospace-calls")" = "focus --window-id 11" ]'
+    rc=0; out=$(devs focus lap 2> "$T/err") || rc=$?
+    check "the laptop: its own tmux's tab (got $rc: $out)" \
+        '[ $rc -eq 0 ] && [ "$out" = "👻" ] && [ "$(tail -1 "$T/aerospace-calls")" = "focus --window-id 14" ]'
+
+    # given/when: no such tab
+    : > "$T/aerospace-calls"
+    rc=0; out=$(devs focus second --workspace lark 2> "$T/err") || rc=$?
+
+    # then
+    check "no such tab: 3, the command that opens it, nothing focused (got $rc: [$out] $(cat "$T/err"))" \
+        '[ $rc -eq 3 ] && [ -z "$out" ] && [ "$(cat "$T/err")" = "devs: no tab \"🏢 second · lark\" on the laptop: devs second --workspace lark" ] && ! grep -q "^focus" "$T/aerospace-calls"'
+    check "Ghostty asked too, by the tab's title (got: $(cat "$T/osascript-calls" 2>/dev/null))" \
+        '[ "$(cat "$T/osascript-calls")" = "🏢 second · lark" ]'
+    printf '12|🏢 main\n' > "$T/windows"
+    rc=0; out=$(devs focus lap 2> "$T/err") || rc=$?
+    check "the laptop's tab closed: 3 (got $rc: $(cat "$T/err"))" \
+        '[ $rc -eq 3 ] && [ "$(cat "$T/err")" = "devs: no tab \"👻\" on the laptop: a new Ghostty window opens it" ]'
+
+    # given/when: a tab AeroSpace doesn't list but Ghostty has (AeroSpace 0.20.3 drops Ghostty's
+    # background tabs from its list: 4 of 9 listed, 12-11)
+    : > "$T/aerospace-calls"; : > "$T/osascript-calls"; echo selected > "$T/osascript-out"
+    rc=0; out=$(devs focus second --workspace lark 2> "$T/err") || rc=$?
+
+    # then
+    check "a tab only Ghostty lists: selected there, 0 and the title, AeroSpace not asked to focus (got $rc: [$out] $(cat "$T/err"))" \
+        '[ $rc -eq 0 ] && [ "$out" = "🏢 second · lark" ] && [ "$(cat "$T/osascript-calls")" = "🏢 second · lark" ] && ! grep -q "^focus" "$T/aerospace-calls"'
+    check "the tab found by its name in every window, selected, its window and Ghostty brought forward" \
+        'grep -q "repeat with w in windows" "$T/osascript-script" && grep -q "set hit to (n is wanted)" "$T/osascript-script" && grep -q "select tab t" "$T/osascript-script" && grep -q "activate window w" "$T/osascript-script"'
+
+    # given/when: Ghostty's AppleScript failing
+    rm "$T/osascript-out"; echo 1 > "$T/osascript-rc"
+    rc=0; out=$(devs focus second --workspace lark 2> "$T/err") || rc=$?
+
+    # then
+    check "the AppleScript failing: 1, one line (got $rc: $(cat "$T/err"))" \
+        '[ $rc -eq 1 ] && [ "$(cat "$T/err")" = "devs: osascript failed (exit 1): execution error: Ghostty got an error (-1743)" ]'
+    rm "$T/osascript-rc"
+
+    # given/when: AeroSpace failing
+    echo 1 > "$T/aerospace-rc"
+    rc=0; out=$(devs focus 2> "$T/err") || rc=$?
+
+    # then
+    check "AeroSpace failing: 1, one line (got $rc: $(cat "$T/err"))" \
+        '[ $rc -eq 1 ] && [ "$(cat "$T/err")" = "devs: aerospace failed (exit 1): Can'"'"'t connect to AeroSpace server" ]'
+
+    # when/then: what it refuses
+    rm "$T/aerospace-rc"; : > "$T/aerospace-calls"
+    rc=0; out=$(devs focus lap --workspace oncall 2>&1) || rc=$?
+    check "the laptop with a workspace: 2 (got $rc: $out)" '[ $rc -eq 2 ] && [ "$out" = "devs: lap is the laptop: its one tab is its own tmux'"'"'s, no --workspace" ]'
+    rc=0; out=$(devs focus main --workspace 2>&1) || rc=$?
+    check "--workspace with no name: 2, the usage (got $rc: $out)" '[ $rc -eq 2 ] && [[ "$out" == usage:* ]]'
+    rc=0; out=$(devs --dry-run focus main 2>&1) || rc=$?
+    check "a dry run: 2, the usage (got $rc: $out)" '[ $rc -eq 2 ] && [[ "$out" == usage:* ]]'
+    check "nothing asked AeroSpace" '[ ! -s "$T/aerospace-calls" ]'
+}
+
+scenario_says_what_it_would_run_and_refuses_bad_input() {
+    echo "Scenario: --default prints the default alias; --dry-run prints the command and runs nothing; devs tunnel needs an alias off a terminal and takes no --workspace; an unknown alias, the laptop, an entry without ssh_tunnel, a missing file exit 2 with a message; no et_command: only the tunnel needs it"
+
+    local out rc
+    # given
+    fresh
+    printf '\n[servers.bare]\nhost = "fake3.invalid"\n' >> "$T/home/.config/agent-sessions/servers.toml"
+
+    # when/then
+    out="$(devs --default 2>&1)" || true
+    check "--default: the default alias (got: $out)" '[ "$out" = main ]'
+    out="$(devs --dry-run 2>&1)" || true
+    check "--dry-run: the default's main tab (got: $out)" '[ "${out%% *}" = ssh ] && [ "${out##* }" = "main'"'"'" ]'
+    out="$(devs --dry-run tunnel second 2>&1)" || true
+    check "--dry-run tunnel: the tunnel (got: $out)" '[ "${out%% *}" = fake-et ]'
+    rc=0; out="$(devs tunnel < /dev/null 2>&1)" || rc=$?
+    check "devs tunnel with no alias, not on a terminal: 2, the usage (got: $out)" '[ $rc -eq 2 ] && [[ "$out" == usage:* ]]'
+    rc=0; out="$(devs tunnel main --workspace oncall 2>&1)" || rc=$?
+    check "devs tunnel --workspace: 2 (got: $out)" '[ $rc -eq 2 ] && [[ "$out" == usage:* ]]'
+    rc=0; out="$(devs main --open-tabs 2>&1)" || rc=$?
+    check "--open-tabs without tunnel: 2 (got: $out)" '[ $rc -eq 2 ] && [[ "$out" == usage:* ]]'
+    rc=0; out="$(timeout 10 env HOME="$T/home" PATH="$T/fake:$PATH" "$DEVS" main --workspace "a;b" 2>&1)" || rc=$?
+    check "a workspace name tmux would read: 2 (got: $out)" \
+        '[ $rc -eq 2 ] && [ "$out" = "devs: a workspace name takes letters, digits, - and _ (tmux reads others): a;b" ]'
+    rc=0; out="$(devs nope 2>&1)" || rc=$?
+    check "an unknown alias: 2, the known ones (got: $out)" \
+        '[ $rc -eq 2 ] && [ "$out" = "devs: no server nope in ~/.config/agent-sessions/servers.toml (known: main, second, lap, bare)" ]'
+    rc=0; out="$(devs tunnel lap 2>&1)" || rc=$?
+    check "the laptop: 2 (got: $out)" '[ $rc -eq 2 ] && [ "$out" = "devs: lap is the laptop" ]'
+    rc=0; out="$(devs bare 2>&1)" || rc=$?
+    check "no ssh_tunnel: 2 (got: $out)" \
+        '[ $rc -eq 2 ] && [ "$out" = "devs: bare has no ssh_tunnel in ~/.config/agent-sessions/servers.toml: the tunnel and the tabs go through it" ]'
+    sed -i 's/^et_command = .*/et_command = ["no-such-et"]/' "$T/home/.config/agent-sessions/servers.toml"
+    rc=0; out="$(devs tunnel second < /dev/null 2>&1)" || rc=$?
+    check "an et_command that won't run: 2 (got: $out)" '[ $rc -eq 2 ] && [ "${out##*$'"'"'\n'"'"'}" = "devs: can'"'"'t run no-such-et: No such file or directory" ]'
+    sed -i '/^et_command/d' "$T/home/.config/agent-sessions/servers.toml"
+    rc=0; out="$(devs tunnel main 2>&1)" || rc=$?
+    check "no et_command: the tunnel 2 (got: $out)" '[ $rc -eq 2 ] && [ "$out" = "devs: ~/.config/agent-sessions/servers.toml has no et_command" ]'
+    rc=0; out="$(devs --dry-run main 2>&1)" || rc=$?
+    check "but a tab doesn't need it (got: $out)" '[ $rc -eq 0 ] && [ "${out%% *}" = ssh ]'
+    rm "$T/home/.config/agent-sessions/servers.toml"
+    rc=0; out="$(devs 2>&1)" || rc=$?
+    check "no file: 2 (got: $out)" '[ $rc -eq 2 ] && [ "$out" = "devs: no ~/.config/agent-sessions/servers.toml" ]'
+    check "nothing ran" '[ ! -e "$T/et-argv" ] && [ ! -e "$T/ssh-calls" ] && [ ! -e "$T/tr-calls" ]'
+}
+
+run_suite "devs tests" "$@"

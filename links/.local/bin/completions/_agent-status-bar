@@ -1,0 +1,3 @@
+#compdef agent-status-bar
+
+_arguments '(- *)'{-h,--help}'[show the help]' || _message 'no arguments: tmux runs it from status-right'

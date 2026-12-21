@@ -1,0 +1,18 @@
+#compdef devs
+
+local curcontext=$curcontext state line
+typeset -A opt_args
+_arguments -C \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--dry-run[print what it would run, run nothing]' \
+    '--workspace[a tab on that workspace of the server (no name: pick it)]:workspace (on the server):->workspace' \
+    '--open-tabs[with tunnel: a tab for each workspace without one, each time it comes up]' \
+    '1:server, tunnel or focus:->first' \
+    '2:server:->second' && return
+case $state in
+    first) _alternative 'subcommands:subcommand:((tunnel\:"a server tunnel, in this window" focus\:"bring a tab to the front"))' 'servers:server:_agent_servers' ;;
+    second) [[ $line[1] == (tunnel|focus) ]] && _agent_servers ;;
+    # live, from the server: the alias before --workspace (after focus), else devs's default
+    workspace) local alias=$line[1]; [[ $alias == focus ]] && alias=$line[2]
+        local -a names; names=(${(f)"$(devs --list-workspaces $alias 2>/dev/null)"}); compadd -a names ;;
+esac

@@ -1,0 +1,267 @@
+#!/usr/bin/env bash
+# swarm-resume — bring a swarm worker back, its conversation resumed, as swarm-spawn started it
+#
+# Usage: swarm-resume --id <swarm-id> --name <name> [--session <id>] [--restart]
+#                     [--workspace <name> | --pane <pane>] [--no-wait]
+#
+# For a worker whose pane is gone (OOM-killed, closed, a tmux restart), or a live one with
+# --restart (its own pane respawned: the same pane, window, index and size; its old processes
+# gone). From its launcher (launch-<name>.sh in the swarm's folder) it writes a resume launcher (resume-<name>.sh): the same environment
+# (SWARM_*, quiet, timing knobs), folder and flags, the agent resuming its session (claude ...
+# --resume <id>; codex or muse <flags> resume <id>) instead of taking its prompt again; a muse or
+# codex worker is named again (swarm-name, no prompt). It comes back where it was: split into the
+# window swarm-close recorded when it closed it (closed-<name>.txt), else the one its last
+# snapshot had (same workspace, index and name), while that window is still there, else the
+# window named after it, else the window of a live worker of its swarm (panes.txt); --pane <pane>:
+# in that pane, respawned (what agent-thaw uses: the shell resurrect restored there); else, or with
+# --workspace, as a new window named after the worker: in --workspace, else the workspace its
+# last snapshot had, else the host's main one. The
+# pane gets its tag (@swarm_worker), card (@todo) and quiet mark back, its panes.txt line the new
+# pane; a new round starts (swarm_new_round_sh: its last answer moved aside, its old error file
+# and markers gone). The launcher's end still records its death.
+# It returns once the agent shows its composer (agent-detect: idle) and, for muse or codex, once
+# swarm-name has named it, so a swarm-send right after lands in a ready composer; a dialog, or no
+# composer within SWARM_RESUME_BOOT_TIMEOUT seconds (90), is said on stderr. --no-wait: at once.
+#
+# The session: --session, else the one swarm-close recorded when it closed the worker
+# (closed-<name>.txt, dropped once resumed), else the one its last turn end recorded
+# (session-<name>.txt, swarm-hook-stop: claude and codex), else the newest snapshot (agent-freeze)
+# that recorded the worker (by its tag), else its live pane's state file, else the one an earlier
+# resume's launcher names (resume-<name>.sh), else (claude) its newest transcript titled with its
+# name in its folder's project. A worker on this host: on another one, run it there
+# (tmux-remote exec <alias> "swarm-resume ...").
+#
+# A launcher gone is rebuilt from the newest snapshot that recorded the worker (its runtime and
+# folder; its spawn flags are lost, and said).
+#
+# Exit: 0 resumed (prints the new pane), 1 can't (no launcher nor snapshot, no session, a live worker without
+# --restart, another host's), 2 usage.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+usage() { sed -n '2,/^$/{/^$/d;s/^# \{0,1\}//;p}' "$0"; }
+[[ "${1:-}" =~ ^(-h|--help)$ ]] && { usage; exit 0; }
+
+id="" name="" session="" restart=false workspace="" wait=true into=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --id) id="${2:-}"; shift 2 ;;
+        --name) name="${2:-}"; shift 2 ;;
+        --session) session="${2:-}"; shift 2 ;;
+        --workspace) workspace="${2:-}"; shift 2 ;;
+        --restart) restart=true; shift ;;
+        --no-wait) wait=false; shift ;;
+        --pane) into="${2:-}"; shift 2 ;;
+        *) echo "swarm-resume: unknown argument: $1" >&2; usage >&2; exit 2 ;;
+    esac
+done
+[ -n "$id" ] && [ -n "$name" ] || { usage >&2; exit 2; }
+
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # swarm_dir, swarm_panes, swarm_worker_alive, swarm_worker_tag, swarm_new_round_sh, pane_session_id
+die() { echo "swarm-resume: $*" >&2; exit 1; }
+
+dir="$(swarm_dir "$id")"
+launcher="$dir/launch-$name.sh"
+resume="$dir/resume-$name.sh"
+closed="$dir/closed-$name.txt"
+panes_file="$dir/panes.txt"
+tag="$(swarm_worker_tag "$id" "$name")"
+
+# Its line in panes.txt, if any: on another host, it's that host's to resume
+old_server="" old_pane=""
+if line=$(swarm_panes "$panes_file" | grep "^${name}:" | head -1); then
+    IFS=: read -r _ old_server old_pane <<< "$line"
+fi
+if [ -n "$old_server" ] && [ "$old_server" != local ]; then
+    die "$name runs on $old_server: resume it there (tmux-remote exec $old_server \"swarm-resume --id $id --name $name\")"
+fi
+alive=false
+[ -n "$old_pane" ] && swarm_worker_alive local "$old_pane" "$id" "$name" && alive=true
+if $alive && ! $restart; then
+    die "$name is alive in $old_pane: --restart restarts it in place (its background jobs end with it)"
+fi
+
+# What the last snapshot kept of the worker
+snap_session="" snap_ws="" snap_todo="" snap_window="" snap_window_name="" snap_runtime="" snap_cwd=""
+if snap=$(command ls -t "$HOME"/.cache/agent-sessions/snapshots/frozen_*.json 2>/dev/null |
+          while read -r f; do
+              jq -er --arg t "$tag" '[.sessions[] | select(.swarm_worker == $t)] | first // empty |
+                  [.session_id, .tmux_session // "", .todo // "", .window_index // "", .window_name // "",
+                   .runtime // "", .cwd // ""] | map(tostring) | join("\u001f")' "$f" 2>/dev/null && break
+          done); then
+    # a separator that isn't whitespace: read collapses empty fields between tabs
+    IFS=$'\x1f' read -r snap_session snap_ws snap_todo snap_window snap_window_name snap_runtime snap_cwd <<< "$snap"
+fi
+
+# A launcher gone (a lead, 2026-12-07: gone though its close record and session remained) is
+# rebuilt from the snapshot: swarm-spawn's shape (its swarm env, the folder, the agent, the same
+# end); the flags it was spawned with (--yolo, --agent, --quiet...) aren't known
+if [ ! -f "$launcher" ]; then
+    case "$snap_runtime" in
+        claude) agent="claude --name $(printf '%q' "$name") \"\$SWARM_PROMPT\"" ;;
+        muse) agent='muse --yolo "$SWARM_PROMPT"' ;;
+        codex) agent='codex' ;;
+        *) die "no launcher for $name in $dir (launch-$name.sh), and no snapshot recorded its runtime and folder to rebuild one: swarm-spawn it again" ;;
+    esac
+    {
+        printf '#!/usr/bin/env bash\nexport SWARM_ID=%q\nexport SWARM_NAME=%q\nexport SWARM_DIR=%q\nexport SWARM_LAUNCHER=1\n' "$id" "$name" "$dir"
+        [ -z "$snap_cwd" ] || echo "cd $(printf '%q' "$snap_cwd")"
+        if [ "$snap_runtime" != claude ]; then
+            echo 'swarm-name --runtime '"$snap_runtime"' "$TMUX_PANE" "$SWARM_NAME" < /dev/null >> "$SWARM_DIR/.name-$SWARM_NAME.log" 2>&1 &'
+        fi
+        echo "$agent"
+        swarm_launcher_tail
+    } > "$launcher.tmp"
+    chmod +x "$launcher.tmp"
+    mv -f "$launcher.tmp" "$launcher"
+    echo "swarm-resume: $name's launcher was gone: rebuilt from the last snapshot ($snap_runtime in ${snap_cwd:-its home}); the flags it was spawned with (--yolo, --agent, --quiet...) are lost" >&2
+fi
+
+# The session to resume
+[ -n "$session" ] || session=$(sed -n 's/^session=//p' "$closed" 2>/dev/null || true)
+[ -n "$session" ] || session=$(head -1 "$dir/session-$name.txt" 2>/dev/null || true)
+[ -n "$session" ] || session="$snap_session"
+if [ -z "$session" ] && $alive; then session=$(pane_session_id "$old_pane"); fi
+# else the one an earlier resume's launcher names (resume-<name>.sh: claude ... --resume <id>, or
+# codex/muse ... resume <id>)
+if [ -z "$session" ]; then
+    session=$(sed -n -E 's/^(claude .* --resume|(muse|codex) .*resume) ([^ ]+)$/\3/p' "$resume" 2>/dev/null | head -1 || true)
+fi
+# else claude's newest transcript titled with its name (claude --name sets the title), in the
+# project of its folder (the launcher's cd; claude names a project after the path, each character
+# but a letter or digit a -)
+if [ -z "$session" ] && grep -q '^claude ' "$launcher"; then
+    cwd=$(sed -n 's/^cd //p' "$launcher" | head -1)
+    proj="$HOME/.claude/projects/$(printf '%s' "${cwd//\\/}" | sed 's/[^a-zA-Z0-9]/-/g')"
+    transcript=$(grep -l -F "\"customTitle\":\"$name\"" "$proj"/*.jsonl 2>/dev/null | xargs -r ls -t 2>/dev/null | head -1 || true)
+    [ -z "$transcript" ] || session=$(basename "$transcript" .jsonl)
+fi
+[ -n "$session" ] || die "no session known for $name (no record, snapshot, resume launcher or titled transcript names it, no live state): pass --session <id>"
+
+# The resume launcher: the launcher up to its agent line (the line before its end's rc=$?), with
+# swarm-name naming only, then the agent resuming, then the same end
+agent_line=$(grep -n -m1 '^rc=\$?$' "$launcher" | cut -d: -f1)
+[ -n "$agent_line" ] && [ "$agent_line" -gt 1 ] || die "$launcher has no agent line before its end: not swarm-spawn's"
+agent_line=$((agent_line - 1))
+cmd=$(sed -n "${agent_line}p" "$launcher")
+runtime="${cmd%% *}"
+case "$runtime" in
+    claude) cmd="${cmd% \"\$SWARM_PROMPT\"} --resume $(printf '%q' "$session")" ;;
+    muse|codex) cmd="${cmd% \"\$SWARM_PROMPT\"} resume $(printf '%q' "$session")" ;;
+    *) die "$launcher's agent line runs '$runtime', not claude, muse or codex" ;;
+esac
+{
+    sed -n "1,$((agent_line - 1))p" "$launcher" |
+        sed 's#^printf "%s" "\$SWARM_PROMPT" | swarm-name \(.*\) >> #swarm-name \1 < /dev/null >> #'
+    echo "$cmd"
+    sed -n "$((agent_line + 1)),\$p" "$launcher"
+} > "$resume.tmp"
+chmod +x "$resume.tmp"
+mv -f "$resume.tmp" "$resume"
+
+# A live worker (--restart) comes back in its own pane, respawned: its window, index and size stay
+# (restore, 2026-12-06: a close + split put a worker at pane 0 last, split the other way, and one
+# alone in its window lost the window). Its process tree is taken first: an agent that ignores
+# the SIGHUP would outlive the respawn (swarm-close's teardown, the same way).
+old_tree=""
+if $alive; then old_tree=$(tree_pids "$(tmux display-message -p -t "$old_pane" '#{pane_pid}')"); fi
+
+# A new round
+(cd "$dir" && eval "$(swarm_new_round_sh "$name")")
+date -u +%Y-%m-%dT%H:%M:%SZ > "$dir/.turnstart-$name"
+
+# Where it was, if that window is still there: the one swarm-close recorded, else the snapshot's
+# under the same name, else a live worker's of its swarm
+old_window=""
+if [ -z "$workspace" ] && [ -z "$into" ] && ! $alive; then
+    w=$(sed -n 's/^window=//p' "$closed" 2>/dev/null || true)
+    if [ -n "$w" ] && [ "$(tmux display-message -p -t "$w" '#{window_id}' 2>/dev/null)" = "$w" ]; then
+        old_window="$w"
+    elif [ -n "$snap_window" ] &&
+        [ "$(tmux display-message -p -t "=${snap_ws}:${snap_window}" '#{window_name}' 2>/dev/null)" = "$snap_window_name" ]; then
+        old_window=$(tmux display-message -p -t "=${snap_ws}:${snap_window}" '#{window_id}')
+    fi
+    # else the window named after it (swarm-spawn --window names it so), still standing, before
+    # a sibling's (an orchestrator, 2026-12-04: resumed into a live worker's window
+    # though its own still stood): in its last workspace first
+    if [ -z "$old_window" ]; then
+        old_window=$(tmux list-windows -a -F '#{session_name} #{window_id} #{window_name}' 2>/dev/null |
+            awk -v n="$name" -v ws="$snap_ws" '$3 == n && NF == 3 { if ($1 == ws) { print $2; found = 1; exit } if (!first) first = $2 }
+                END { if (!found && first) print first }')
+    fi
+    # else beside a live worker of its swarm (its lead, a sibling)
+    if [ -z "$old_window" ] && [ -f "$panes_file" ]; then
+        while IFS=: read -r -u 3 sname sserver spane; do
+            [ "$sname" != "$name" ] && [ "$sserver" = local ] || continue
+            swarm_worker_alive local "$spane" "$id" "$sname" || continue
+            old_window=$(tmux display-message -p -t "$spane" '#{window_id}'); break
+        done 3< <(swarm_panes "$panes_file")
+    fi
+fi
+
+# Else a window of its own: in the workspace asked for, else its last one, else main
+ws="$workspace"
+if [ -z "$ws" ]; then
+    ws="$snap_ws"
+    if [ -z "$ws" ] || ! tmux has-session -t "=$ws" 2>/dev/null; then ws="${SWARM_MAIN_SESSION:-main}"; fi
+fi
+shell=$(tmux show -gv default-shell 2>/dev/null) || true
+pane_cmd="${shell:-${SHELL:-/bin/sh}} -ic $(printf '%q' "exec $(printf '%q' "$resume")")"
+if $alive; then
+    tmux respawn-pane -k -t "$old_pane" "$pane_cmd" || die "couldn't respawn $name's pane $old_pane"
+    pane="$old_pane"
+    ws=$(tmux display-message -p -t "$pane" '#{session_name}')
+    # what outlived the SIGHUP after a short grace (an agent saving its state) goes
+    for _ in 1 2 3 4 5 6; do
+        survivors=""
+        for pid in $old_tree; do kill -0 "$pid" 2>/dev/null && survivors+=" $pid"; done
+        [ -n "$survivors" ] || break
+        sleep 0.5
+    done
+    for pid in $survivors; do kill -KILL "$pid" 2>/dev/null || true; done
+elif [ -n "$into" ]; then
+    tmux respawn-pane -k -t "$into" "$pane_cmd" || die "couldn't respawn $into for $name"
+    pane=$(tmux display-message -p -t "$into" '#{pane_id}')
+    ws=$(tmux display-message -p -t "$pane" '#{session_name}')
+elif [ -n "$old_window" ]; then
+    pane=$(tmux split-window -d -t "$old_window" -P -F '#{pane_id}' "$pane_cmd")
+    ws=$(tmux display-message -p -t "$old_window" '#{session_name}')
+elif tmux has-session -t "=$ws" 2>/dev/null; then
+    pane=$(tmux new-window -d -t "=${ws}:" -n "$name" -P -F '#{pane_id}' "$pane_cmd")
+else
+    pane=$(tmux new-session -d -s "$ws" -n "$name" -P -F '#{pane_id}' "$pane_cmd")
+fi
+
+tmux set -p -t "$pane" @swarm_worker "$tag"
+if [ -n "$snap_todo" ]; then tmux set -p -t "$pane" @todo "$snap_todo"; fi
+if grep -qx 'export SWARM_QUIET=1' "$launcher"; then tmux set -p -t "$pane" @swarm_quiet 1; fi
+touch "$panes_file"
+(
+    flock -x 200
+    { grep -v "^${name}:" "$panes_file" || true; echo "${name}:local:${pane}"; } > "$panes_file.tmp"
+    mv -f "$panes_file.tmp" "$panes_file"
+) 200>"$dir/.panes.lock"
+rm -f "$closed"
+
+# ready <pane> — the agent shows its composer and no swarm-name names it any more (its launcher
+# starts swarm-name before the agent, so it runs by the time the composer shows). A dialog is
+# said and ends the wait; so does the pane going away.
+ready() {
+    local state deadline=$((SECONDS + ${SWARM_RESUME_BOOT_TIMEOUT:-90}))
+    while [ $SECONDS -lt $deadline ]; do
+        tmux display-message -p -t "$1" '#{pane_id}' >/dev/null 2>&1 || { echo "swarm-resume: $name's pane $1 went away while it booted" >&2; return 0; }
+        state=$(agent-detect --pane "$1" --engine "$runtime" 2>/dev/null) || state=""
+        case "$state" in
+            idle) pgrep -f "swarm-name --runtime $runtime $1 " >/dev/null || return 0 ;;
+            needs_input) echo "swarm-resume: $name shows a dialog in $1: answer it before sending" >&2; return 0 ;;
+        esac
+        sleep 0.5
+    done
+    echo "swarm-resume: $name showed no composer within ${SWARM_RESUME_BOOT_TIMEOUT:-90}s: look at $1 before sending" >&2
+}
+# A send right after a resume landed in a booting agent and was lost (a lead 2026-12-04,
+# another 12-08), or met swarm-name's naming command in the composer (a lead 12-09)
+if $wait; then ready "$pane"; fi
+
+echo "swarm-resume: $name resumed ($runtime, session ${session:0:8}) in $ws:$(tmux display-message -t "$pane" -p '#{window_index}'), pane $pane" >&2
+echo "$pane"

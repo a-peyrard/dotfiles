@@ -1,0 +1,106 @@
+#compdef nvc
+
+_nvc_subcommands() {
+    local -a commands=(
+        'review:Review a diff, commit, or rev'
+        'send:Send prompt to Claude Code pane'
+        'diff-review:Interactive diff review'
+        'diagnostics:Get LSP diagnostics'
+        'buffers:List open buffers'
+        'pair:Pair with the nvim of this window that has no Claude pane'
+        'notes:Read or manage review notes'
+        'sessions:List all nvim sessions'
+        'clean:Remove stale session files'
+        'restart:Restart nvim preserving state'
+        'quit:Close nvim and clean session'
+        'kill:Force-kill hung nvim'
+        'debug:DAP debugging commands'
+        'cmd:Send raw keys to nvim'
+        'expr:Evaluate vimscript expression'
+        'errors:Get errors (noice-aware)'
+        'messages:Get raw :messages output'
+        'test:Run integration tests'
+    )
+    _describe 'subcommand' commands
+}
+
+_nvc_debug_subcommands() {
+    local -a commands=(
+        'set-breakpoints:Set DAP breakpoints at file:line locations'
+        'attach:Start DAP from /tmp/fdb-dap.json'
+        'clear-breakpoints:Clear all breakpoints'
+    )
+    _describe 'debug command' commands
+}
+
+_nvc_notes_subcommands() {
+    local -a commands=(
+        'clear:Clear all notes'
+        'remove:Remove a specific note (file:line)'
+    )
+    _describe 'notes command' commands
+}
+
+_nvc() {
+    if (( CURRENT == 2 )); then
+        _alternative \
+            'subcommands:subcommand:_nvc_subcommands' \
+            'flags:flag:_values "flag" "--highlight-function" "--highlight" "--highlight-lines" "--diff" "--clear" "--close-diff" "--full-screen"' \
+            'files:file:_files'
+        return
+    fi
+
+    case "${words[2]}" in
+        review)
+            _arguments \
+                '--light[Gutter highlights instead of diffview]' \
+                '--focus[With --light, end on <path>[:<line>]]:path[:line]:_files' \
+                '--amend[Show only changes from last amend]' \
+                '--since-publish[Show changes since the last publish]' \
+                '--close[End the light review: back to the buffers open before it]' \
+                ':rev, diff ID, or X..[Y] range (with --light):'
+            ;;
+        send)
+            _arguments \
+                '--no-submit[Paste without pressing Enter]' \
+                '--file[Read prompt from file]:file:_files' \
+                '--pane[Target pane ID]:pane ID:'
+            ;;
+        pair)
+            _arguments '--nvim[The nvim to pair with]:nvim pane or session id:'
+            ;;
+        diff-review)
+            _arguments ':file:_files'
+            ;;
+        diagnostics)
+            _arguments ':file:_files'
+            ;;
+        notes)
+            if (( CURRENT == 3 )); then
+                _nvc_notes_subcommands
+            fi
+            ;;
+        debug)
+            if (( CURRENT == 3 )); then
+                _nvc_debug_subcommands
+            elif [[ "${words[3]}" == "set-breakpoints" ]]; then
+                _files
+            fi
+            ;;
+        test)
+            _arguments \
+                '--list[List available scenarios]' \
+                ':scenario name:'
+            ;;
+        --highlight-function|--highlight|--highlight-lines)
+            _files
+            ;;
+        --diff)
+            _files
+            ;;
+        cmd|expr)
+            ;;
+    esac
+}
+
+_nvc "$@"

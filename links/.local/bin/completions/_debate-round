@@ -1,0 +1,9 @@
+#compdef debate-round
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--timeout[seconds before nudging]:seconds:' \
+    '--grace[seconds after nudging]:seconds:' \
+    '1:debate id:_agent_swarm_ids' \
+    '2:round:(1 2 3 4 5)' \
+    '*:persona:_agent_personas'

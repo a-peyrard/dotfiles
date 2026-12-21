@@ -1,0 +1,674 @@
+#!/usr/bin/env python3
+"""agent-inbox — the inbox: a devserver asks a session on the laptop.
+
+Usage: agent-inbox send --to <laptop> --pane %N [--id <swarm id> --name <name>] <file|->
+       agent-inbox spawn --to <laptop> --id <swarm id> --name <name> [--runtime claude|muse|codex]
+                         [--quiet] [--yolo] [--wait-boot] [--cwd <dir>] [--agent <name>] <file|->
+       agent-inbox close --to <laptop> --id <swarm id> [--name <name>] [--kill] [--cleanup]
+       agent-inbox pull <server>
+       agent-inbox answer --id <swarm id> --name <name>
+       agent-inbox watch
+       agent-inbox -h | --help
+
+Nothing can reach the laptop (servers.toml's laptop entry), so a devserver leaves what it asks
+of it in a queue on its own host, ~/.cache/agent-sessions/requests/ (only the user can write
+there), and the laptop's status bar, which asks each connected server for its counts every
+~10 s, picks the requests up.
+  send   queue a prompt for pane %N on the laptop (agent-inject does it for <laptop>:%N);
+         --id/--name: the swarm a failed paste is reported to. A request nothing picked up
+         within 10 minutes expires.
+  spawn  queue a worker for the laptop (swarm-spawn --server <laptop> does it) and wait, up to
+         AGENT_INBOX_SPAWN_WAIT s (90), for the laptop's report: its pane, printed; or its
+         reason, exit 1. Not picked up in time: taken back out of the queue, exit 1. claude,
+         muse or codex (codex since 2026-11-13, step 25: trust its hooks and folder on the laptop).
+  close  queue a close of a swarm's workers on the laptop (swarm-close does it) and wait, up
+         to AGENT_INBOX_CLOSE_WAIT s (30), for the laptop's report, printed with its exit
+         code. Not picked up in time: taken back, exit 1.
+  pull   on the laptop (its status bar runs it when <server>'s count says requests wait):
+         take each request waiting for it on <server> (renamed there first, so two pulls
+         never paste one twice), check it, paste its prompt into its pane (agent-inject),
+         ready the swarm folder here for the answer (.asker: who asked; the worker's pane in
+         panes.txt; a fresh round), then clear them there. A pane whose composer holds text
+         (someone typing) gets nothing: its request goes back into the queue, marked held, for
+         the next check; still held at expiry, the reason says so. Copies the laptop
+         sends a server (answers, error files, reports, turn-end markers) that can't get
+         there wait in ~/.cache/agent-sessions/inbox-outbox.json and go out first, in order,
+         at its next pull from that server. A spawn runs the laptop's own
+         swarm-spawn (its main session; in ~/workstreams unless --cwd names a folder under
+         its home), a close its own swarm-close; each reports back to the asking swarm's
+         folder there (.report-<request>.json). A paste that fails, an expired
+         request or one that fails the checks becomes the worker's error file in the asking
+         swarm's folder on <server>, so its swarm-wait exits 1 with the reason. Nothing is
+         taken from a queue others can write to.
+  answer on the laptop (swarm-respond runs it when the swarm folder has an .asker): copy
+         the worker's answer to the asking server's swarm folder, as response-<name>.md and
+         under the name of the file handed to swarm-respond (as swarm-wait brings a remote
+         worker's back), each written there atomically; not reachable now: kept in the
+         outbox for the next check, exit 0.
+  watch  on the laptop (its status bar runs it while pastes are pending): for each pane a
+         pull pasted into for a swarm, ask swarm-wait-boot whether the turn ended. Answered:
+         dropped. Ended with no answer (2 s grace): the turn-end marker goes to the asking
+         server's swarm folder, so its swarm-wait exits 3. The worker gone: an error file
+         there (exit 1). Still working, or its pane reads working (agent-detect --status:
+         waiting for its background agents): kept. A day old: dropped.
+Exit: 0 done (send: queued); 1 a usage, file or queue problem, a server unreachable;
+      2 send: <laptop> isn't the laptop; pull: not run on the laptop.
+"""
+
+import argparse
+import fcntl
+import json
+import os
+import re
+import secrets
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from agent_sessions_common import (CACHE_DIR, REQUEST_TTL, REQUESTS_DIR, append_event, laptop_alias,  # noqa: E402
+                                   local_alias, swarm_dir, swarm_dir_sh)
+
+PANE = re.compile(r"%[0-9]+")
+RUNTIMES = ("claude", "muse", "codex")
+WORK_TIMEOUT = 120   # s the laptop gives its swarm-spawn (a boot) or swarm-close
+PENDING = CACHE_DIR / "inbox-pending.json"   # on the laptop: the pastes the watch follows
+PENDING_LOCK = CACHE_DIR / "inbox-pending.lock"
+PENDING_MAX_AGE = 86400   # s: a session that never ends its turn stops being watched
+OUTBOX = CACHE_DIR / "inbox-outbox.json"   # on the laptop: copies a devserver didn't take yet, in order
+OUTBOX_LOCK = CACHE_DIR / "inbox-outbox.lock"
+OUTBOX_MAX_AGE = 86400   # s: a copy older than this is dropped
+WORD = re.compile(r"[A-Za-z0-9._-]+")   # a swarm id or worker name: it goes into file names
+
+
+def queue_request(request):
+    """Write a request into the queue, atomically (temp + rename), the queue the user's alone."""
+    REQUESTS_DIR.mkdir(parents=True, exist_ok=True)
+    os.chmod(REQUESTS_DIR, 0o700)
+    name = f"{time.time_ns()}-{secrets.token_hex(4)}.json"
+    tmp = REQUESTS_DIR / f".{name}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(request, f)
+    os.replace(tmp, REQUESTS_DIR / name)
+    return name[:-5]
+
+
+def take_back(rid):
+    """Cancel a request nothing has claimed yet: True if it was still waiting (renamed away,
+    so a pickup can't take it), False if the laptop already took it."""
+    try:
+        os.rename(REQUESTS_DIR / f"{rid}.json", REQUESTS_DIR / f"{rid}.cancelled")
+    except FileNotFoundError:
+        return False
+    (REQUESTS_DIR / f"{rid}.cancelled").unlink(missing_ok=True)
+    return True
+
+
+def wait_report(swarm_id, rid, wait):
+    """The laptop's report on a request (its JSON), polled for in the asking swarm's folder;
+    None when it never came: taken back if not picked up within <wait> s, else after as long
+    again for the work the laptop took on."""
+    report = swarm_dir(swarm_id) / f".report-{rid}.json"
+    deadline, grace = time.time() + wait, None
+    while True:
+        if report.exists():
+            try:
+                text = report.read_text()
+                report.unlink(missing_ok=True)
+                return json.loads(text)
+            except (OSError, ValueError):
+                return {"rc": 1, "error": "the laptop's report was unreadable"}
+        if time.time() > deadline:
+            if grace is None and not take_back(rid):
+                grace = deadline = time.time() + wait   # taken: give its work as long again
+                continue
+            return None
+        time.sleep(0.3)
+
+
+def send(args):
+    if args.to != laptop_alias():
+        print(f"agent-inbox: {args.to} isn't the laptop (servers.toml's laptop entry)", file=sys.stderr)
+        return 2
+    if not PANE.fullmatch(args.pane) or any(w is not None and not WORD.fullmatch(w) for w in (args.id, args.name)):
+        print("agent-inbox: --pane %N; --id and --name take letters, digits, ., _ and - only", file=sys.stderr)
+        return 1
+    if (args.id is None) != (args.name is None):
+        print("agent-inbox: --id and --name go together", file=sys.stderr)
+        return 1
+    try:
+        prompt = sys.stdin.read() if args.file == "-" else open(args.file).read()
+    except OSError as e:
+        print(f"agent-inbox: {args.file}: {e.strerror}", file=sys.stderr)
+        return 1
+
+    now = time.time()
+    queue_request({"kind": "inject", "to": args.to, "pane": args.pane, "prompt": prompt,
+                   "id": args.id, "name": args.name, "from": local_alias(),
+                   "created": now, "expires": now + REQUEST_TTL})
+    print(f"queued for {args.to} (picked up within ~10 s while the laptop is connected)")
+    return 0
+
+
+# Run on <server> (python3 - <laptop>, this on stdin): claim the requests waiting for the
+# laptop, each renamed to .taken first (a second pull finds it gone), and print them as JSON;
+# UNSAFE when the queue isn't the user's alone. A .taken left an hour by a pull that died, goes.
+CLAIM = r"""
+import json, os, stat, sys, time
+me, d = sys.argv[1], os.path.expanduser("~/.cache/agent-sessions/requests")
+try:
+    st = os.stat(d)
+except FileNotFoundError:
+    print("[]"); raise SystemExit
+if st.st_uid != os.getuid() or st.st_mode & 0o022:
+    print("UNSAFE"); raise SystemExit
+out = []
+for n in sorted(os.listdir(d)):
+    f = os.path.join(d, n)
+    if n.endswith(".taken") and time.time() - os.lstat(f).st_mtime > 3600:
+        os.unlink(f); continue
+    if n.startswith(".") or not n.endswith(".json") or not stat.S_ISREG(os.lstat(f).st_mode):
+        continue
+    try: r = json.load(open(f))
+    except (OSError, ValueError): continue
+    if not isinstance(r, dict) or r.get("to") != me: continue
+    try: os.rename(f, f[:-5] + ".taken")
+    except OSError: continue
+    out.append({"file": n[:-5] + ".taken", "request": r})
+print(json.dumps(out))
+"""
+# Run on <server> (python3 -c, the held requests as JSON on stdin): put them back into the queue
+# under their own names, marked held, so the next check retries them.
+RELEASE = r"""
+import json, os, sys
+d = os.path.expanduser("~/.cache/agent-sessions/requests")
+for c in json.loads(sys.stdin.read()):
+    stem = c["file"][:-len(".taken")]
+    tmp = os.path.join(d, "." + stem + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(dict(c["request"], held="composer"), f)
+    os.replace(tmp, os.path.join(d, stem + ".json"))
+    try: os.unlink(os.path.join(d, c["file"]))
+    except OSError: pass
+"""
+TAKEN = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9._-]*\.taken")   # a claimed file's name, to rm there
+
+
+def on_server(server, command, stdin=""):
+    """Run a command on <server> through tmux-remote: (exit code, stdout)."""
+    p = subprocess.run(["tmux-remote", "--timeout", "10", "exec", server, command],
+                       input=stdin, capture_output=True, text=True)
+    return p.returncode, p.stdout
+
+
+def report_error(server, swarm_id, name, reason):
+    """The worker's error file in the asking swarm's folder on <server>: its swarm-wait exits 1
+    with it. Without a swarm, only the event log keeps it."""
+    if swarm_id is not None:
+        deliver(server, swarm_id, f"error-{name}.md", f"agent-inbox: {reason}\n")
+
+
+def edit_pending(change):
+    """Apply change(list) -> list to the pending pastes, under their lock (a pull adds while the
+    watch removes)."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(PENDING_LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            items = json.loads(PENDING.read_text())
+        except (OSError, ValueError):
+            items = []
+        new = change(items if isinstance(items, list) else [])
+        tmp = f"{PENDING}.tmp.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(new, f)
+        os.replace(tmp, PENDING)
+
+
+def check_request(r):
+    """None if the request can be acted on, else what fails."""
+    kind = r.get("kind")
+    if kind not in ("inject", "spawn", "close"):
+        return f"kind {json.dumps(kind)}"
+    if not isinstance(r.get("expires"), (int, float)):
+        return "no expiry"
+    if kind == "inject":
+        if not isinstance(r.get("pane"), str) or not PANE.fullmatch(r["pane"]):
+            return f"pane {json.dumps(r.get('pane'))}"
+        if not isinstance(r.get("prompt"), str):
+            return "no prompt"
+        return None
+    if not (isinstance(r.get("id"), str) and WORD.fullmatch(r["id"])):
+        return f"id {json.dumps(r.get('id'))}"
+    if kind == "spawn":
+        if not (isinstance(r.get("name"), str) and WORD.fullmatch(r["name"])):
+            return f"name {json.dumps(r.get('name'))}"
+        if r.get("runtime") not in RUNTIMES:
+            return f"runtime {json.dumps(r.get('runtime'))}"
+        if not isinstance(r.get("prompt"), str):
+            return "no prompt"
+        if r.get("agent") is not None and not (isinstance(r["agent"], str) and WORD.fullmatch(r["agent"])):
+            return f"agent {json.dumps(r.get('agent'))}"
+        if r.get("cwd") is not None and not isinstance(r["cwd"], str):
+            return f"cwd {json.dumps(r.get('cwd'))}"
+        return None
+    if r.get("name") is not None and not (isinstance(r["name"], str) and WORD.fullmatch(r["name"])):
+        return f"name {json.dumps(r.get('name'))}"
+    return None
+
+
+def ready_swarm(server, swarm_id, name, pane):
+    """The laptop's side of the asking swarm, for the answer: who asked (.asker: swarm-respond
+    copies the answer there), the worker's pane (panes.txt, for the pane watch), a fresh round
+    (swarm-send's reset: the last round's files gone, a turn-start stamp)."""
+    d = swarm_dir(swarm_id)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / ".asker").write_text(server + "\n")
+    panes = d / "panes.txt"
+    lines = [line for line in (panes.read_text().splitlines() if panes.exists() else []) if not line.startswith(f"{name}:")]
+    panes.write_text("\n".join(lines + [f"{name}:local:{pane}"]) + "\n")
+    for old in (f"response-{name}.md", f"error-{name}.md", f".signaled-{name}", f".turnend-{name}", f".handed-{name}"):
+        (d / old).unlink(missing_ok=True)
+    (d / f".turnstart-{name}").write_text(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()) + "\n")
+
+
+HELD = "held"   # paste()'s answer when the pane's composer holds text: try again at the next check
+
+
+def paste(pane, prompt):
+    """agent-inject the prompt into a pane here, never into a half-typed message: None, HELD
+    (its composer holds text), or why it failed."""
+    with tempfile.NamedTemporaryFile("w", prefix="agent-inbox-", suffix=".md", delete=False) as f:
+        f.write(prompt)
+    try:
+        p = subprocess.run(["agent-inject", pane, f.name, "--if-composer-empty"], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL)
+    finally:
+        os.unlink(f.name)
+    if p.returncode == 0:
+        return None
+    if p.returncode == 3:
+        return f"the laptop's pane {pane} didn't take the prompt (not submitted after two Enters)"
+    if p.returncode == 4:
+        return f"the laptop's pane {pane} shows a dialog: nothing was pasted"
+    if p.returncode == 5:
+        return HELD
+    why = (p.stderr.strip().splitlines() or [f"agent-inject exit {p.returncode}"])[-1]
+    return f"the laptop couldn't paste into {pane}: {why}"
+
+
+def report(server, swarm_id, rid, **fields):
+    """The laptop's report on a spawn or a close, in the asking swarm's folder on <server>
+    (.report-<request>.json), where the devserver's agent-inbox waits for it."""
+    deliver(server, swarm_id, f".report-{rid}.json", json.dumps(fields))
+
+
+def handle(server, r, rid):
+    """Act on one claimed request, or report why not. Returns what happened, for the log."""
+    kind = r.get("kind")
+    failed = check_request(r)
+    expired = not failed and time.time() > r["expires"]
+    if kind in ("spawn", "close") and (failed or expired):
+        if isinstance(r.get("id"), str) and WORD.fullmatch(r["id"]):
+            report(server, r["id"], rid, rc=1, error=f"refused a request that fails the checks ({failed})" if failed
+                   else f"expired: the laptop didn't pick it up within {REQUEST_TTL // 60} min")
+        return ("refused", failed) if failed else ("expired", None)
+    if kind == "spawn":
+        return spawn_here(server, r, rid)
+    if kind == "close":
+        return close_here(server, r, rid)
+    ids = (r.get("id"), r.get("name"))
+    swarm_id, name = ids if all(isinstance(v, str) and WORD.fullmatch(v) for v in ids) else (None, None)
+    if failed:
+        report_error(server, swarm_id, name, f"refused a request that fails the checks ({failed})")
+        return "refused", failed
+    if expired:
+        report_error(server, swarm_id, name,
+                     f"expired: the laptop's pane {r['pane']} had text in its composer (someone typing) until the request "
+                     f"expired ({REQUEST_TTL // 60} min): nothing pasted" if r.get("held") == "composer" else
+                     f"expired: the laptop didn't pick it up within {REQUEST_TTL // 60} min (asleep, or its tab closed)")
+        return "expired", None
+    if swarm_id is not None:
+        ready_swarm(server, swarm_id, name, r["pane"])
+    why = paste(r["pane"], r["prompt"])
+    if why == HELD:
+        return "held", None
+    if why:
+        report_error(server, swarm_id, name, why)
+        return "failed", why
+    if swarm_id is not None:
+        item = {"id": swarm_id, "name": name, "pane": r["pane"], "asker": server, "since": time.time()}
+        edit_pending(lambda items: items + [item])
+    return "pasted", None
+
+
+def spawn_here(server, r, rid):
+    """A spawn, on the laptop: its own swarm-spawn, in its main session, in the same swarm; the
+    pane, or the reason, reported back."""
+    swarm_id, name = r["id"], r["name"]
+    cwd = r.get("cwd")
+    if cwd is not None:
+        home, real = os.path.realpath(Path.home()), os.path.realpath(os.path.expanduser(cwd))
+        if not ((real == home or real.startswith(home + os.sep)) and os.path.isdir(real)):
+            why = f"the laptop has no {cwd}: give a folder under its home, or none"
+            report(server, swarm_id, rid, rc=1, error=why)
+            return "refused", why
+    d = swarm_dir(swarm_id)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / ".asker").write_text(server + "\n")
+    argv = ["swarm-spawn", "--id", swarm_id, "--name", name, "--main-session", "--runtime", r["runtime"]]
+    argv += ["--quiet"] * bool(r.get("quiet")) + ["--yolo"] * bool(r.get("yolo")) + ["--wait-boot"] * bool(r.get("wait_boot"))
+    argv += (["--cwd", cwd] if cwd else []) + (["--agent", r["agent"]] if r.get("agent") else [])
+    with tempfile.NamedTemporaryFile("w", prefix="agent-inbox-", suffix=".md", delete=False) as f:
+        f.write(r["prompt"])
+    try:
+        p = subprocess.run(argv + ["--prompt-file", f.name], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=WORK_TIMEOUT)
+        out, err, rc = p.stdout, p.stderr, p.returncode
+    except subprocess.TimeoutExpired:
+        out, err, rc = "", "swarm-spawn took too long", 1
+    finally:
+        os.unlink(f.name)
+    pane = next((line for line in reversed(out.splitlines()) if PANE.fullmatch(line.strip())), "").strip()
+    if rc != 0 or not pane:
+        why = (err.strip().splitlines() or [f"swarm-spawn exit {rc}"])[-1]
+        report(server, swarm_id, rid, rc=1, error=f"the laptop couldn't start the worker: {why}")
+        return "failed", why
+    item = {"id": swarm_id, "name": name, "pane": pane, "asker": server, "since": time.time()}
+    edit_pending(lambda items: items + [item])
+    report(server, swarm_id, rid, rc=0, pane=pane)
+    return "spawned", None
+
+
+def close_here(server, r, rid):
+    """A close, on the laptop: its own swarm-close for the swarm (a worker, or all), its
+    workers no longer watched; its output and exit code reported back."""
+    swarm_id, name = r["id"], r.get("name")
+    argv = ["swarm-close", "--id", swarm_id] + (["--name", name] if name else [])
+    argv += ["--kill"] * bool(r.get("kill")) + ["--cleanup"] * bool(r.get("cleanup"))
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=WORK_TIMEOUT)
+        out, err, rc = p.stdout, p.stderr, p.returncode
+    except subprocess.TimeoutExpired:
+        out, err, rc = "", "swarm-close took too long", 1
+    edit_pending(lambda items: [i for i in items if not (isinstance(i, dict) and i.get("id") == swarm_id
+                                                         and (name is None or i.get("name") == name))])
+    report(server, swarm_id, rid, rc=rc, output=out, **({"error": err.strip()} if rc and err.strip() else {}))
+    return ("closed" if rc == 0 else "failed"), None
+
+
+def pull(args):
+    me = laptop_alias()
+    if me is None or me != local_alias():
+        print("agent-inbox: pull runs on the laptop (servers.toml's laptop entry)", file=sys.stderr)
+        return 2
+    flush(args.server)   # what didn't get there before goes first
+    rc, out = on_server(args.server, f"python3 - {shlex.quote(me)}", CLAIM)
+    if rc != 0:
+        print(f"agent-inbox: {args.server} didn't answer (tmux-remote exit {rc})", file=sys.stderr)
+        return 1
+    if out.strip() == "UNSAFE":
+        print(f"agent-inbox: {args.server}'s queue (~/.cache/agent-sessions/requests) is one others can write to: "
+              "nothing taken", file=sys.stderr)
+        return 1
+    claimed = json.loads(out)
+
+    held = []
+    for c in claimed:
+        r = c["request"] if isinstance(c.get("request"), dict) else {}
+        what, detail = handle(args.server, r, str(c.get("file", ""))[:-len(".taken")])
+        append_event(src="inbox", server=args.server, pane=r.get("pane"), id=r.get("id"), name=r.get("name"),
+                     to=what, **({"detail": detail} if detail else {}))
+        if what == "held" and TAKEN.fullmatch(str(c.get("file"))):
+            held.append(c)
+
+    if held:
+        on_server(args.server, f"python3 -c {shlex.quote(RELEASE)}", json.dumps(held))
+    taken = [c["file"] for c in claimed if TAKEN.fullmatch(str(c.get("file")))]   # held ones: already moved back
+    if taken:
+        on_server(args.server, "cd ~/.cache/agent-sessions/requests && rm -f -- " + " ".join(map(shlex.quote, taken)))
+    return 0
+
+
+def put_file(server, swarm_id, name, text):
+    """Write <name> in the swarm's folder on <server> (swarm_dir there: its home, its legacy
+    folder), atomically (temp + rename there): a poller there may be reading. True when it got
+    there."""
+    tmp, final = shlex.quote(f".{name}.tmp"), shlex.quote(name)
+    rc, _ = on_server(server, f'{swarm_dir_sh(swarm_id)}; mkdir -p "$d" && cat > "$d"/{tmp} && mv -f "$d"/{tmp} "$d"/{final}',
+                      text)
+    return rc == 0
+
+
+def edit_outbox(change):
+    """Apply change(list) -> list to the outbox, under its lock."""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    with open(OUTBOX_LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            items = json.loads(OUTBOX.read_text())
+        except (OSError, ValueError):
+            items = []
+        new = change(items if isinstance(items, list) else [])
+        tmp = f"{OUTBOX}.tmp.{os.getpid()}"
+        with open(tmp, "w") as f:
+            json.dump(new, f)
+        os.replace(tmp, OUTBOX)
+        return new
+
+
+def deliver(server, swarm_id, name, text):
+    """put_file, in order: a copy waits in the outbox when it can't get there now, or when an
+    earlier one for that server still waits (a round file before its answer). True: there now."""
+    entry = {"server": server, "id": swarm_id, "name": name, "text": text, "since": time.time()}
+    sent = []
+
+    def send_or_queue(items):
+        if not any(i.get("server") == server for i in items) and put_file(server, swarm_id, name, text):
+            sent.append(True)
+            return items
+        return items + [entry]
+    edit_outbox(send_or_queue)
+    return bool(sent)
+
+
+def outbox_id(item):
+    """An outbox copy's swarm: its id; one queued before 2026-11-18 named the folder instead."""
+    return item.get("id") or Path(item.get("folder", "")).name
+
+
+def flush(server):
+    """Send what waits in the outbox for <server>, in order, up to the first copy that still
+    can't get there; drop copies a day old."""
+    def send(items):
+        keep, blocked = [], False
+        for i in items:
+            if not isinstance(i, dict) or time.time() - i.get("since", 0) > OUTBOX_MAX_AGE:
+                continue
+            if i.get("server") != server or blocked:
+                keep.append(i)
+            elif not put_file(server, outbox_id(i), i["name"], i["text"]):
+                blocked = True
+                keep.append(i)
+        return keep
+    edit_outbox(send)
+
+
+def answer(args):
+    if not all(WORD.fullmatch(w) for w in (args.id, args.name)):
+        print("agent-inbox: --id and --name take letters, digits, ., _ and - only", file=sys.stderr)
+        return 1
+    d = swarm_dir(args.id)
+    try:
+        asker = (d / ".asker").read_text().strip()
+        text = (d / f"response-{args.name}.md").read_text()
+    except OSError as e:
+        print(f"agent-inbox: {e.filename}: {e.strerror}", file=sys.stderr)
+        return 1
+    try:
+        handed = (d / f".handed-{args.name}").read_text().strip()
+    except OSError:
+        handed = ""
+    # The handed name too, never one of the swarm's own bookkeeping files (swarm-wait's rule);
+    # the response last: its arrival is what swarm-wait there waits for.
+    names = [handed] if WORD.fullmatch(handed) and not handed.startswith(".") and handed not in (
+        f"response-{args.name}.md", "panes.txt", "meta.txt") else []
+    delivered = [deliver(asker, args.id, name, text) for name in names + [f"response-{args.name}.md"]]
+    if not all(delivered):
+        print(f"agent-inbox: couldn't reach {asker} now: the answer goes out at the laptop's next check of it",
+              file=sys.stderr)
+    return 0
+
+
+def pane_working(pane):
+    """The pane reads working, the one status (agent-detect --status): a turn that ended on its
+    background agents, or a session that resumed by itself after a turn end (swarm-wait's rule)."""
+    p = subprocess.run(["agent-detect", "--pane", pane, "--status"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return p.stdout.strip() == "working"
+
+
+def follow(item):
+    """One pending paste: None while its session works, else what happened."""
+    d, name = swarm_dir(item["id"]), item["name"]
+
+    def answered():
+        return (d / f"response-{name}.md").exists()
+
+    if answered():
+        return "answered"
+    if time.time() - item.get("since", 0) > PENDING_MAX_AGE:
+        return "stale"
+    p = subprocess.run(["swarm-wait-boot", "--id", item["id"], "--name", name, "--timeout", "0"],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if p.returncode == 0 and pane_working(item["pane"]):
+        return None
+    if p.returncode == 0:
+        time.sleep(2)   # swarm-wait's grace: an answer written just as the turn ended
+        if answered():
+            return "answered"
+        deliver(item["asker"], item["id"], f".turnend-{name}", "")
+        return "turn ended"
+    if p.returncode == 1:
+        why = (p.stderr.strip().splitlines() or ["swarm-wait-boot exit 1"])[-1]
+        report_error(item["asker"], item["id"], name, f"the laptop's worker in {item['pane']} is gone: {why}")
+        return "gone"
+    return None
+
+
+def watch(args):
+    def check(items):
+        keep = []
+        for item in items:
+            if not (isinstance(item, dict) and all(WORD.fullmatch(str(item.get(k, ""))) for k in ("id", "name", "asker"))):
+                continue   # malformed: dropped
+            what = follow(item)
+            if what is None:
+                keep.append(item)
+            else:
+                append_event(src="inbox", server=item["asker"], pane=item.get("pane"), id=item["id"], name=item["name"], to=what)
+        return keep
+    edit_pending(check)
+    return 0
+
+
+def spawn(args):
+    if args.to != laptop_alias():
+        print(f"agent-inbox: {args.to} isn't the laptop (servers.toml's laptop entry)", file=sys.stderr)
+        return 2
+    if not all(WORD.fullmatch(w) for w in (args.id, args.name)) or (args.agent and not WORD.fullmatch(args.agent)):
+        print("agent-inbox: --id, --name and --agent take letters, digits, ., _ and - only", file=sys.stderr)
+        return 1
+    try:
+        prompt = sys.stdin.read() if args.file == "-" else open(args.file).read()
+    except OSError as e:
+        print(f"agent-inbox: {args.file}: {e.strerror}", file=sys.stderr)
+        return 1
+
+    now, wait = time.time(), float(os.environ.get("AGENT_INBOX_SPAWN_WAIT") or 90)
+    rid = queue_request({"kind": "spawn", "to": args.to, "id": args.id, "name": args.name, "prompt": prompt,
+                         "runtime": args.runtime, "quiet": args.quiet, "yolo": args.yolo, "wait_boot": args.wait_boot,
+                         "cwd": args.cwd, "agent": args.agent, "from": local_alias(),
+                         "created": now, "expires": now + REQUEST_TTL})
+    report = wait_report(args.id, rid, wait)
+    if report is None:
+        print(f"agent-inbox: the laptop didn't pick it up within {wait:g} s (asleep, or its tab closed): taken back",
+              file=sys.stderr)
+        return 1
+    if report.get("rc") != 0:
+        print(f"agent-inbox: {report.get('error', 'the laptop failed')}", file=sys.stderr)
+        return 1
+    print(report["pane"])
+    return 0
+
+
+def close(args):
+    if args.to != laptop_alias():
+        print(f"agent-inbox: {args.to} isn't the laptop (servers.toml's laptop entry)", file=sys.stderr)
+        return 2
+    if not WORD.fullmatch(args.id) or (args.name and not WORD.fullmatch(args.name)):
+        print("agent-inbox: --id and --name take letters, digits, ., _ and - only", file=sys.stderr)
+        return 1
+
+    now, wait = time.time(), float(os.environ.get("AGENT_INBOX_CLOSE_WAIT") or 30)
+    rid = queue_request({"kind": "close", "to": args.to, "id": args.id, "name": args.name, "kill": args.kill,
+                         "cleanup": args.cleanup, "from": local_alias(), "created": now, "expires": now + REQUEST_TTL})
+    report = wait_report(args.id, rid, wait)
+    if report is None:
+        print(f"agent-inbox: the laptop's workers weren't closed: not picked up within {wait:g} s "
+              "(asleep, or its tab closed)", file=sys.stderr)
+        return 1
+    sys.stdout.write(report.get("output", ""))
+    if report.get("error"):
+        print(f"agent-inbox: {report['error']}", file=sys.stderr)
+    return 0 if report.get("rc") == 0 else 1
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.split("\n\n", 1)[1].rstrip())
+        return 0 if argv else 1
+    parser = argparse.ArgumentParser(prog="agent-inbox", add_help=False)
+    sub = parser.add_subparsers(dest="command", required=True)
+    s = sub.add_parser("send", add_help=False)
+    s.add_argument("--to", required=True)
+    s.add_argument("--pane", required=True)
+    s.add_argument("--id")
+    s.add_argument("--name")
+    s.add_argument("file")
+    sp = sub.add_parser("spawn", add_help=False)
+    sp.add_argument("--to", required=True)
+    sp.add_argument("--id", required=True)
+    sp.add_argument("--name", required=True)
+    sp.add_argument("--runtime", choices=RUNTIMES, default="claude")
+    sp.add_argument("--quiet", action="store_true")
+    sp.add_argument("--yolo", action="store_true")
+    sp.add_argument("--wait-boot", action="store_true")
+    sp.add_argument("--cwd")
+    sp.add_argument("--agent")
+    sp.add_argument("file")
+    cl = sub.add_parser("close", add_help=False)
+    cl.add_argument("--to", required=True)
+    cl.add_argument("--id", required=True)
+    cl.add_argument("--name")
+    cl.add_argument("--kill", action="store_true")
+    cl.add_argument("--cleanup", action="store_true")
+    pl = sub.add_parser("pull", add_help=False)
+    pl.add_argument("server")
+    an = sub.add_parser("answer", add_help=False)
+    an.add_argument("--id", required=True)
+    an.add_argument("--name", required=True)
+    sub.add_parser("watch", add_help=False)
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit:
+        return 1
+    return {"send": send, "spawn": spawn, "close": close, "pull": pull, "answer": answer,
+            "watch": watch}[args.command](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

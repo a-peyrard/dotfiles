@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # swarm-wait — Block until a sub-session signals completion
 #
 # Usage: swarm-wait --id <swarm-id> --name <name> [--timeout <seconds>]
@@ -10,7 +10,10 @@
 #   0 = response ready (response file exists)
 #   1 = error (sub crashed, error file exists)
 #   2 = timeout exhausted
+#   3 = the sub-session ended its turn without writing a response
+#   4 = the sub-session never started its turn after the send (its prompt unsent?)
 
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
 set -euo pipefail
 
 if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
@@ -23,12 +26,47 @@ Uses tmux wait-for (zero polling, instant unblock).
 Options:
   --id <string>       Swarm identifier
   --name <string>     Sub-session name to wait for
-  --timeout <seconds> Max wait per attempt (default: 120, retries automatically)
+  --timeout <seconds> Max wait per attempt (default: 120, retries automatically);
+                      0 looks once
 
 Exit codes:
   0 = response ready (response file exists)
-  1 = error (sub crashed, error file exists)
+  1 = error (sub crashed, or a codex stopped at a boot dialog: error file exists)
   2 = timeout exhausted
+  3 = sub-session ended its turn without writing a response (fail-fast)
+  4 = sub-session shows no turn since the send (its prompt left unsent in its
+      composer?): swarm-nudge --id <id> --name <name> presses Enter on it
+
+A response file older than the round's stamp (.turnstart-<name>: swarm-spawn,
+swarm-send, swarm-resume) is a past round's, back in its place: it doesn't count,
+here or on another host.
+
+The turn end is swarm-hook-stop's marker (claude's and codex's hooks), or the
+worker pane's agent-state (swarm-wait-boot --timeout 0): muse's hooks can't write
+the marker. Not while the
+worker's pane reads working (agent-detect --status, read on its host): claude
+waiting for its background agents, or resumed by itself after a turn end.
+
+A worker on another host (panes.txt name:<alias>:pane) is polled every 3 s; its
+answer comes back here as response-<name>.md, and under the name of the file it
+handed to swarm-respond (e.g. round-1-<persona>.md), as if it ran here. A worker
+on the laptop, which nothing reaches, is waited for here: the laptop copies its
+answer, error file and turn-end marker into this folder (agent-inbox).
+
+A late answer wakes you: after exit 4, 3 or 2 (not with --timeout 0), run from an
+agent's pane ($TMUX_PANE), swarm-wait leaves a watcher (its pid in
+.latewatch-<name>). When the answer comes later (the worker asked the user first),
+it brings it here and puts one notice in that pane naming the file (agent-inject:
+not into a dialog, nor while someone types there). It leaves without one when a
+swarm-wait takes the answer, on a new round, when the swarm is closed or the pane
+goes, or after SWARM_LATE_HOURS (12). It looks every SWARM_LATE_POLL s (5; 30 for
+another host). --late-watch --pane <pane> is that watcher (internal).
+
+No turn since the send: a worker whose pane isn't working and shows no turn
+begun since the round's stamp (swarm-wait-boot --started: nothing since, or only
+a session start) at every look for SWARM_WAIT_START_GRACE s (120) exits 4. A
+busy worker (it takes the prompt when its turn ends) or one asking the user is
+waited for; one without a stamp, or on the laptop, can't be told.
 HELP
     exit 0
 fi
@@ -36,12 +74,16 @@ fi
 id=""
 name=""
 total_timeout=120
+late_watch=false
+asker_pane=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --id) id="$2"; shift 2 ;;
         --name) name="$2"; shift 2 ;;
         --timeout) total_timeout="$2"; shift 2 ;;
+        --late-watch) late_watch=true; shift ;;
+        --pane) asker_pane="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
@@ -51,34 +93,259 @@ if [ -z "$id" ] || [ -z "$name" ]; then
     exit 1
 fi
 
-swarm_dir="/tmp/swarm/${id}"
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # agent_servers, agent_pane_engine, swarm_dir, swarm_panes
+swarm_dir="$(swarm_dir "$id")"
 channel="swarm-${id}-${name}-done"
 response_file="${swarm_dir}/response-${name}.md"
 error_file="${swarm_dir}/error-${name}.md"
+turnend_file="${swarm_dir}/.turnend-${name}"
+turnstart_file="${swarm_dir}/.turnstart-${name}"
+panes_file="${swarm_dir}/panes.txt"
+
+# Determine where this worker lives (local vs a remote alias).
+server="local"
+if [ -f "$panes_file" ]; then
+    pane_line=$(swarm_panes "$panes_file" | grep "^${name}:" | head -1)
+    IFS=: read -r _pn srv _pane <<< "$pane_line"
+    [ -n "$srv" ] && server="$srv"
+fi
+# A worker on the laptop: nothing reaches it from here. The laptop copies its answer, its error
+# file and its turn-end marker into this folder (agent-inbox), so wait here, without reading
+# the pane's state (the pane is on the laptop).
+on_laptop=false
+if [ "$server" != "local" ] && [ "$server" = "$(agent_servers --laptop)" ]; then
+    server="local" on_laptop=true
+fi
+
+# rd: shell code that sets d to the worker's host's folder of the swarm, there (swarm_dir_sh)
+rd="$(swarm_dir_sh "$id");"
+# answered_sh: shell code, after $rd, true when the worker's host has this round's answer: a
+# response file not older than the round's stamp (response_ready's rule)
+answered_sh="[ -f \"\$d/response-${name}.md\" ] && [ ! \"\$d/response-${name}.md\" -ot \"\$d/.turnstart-${name}\" ]"
+
+# worker_working — the worker's pane (here) reads working, the one status (agent-detect --status):
+# its turn ended on its background agents, or it resumed by itself after a turn end (whose marker
+# stays). Not for a laptop worker: its pane is there.
+worker_pane=""
+$on_laptop || worker_pane="${_pane:-}"
+worker_working() {
+    [ -n "$worker_pane" ] && [ "$(agent-detect --pane "$worker_pane" --status 2>/dev/null)" = working ]
+}
+
+# response_ready — the answer is here and final: swarm-respond signaled it (.signaled-<name>), or
+# the worker works no more (a file written without swarm-respond). Its prompt names the response
+# file, so a worker may write it in stages while it works (a swarm master, 2026-11-20: three
+# answers came back 4-5 min early, partial). A laptop worker's answer comes through its inbox,
+# whole. A file older than the round's stamp (.turnstart-<name>, written after the new round
+# moved the last answer aside) is a past round's, back in its place: not this round's answer (a
+# lead, 2026-12-08: exit 0 with the previous round's, from a worker that never started the turn).
+response_ready() {
+    [ -f "$response_file" ] || return 1
+    [ ! "$response_file" -ot "$turnstart_file" ] || return 1
+    $on_laptop || [ -f "${swarm_dir}/.signaled-${name}" ] || ! worker_working
+}
+
+# not_started — the worker shows no turn since the send: no state of its pane after the round's
+# stamp but a session start (swarm-wait-boot --started exits 2; 1, no stamp or no pane, can't
+# tell), and it isn't working (a busy worker takes the prompt when its turn ends). Not for a
+# laptop worker: its pane is there.
+not_started() {
+    [ -n "$worker_pane" ] || return 1
+    local rc=0
+    swarm-wait-boot --id "$id" --name "$name" --started --timeout 0 >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 2 ] && ! worker_working
+}
+
+# start_overdue <check...> — runs the check (true: at this look the worker shows no turn since the
+# send); true once it has shown none at every look for SWARM_WAIT_START_GRACE s (a lead,
+# 2026-12-08: it waited 1h50 for a worker whose prompt was never submitted). 120 s: a spawned
+# worker's boot under load, a muse or codex that swarm-name names before its prompt goes, and
+# swarm-send's hold (90 s) when it runs beside the wait.
+start_grace="${SWARM_WAIT_START_GRACE:-120}"
+quiet_since=""
+start_overdue() {
+    if ! "$@"; then quiet_since=""; return 1; fi
+    # in microseconds: $SECONDS counts whole seconds, so a 3 s grace could end after 2.1 s
+    [ -n "$quiet_since" ] || quiet_since=${EPOCHREALTIME/[.,]/}
+    [ $(( ${EPOCHREALTIME/[.,]/} - quiet_since )) -ge $(( start_grace * 1000000 )) ]
+}
+
+# never_started <where> — give up on a worker that never started its turn: exit 4, naming the fix
+never_started() {
+    echo "Session '${name}'$1 shows no turn since the send (${start_grace}s, not working): its prompt may sit unsent in its composer; swarm-nudge --id ${id} --name ${name} presses Enter on it (else re-sends the instruction), then swarm-wait again" >&2
+    exit 4
+}
+
+# fetch_response — bring a remote worker's answer here: response-<name>.md, and the same text
+# under the name of the file the worker handed to swarm-respond (.handed-<name>, written
+# before the response), as if the worker ran here: debate-round waits for
+# round-<N>-<persona>.md. Never under the swarm's own bookkeeping names. Each write is
+# atomic (a poller here may be reading); a failed copy fails, to be retried.
+fetch_response() {
+    local tmp handed
+    tmp=$(mktemp "${swarm_dir}/.fetch-${name}.XXXXXX")
+    if ! tmux-remote exec "$server" "$rd cat \"\$d/response-${name}.md\"" > "$tmp"; then
+        rm -f "$tmp"; return 1
+    fi
+    handed=$(tmux-remote exec "$server" "$rd cat \"\$d/.handed-${name}\" 2>/dev/null" 2>/dev/null) || handed=""
+    case "$handed" in
+        ""|"response-${name}.md"|panes.txt|meta.txt|.*|*/*) ;;
+        *) cp -- "$tmp" "${tmp}.h" && mv -f -- "${tmp}.h" "${swarm_dir}/${handed}" ;;
+    esac
+    mv -f -- "$tmp" "$response_file"
+}
+
+# late_watch — the watcher a swarm-wait that gave up leaves (start_late_watch): it waits for
+# the answer that comes later and wakes the session that asked, with one notice in its pane.
+late_watch() {
+    local pidf="${swarm_dir}/.latewatch-${name}" notice="${swarm_dir}/.late-notice-${name}"
+    local round engine poll have=false rc deadline=$((SECONDS + ${SWARM_LATE_HOURS:-12} * 3600))
+    echo $$ > "$pidf"
+    # the paths go in now: pidf and notice are this function's, gone when the trap runs
+    trap "if [ \"\$(cat '$pidf' 2>/dev/null)\" = $$ ]; then rm -f '$pidf'; fi; rm -f '$notice'" EXIT
+    round=$(cat "${swarm_dir}/.turnstart-${name}" 2>/dev/null || true)
+    poll="${SWARM_LATE_POLL:-5}"; [ "$server" = local ] || poll="${SWARM_LATE_POLL:-30}"
+    printf '[swarm] %s answered after your swarm-wait stopped (swarm %s): read %s\n' "$name" "$id" "$response_file" > "$notice"
+    while [ $SECONDS -lt $deadline ]; do
+        [ -d "$swarm_dir" ] || return 0                                          # closed and cleaned
+        [ "$(cat "${swarm_dir}/.turnstart-${name}" 2>/dev/null || true)" = "$round" ] || return 0   # a new round
+        [ -e "${swarm_dir}/.received-${name}" ] && return 0                      # a swarm-wait took it
+        engine=$(agent_pane_engine "$asker_pane")
+        [ -n "$engine" ] && [ "$engine" != unknown ] || return 0                 # the asker is gone
+        if ! $have; then
+            if [ "$server" = local ]; then
+                response_ready && have=true
+            elif tmux-remote exec "$server" "$rd $answered_sh" 2>/dev/null && fetch_response; then
+                have=true
+            fi
+            # a swarm-wait running again takes it within its next look (.received-<name>)
+            if $have; then sleep 3; continue; fi
+        else
+            rc=0; agent-inject "$asker_pane" "$notice" --if-composer-empty >/dev/null 2>&1 || rc=$?
+            case "$rc" in
+                0|3) return 0 ;;   # pasted (3: not seen working after: a pane that writes no state)
+                4|5) ;;            # a dialog, or someone typing there: at the next look
+                *) return 0 ;;     # the pane is gone
+            esac
+        fi
+        sleep "$poll"
+    done
+}
+
+if $late_watch; then
+    late_watch
+    exit 0
+fi
+
+# start_late_watch — after giving up (exit 3 or 2), leave a watcher for an answer that comes
+# later: not for a single look (--timeout 0: debate-round's polls), not outside tmux; one per
+# swarm and name. A pane that isn't an agent's (a shell: the notice would run as a command)
+# gets nothing: the watcher checks it at every look.
+start_late_watch() {
+    local p pidf="${swarm_dir}/.latewatch-${name}"
+    [ "$total_timeout" != 0 ] && [ -n "${TMUX_PANE:-}" ] || return 0
+    if p=$(cat "$pidf" 2>/dev/null) && kill -0 "$p" 2>/dev/null; then return 0; fi
+    # In a session of its own (the pane's teardown doesn't take it), through python: macOS has no
+    # setsid(1), and the watcher never started there (2026-11-12). A group leader can't setsid
+    # (EPERM): it forks first, as setsid(1) does
+    python3 -c 'import os, sys
+try:
+    os.setsid()
+except OSError:
+    if os.fork():
+        os._exit(0)
+    os.setsid()
+os.execvp(sys.argv[1], sys.argv[1:])' "${BASH_SOURCE[0]}" --late-watch --id "$id" --name "$name" --pane "$TMUX_PANE" \
+        </dev/null >/dev/null 2>&1 &
+}
+
+# On the way out: an answer taken is marked (a late watcher then leaves it alone); giving up
+# leaves a watcher (after exit 4 too: a nudged worker answers later).
+on_exit() {
+    local rc=$?
+    case "$rc" in
+        0) touch "${swarm_dir}/.received-${name}" 2>/dev/null || true ;;
+        2|3|4) start_late_watch || true ;;
+    esac
+    exit "$rc"
+}
+trap on_exit EXIT
 
 deadline=$((SECONDS + total_timeout))
-attempt_timeout=60
 
+# ---------------------------------------------------------------------------
+# Remote worker: tmux wait-for is a local primitive and can't cross servers.
+# Poll the remote swarm dir every 3s; on success, copy the answer back (fetch_response).
+# swarm-respond publishes response/error atomically (temp+mv), so test -f
+# never races a partial write.
+# ---------------------------------------------------------------------------
+if [ "$server" != "local" ]; then
+    first=true  # look at least once: --timeout 0 is one look (debate-round's polls)
+    while $first || [ $SECONDS -lt $deadline ]; do
+        first=false
+        # `|| sig=""`: tolerate a transient SSH failure without tripping set -e;
+        # the loop simply retries on the next tick.
+        sig=$(tmux-remote exec "$server" \
+            "$rd if $answered_sh; then echo RESPONSE; \
+             elif [ -f \"\$d/error-${name}.md\" ]; then echo ERROR; \
+             elif [ \"\$(agent-detect --pane '${_pane:-}' --status 2>/dev/null)\" = working ]; then :; \
+             elif [ -f \"\$d/.turnend-${name}\" ]; then echo TURNEND; \
+             elif swarm-wait-boot --id '$id' --name '$name' --timeout 0 >/dev/null 2>&1; then echo TURNEND; \
+             elif swarm-wait-boot --id '$id' --name '$name' --started --timeout 0 >/dev/null 2>&1; [ \$? -eq 2 ]; then echo QUIET; fi" 2>/dev/null) || sig=""
+        start_overdue [ "$sig" = QUIET ] && never_started " on ${server}"
+        case "$sig" in
+            RESPONSE)
+                fetch_response && exit 0 ;;
+            ERROR)
+                tmux-remote exec "$server" "$rd cat \"\$d/error-${name}.md\"" > "$error_file"
+                cat "$error_file" >&2
+                exit 1 ;;
+            TURNEND)
+                sleep 2  # grace for a response written just before the turn ended
+                if tmux-remote exec "$server" "$rd $answered_sh" 2>/dev/null; then
+                    fetch_response && exit 0
+                    continue  # it answered, the copy failed: try again
+                fi
+                echo "Session '${name}' on ${server} ended its turn without writing a response" >&2
+                exit 3 ;;
+        esac
+        if [ $SECONDS -lt $deadline ]; then sleep 3; fi
+    done
+    echo "Timeout waiting for ${name} on ${server} (${total_timeout}s)" >&2
+    exit 2
+fi
+
+# Loop polls the response/error files (robust to missed tmux signals) while still
+# waking instantly on swarm-respond via a short tmux wait-for. If the sub-session
+# ends its turn without responding, fail fast: the turn-end marker (swarm-hook-stop,
+# needs $SWARM_ID in the hook env), or its pane's agent-state (any runtime, muse too);
+# if it never starts its turn, once the grace has passed (start_overdue).
 while [ $SECONDS -lt $deadline ]; do
+    response_ready && exit 0
+    if [ -f "$error_file" ]; then
+        cat "$error_file" >&2
+        exit 1
+    fi
+    if { [ -f "$turnend_file" ] || { ! $on_laptop && swarm-wait-boot --id "$id" --name "$name" --timeout 0 >/dev/null 2>&1; }; } \
+        && ! worker_working; then
+        sleep 2   # grace for a response written just before the turn ended
+        response_ready && exit 0
+        echo "Session '${name}' ended its turn without writing a response (no swarm-respond)" >&2
+        exit 3
+    fi
+    start_overdue not_started && never_started ""
+
     remaining=$((deadline - SECONDS))
     [ $remaining -le 0 ] && break
-    [ $remaining -lt $attempt_timeout ] && attempt_timeout=$remaining
-
-    timeout "$attempt_timeout" tmux wait-for "$channel" 2>/dev/null && break
-    rc=$?
-
-    if [ $rc -ne 124 ]; then
-        break
-    fi
+    att=2
+    [ $remaining -lt $att ] && att=$remaining
+    timeout "$att" tmux wait-for "$channel" 2>/dev/null || true
 done
 
+response_ready && exit 0
 if [ -f "$error_file" ]; then
     cat "$error_file" >&2
     exit 1
-fi
-
-if [ -f "$response_file" ]; then
-    exit 0
 fi
 
 echo "Timeout waiting for ${name} (${total_timeout}s)" >&2

@@ -1,0 +1,6 @@
+#compdef agent-state
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--runtime[the harness that owns the session]:runtime:(claude muse codex)' \
+    '1:event:(session-start prompt-submit pre-tool-use post-tool-use stop notification interrupt session-end)'

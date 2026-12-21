@@ -1,0 +1,1235 @@
+#!/usr/bin/env bash
+# agent-notify-test — the notification pipeline (F11)
+# Covers: agent-notify agent-status-bar
+#
+# Usage: agent-notify-test              Run all scenarios
+#        agent-notify-test <name>...    Run those scenarios
+#        agent-notify-test --list       List available scenarios
+#
+# agent-notify turns an event into a category (finished, needs_input, reminder), asks one
+# pure policy (agent-hooks-lib's notify_policy: quiet? still true? watched? sent lately?)
+# and sends where the notification mode says, logging each decision to the transition log
+# (src notify). The status bar triggers needs_input for a dot that stays red (muse's
+# approvals have no hook). Sandbox HOME, a fake Slack send (agent-site-lib's), a private
+# tmux server.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-notify-test
+
+T=""
+SID="notify-test-$$"   # session ids whose agent-state cache (/tmp/agent-state-$USER/<id>) a scenario makes
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; rm -rf "/tmp/agent-state-$USER/$SID"*; }
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+    mkdir -p "$T/home/.cache/agent-sessions" "$T/fake"
+}
+
+# policy <category> <quiet> <still> <focused> <since_last> [muted] [snoozed] [others] — notify_policy's verdict
+policy() { bash -c '. "$0/agent-hooks-lib"; notify_policy "$@"' "$BIN_DIR" "$@"; }
+
+# ── the policy ──────────────────────────────────────────────────────────────
+
+scenario_the_policy_table() {
+    echo "Scenario: notify_policy, row by row: quiet, then resolved, then watched, then duplicate, else send"
+
+    # given / when / then: one row per check
+    check "finished, nothing against it: send"            '[ "$(policy finished 0 1 0 -1)" = send ]'
+    check "a quiet worker: skip quiet"                     '[ "$(policy finished 1 1 0 -1)" = "skip quiet" ]'
+    check "quiet wins over everything"                     '[ "$(policy needs_input 1 0 1 3)" = "skip quiet" ]'
+    check "no longer true: skip resolved"                  '[ "$(policy needs_input 0 0 0 -1)" = "skip resolved" ]'
+    check "watched: skip focused"                          '[ "$(policy finished 0 1 1 -1)" = "skip focused" ]'
+    check "resolved wins over watched"                     '[ "$(policy reminder 0 0 1 -1)" = "skip resolved" ]'
+    check "finished 3 s after the last: skip duplicate"    '[ "$(policy finished 0 1 0 3)" = "skip duplicate" ]'
+    check "finished 6 s after the last: send"              '[ "$(policy finished 0 1 0 6)" = send ]'
+    check "finished 5 s after the last: send (the gap ends there)" '[ "$(policy finished 0 1 0 5)" = send ]'
+    check "needs_input 60 s after the last: skip duplicate" '[ "$(policy needs_input 0 1 0 60)" = "skip duplicate" ]'
+    check "needs_input 121 s after the last: send"         '[ "$(policy needs_input 0 1 0 121)" = send ]'
+    check "reminder 300 s after the last: skip duplicate"  '[ "$(policy reminder 0 1 0 300)" = "skip duplicate" ]'
+    check "an unknown category: skip, and says so"         '[ "$(policy bogus 0 1 0 -1)" = "skip unknown category bogus" ]'
+    check "AGENT_NOTIFY_GAP_NEEDS_INPUT moves the window" \
+        '[ "$(AGENT_NOTIFY_GAP_NEEDS_INPUT=30 policy needs_input 0 1 0 60)" = send ]'
+    check "a muted pane (agent-notify quiet): finished skipped" '[ "$(policy finished 0 1 0 -1 1)" = "skip muted" ]'
+    check "a muted pane: a reminder skipped" '[ "$(policy reminder 0 1 0 -1 1)" = "skip muted" ]'
+    check "a muted pane: needs_input still sent" '[ "$(policy needs_input 0 1 0 -1 1)" = send ]'
+    check "a quiet worker stays skip quiet, muted or not" '[ "$(policy needs_input 1 1 0 -1 1)" = "skip quiet" ]'
+    check "a snoozed pane: finished skipped" '[ "$(policy finished 0 1 0 -1 0 1)" = "skip snoozed" ]'
+    check "a snoozed pane: needs_input skipped too" '[ "$(policy needs_input 0 1 0 -1 0 1)" = "skip snoozed" ]'
+    check "a snoozed pane: a reminder skipped" '[ "$(policy reminder 0 1 0 -1 1 1)" = "skip snoozed" ]'
+    check "a quiet worker stays skip quiet, snoozed or not" '[ "$(policy needs_input 1 1 0 -1 0 1)" = "skip quiet" ]'
+    check "an orchestrator's turn someone else started: finished skipped" '[ "$(policy finished 0 1 0 -1 0 0 1)" = "skip not his turn" ]'
+    check "an orchestrator's turn someone else started: a reminder skipped" '[ "$(policy reminder 0 1 0 -1 0 0 1)" = "skip not his turn" ]'
+    check "an orchestrator's turn someone else started: needs_input still sent" '[ "$(policy needs_input 0 1 0 -1 0 0 1)" = send ]'
+    check "his turn on an orchestrator's pane: sent as before" '[ "$(policy finished 0 1 0 -1 0 0 0)" = send ]'
+    check "muted wins over not his turn" '[ "$(policy finished 0 1 0 -1 1 0 1)" = "skip muted" ]'
+    check "snoozed wins over not his turn" '[ "$(policy finished 0 1 0 -1 0 1 1)" = "skip snoozed" ]'
+}
+
+# origin <prompt's first line> — turn_origin's verdict
+origin() { bash -c '. "$0/agent-hooks-lib"; turn_origin "$1"; echo "$TURN_ORIGIN"' "$BIN_DIR" "$1"; }
+
+scenario_the_turn_s_origin_from_its_prompt_s_first_line() {
+    echo "Scenario: turn_origin, row by row: who started a turn, from its prompt's first line (T1, the 2026-12-11 workflow study): claude's task notification, a swarm-tell post, a bracketed header naming its sender (swarm-send's sender line, a lead's own), else him (his nvim header, a pasted shell prompt)"
+
+    # given / when / then: one row per check
+    check "his prompt: him"                         '[ "$(origin "fix the test please")" = him ]'
+    check "claude's task notification: notification" '[ "$(origin "<task-notification>")" = notification ]'
+    check "a swarm-tell post: post"                 '[ "$(origin "📨 from lead-x (dev_a:%42):")" = post ]'
+    check "claude's own agent message: lead"        '[ "$(origin "<agent-message from=\"0a1b2c3d4e5f60718\">")" = lead ]'
+    check "swarm-send's sender line: lead"          '[ "$(origin "[from lead-x | wren:3]")" = lead ]'
+    check "a lead's header of its own: lead"        '[ "$(origin "[From lead-x (dev_a wren:3, pane %42), your lead]")" = lead ]'
+    check "a swarm request: lead"                   '[ "$(origin "[Swarm request from \"lead-x\" | window:wren:3 | pane:%42]")" = lead ]'
+    check "his prompt from nvim ([nvim …]): him"    '[ "$(origin "[nvim heron.py:12-20]")" = him ]'
+    check "blanks before a marker don't hide it"    '[ "$(origin "  [from lead-x | wren:3]")" = lead ]'
+    check "a marker further in the line: him"       '[ "$(origin "see [from lead-x | wren:3]")" = him ]'
+    check "an empty prompt: him"                    '[ "$(origin "")" = him ]'
+    # headers of their own that swarm-send leaves as they are (they start with "["), seen 12-03 → 12-12
+    check "[Swarm FYI from …]: lead"            '[ "$(origin "[Swarm FYI from \"plover\" (Mac) | window:main:7 | pane:%9 | no reply needed]")" = lead ]'
+    check "[x → orchestrator]: lead"            '[ "$(origin "[kite-lead → orchestrator] kite: ready for Augustin (22:02 PT)")" = lead ]'
+    check "[watcher | ws:win | time]: lead"     '[ "$(origin "[night-watch | wren:42 | 14:48 PT]")" = lead ]'
+    check "swarm-wait's late notice: lead"      '[ "$(origin "[swarm] lead-x answered after your swarm-wait stopped (swarm swarm-1)")" = lead ]'
+    # his own prompts that start with "[": nvim's header, a pasted shell prompt
+    check "his nvim prompt, buffers and all: him" '[ "$(origin "[nvim cwd:heron buf:heron.py:12 (python) | 3 buffers]")" = him ]'
+    check "a pasted root shell line: him"       '[ "$(origin "[root@host-a ~]# date; uname -rm")" = him ]'
+    check "a pasted user shell line: him"       '[ "$(origin "[user@dev-a]~/repo% make")" = him ]'
+    check "a pasted prompt, 'from' after the bracket: him" '[ "$(origin "[@dev_a]: ~/x [anr/x] Restart evidence from Tuesday")" = him ]'
+    check "a header naming no sender ([name, window 7]): him, failing open" '[ "$(origin "[heron-lead, window 7] Collision check")" = him ]'
+}
+
+# ── agent-notify ────────────────────────────────────────────────────────────
+
+# A fake Slack send: agent-site-lib's site_slack_send, recording each message and a "--" line,
+# returning $T/slack-rc. Never the real one: no real pings (and with none, the suite points
+# agent-notify at no site lib: Slack isn't configured).
+export AGENT_SITE_LIB=/nonexistent/agent-site-lib
+fake_slack() {
+    echo "${1:-0}" > "$T/slack-rc"
+    printf 'site_slack_send() { printf "%%s\\n--\\n" "$1" >> %q; return $(cat %q); }\n' \
+        "$T/slack-calls" "$T/slack-rc" > "$T/fake/agent-site-lib"
+    export AGENT_SITE_LIB="$T/fake/agent-site-lib"
+}
+sends() { cat "$T/slack-calls" 2>/dev/null | grep -c '^--$' || true; }   # 0 when no file too
+# A fake devbridge (a Mac notification): records each call's arguments, one per line, then a
+# "--" line; exits $T/devbridge-rc, failing as the real one does (a line on stderr). Never the real
+# one: nothing reaches the Mac.
+fake_devbridge() {
+    echo "${1:-0}" > "$T/devbridge-rc"
+    printf '#!/bin/bash\nprintf "%%s\\n" "$@" -- >> "%s/devbridge-calls"\nrc=$(cat "%s/devbridge-rc")\n[ "$rc" = 0 ] || echo "[2026-11-12 10:20:16] Connection refused on localhost:19998 — is devbridge server running?" >&2\nexit "$rc"\n' "$T" "$T" > "$T/fake/devbridge"
+    chmod +x "$T/fake/devbridge"
+}
+natives() { cat "$T/devbridge-calls" 2>/dev/null | grep -c '^--$' || true; }   # 0 when no file too
+# set_mode <mode> — the notification mode (~/.config/agent-sessions/notify-mode)
+set_mode() { mkdir -p "$T/home/.config/agent-sessions"; echo "$1" > "$T/home/.config/agent-sessions/notify-mode"; }
+# notify <event> <json> [VAR=value | --option value]... — agent-notify in the sandbox (clean
+# env: no countdown unless set, no pane unless given); VAR=value goes to its env, the rest
+# are its options
+notify() {
+    local event="$1" json="$2" envs=() opts=(); shift 2
+    while [ $# -gt 0 ]; do
+        if [[ "$1" == *=* ]]; then envs+=("$1"); shift; else opts+=("$1" "$2"); shift 2; fi
+    done
+    env -u TMUX -u TMUX_PANE -u SWARM_QUIET -u AGENT_SESSIONS_HOOKS HOME="$T/home" PATH="$T/fake:$PATH" \
+        AGENT_NOTIFY_DIR="$T/notify" AGENT_NOTIFY_COUNTDOWN=0 ${envs[@]+"${envs[@]}"} \
+        "$BIN_DIR/agent-notify" ${opts[@]+"${opts[@]}"} "$event" <<< "$json"
+}
+notes() { jq -c 'select(.src == "notify")' "$T/home/.cache/agent-sessions/events.jsonl" 2>/dev/null || true; }
+# set_asks <on|off> — the his-asks rule's switch (~/.config/agent-sessions/notify-asks)
+set_asks() { mkdir -p "$T/home/.config/agent-sessions"; echo "$1" > "$T/home/.config/agent-sessions/notify-asks"; }
+# prompt <session> <key> <first line> — agent-state's prompt hook in PANE (stamps the turn's origin)
+prompt() {
+    env -u TMUX HOME="$T/home" TMUX_PANE="$PANE" "$BIN_DIR/agent-state" prompt-submit \
+        <<< "$(jq -nc --arg s "$1" --arg k "$2" --arg p "$3" '{session_id: $s, prompt_id: $k, prompt: $p}')"
+}
+# turn_end <session> <key> [VAR=value]... — agent-notify's Stop for that turn in PANE, waited for
+turn_end() {
+    local sid="$1" key="$2" n; shift 2
+    n=$(notes | wc -l)
+    notify stop "{\"session_id\": \"$sid\", \"prompt_id\": \"$key\", \"last_assistant_message\": \"done\"}" \
+        TMUX_PANE="$PANE" AGENT_NOTIFY_GAP_FINISHED=0 CLAUDE_CONFIG_DIR="$T/claude" "$@"
+    wait_for "[ \$(notes | wc -l) -gt $n ]" 40 0.2 || true
+}
+# native_claude_pane <native status> — claude_pane (PANE runs a claude: a sleep by that name) whose
+# own session file says that status (claude's sessions/<pid>.json, under CLAUDE_CONFIG_DIR=$T/claude)
+native_claude_pane() {
+    mkdir -p "$T/claude/sessions"
+    claude_pane
+    CLAUDE_PID=$(pgrep -P "$(tmux display-message -t "$PANE" -p '#{pane_pid}')" -x claude | head -1)
+    native_status "$1"
+}
+native_status() { jq -n --arg s "$1" '{status: $s}' > "$T/claude/sessions/$CLAUDE_PID.json"; }
+# fake_ps_outside — the ancestry of a claude outside tmux: never "focused"
+fake_ps_outside() { printf '#!/bin/bash\necho "1 systemd"\n' > "$T/fake/ps"; chmod +x "$T/fake/ps"; }
+# agent_pane — PANE: a pane on the private server (nobody attached: unwatched)
+PANE=""
+agent_pane() {
+    tmux has-session -t n 2>/dev/null || tmux new-session -d -s n -x 120 -y 30
+    PANE=$(tmux new-window -d -t n: -P -F '#{pane_id}' "sleep 600")
+}
+# state_file <status> <tool> — the pane's agent-state file
+state_file() {
+    local dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"; mkdir -p "$dir"
+    jq -n --arg p "$PANE" --arg st "$1" --arg t "$2" \
+        '{session_id: "s1", pane_id: $p, status: $st, current_tool: (if $t == "" then null else $t end)}' > "$dir/s1.json"
+}
+
+scenario_a_sent_ping_is_logged() {
+    echo "Scenario: a turn end outside tmux pings, and the transition log says sent (src notify)"
+
+    # given
+    fresh; fake_slack 0; fake_ps_outside
+
+    # when
+    notify stop '{"session_id": "n1", "last_assistant_message": "done"}'
+    wait_for '[ "$(sends)" -eq 1 ]' 30 0.2 || true
+    wait_for 'notes | grep -q sent' 20 0.2 || true
+
+    # then
+    check "one ping" '[ "$(sends)" -eq 1 ]'
+    check "logged: finished, sent" 'notes | jq -se "last | .category == \"finished\" and .to == \"sent\" and .session == \"n1\" and .event == \"stop\""'
+}
+
+scenario_the_mode_says_where_a_ping_goes() {
+    echo "Scenario: the notification mode (Augustin, 2026-11-10) sends a ping to Slack (none set, slack), nowhere (off), to the Mac (native: lost if devbridge fails), or to the Mac if it answers, else Slack (auto: an unreachable laptop means he's away); the log says which"
+
+    local mode rc want_slack want_native want_to want_why
+    while IFS='|' read -r mode rc want_slack want_native want_to want_why; do
+        # given
+        fresh; fake_slack 0; fake_devbridge "$rc"; fake_ps_outside
+        [ -n "$mode" ] && set_mode "$mode"
+
+        # when
+        notify stop '{"session_id": "m1", "last_assistant_message": "done"}'
+        wait_for 'notes | grep -qE "\"to\":\"(sent|skipped)\""' 40 0.2 || true
+
+        # then
+        check "${mode:-no mode}, devbridge exit $rc: $want_slack on Slack (got $(sends)), $want_native on the Mac (got $(natives))" \
+            '[ "$(sends)" -eq "$want_slack" ] && [ "$(natives)" -eq "$want_native" ]'
+        check "${mode:-no mode}, devbridge exit $rc: logged $want_to, $want_why (got $(notes | jq -c "[.to, .why]" | tail -1))" \
+            'notes | jq -se --arg to "$want_to" --arg why "$want_why" "last | .to == \$to and .why == \$why"'
+    done <<'EOF'
+|0|1|0|sent|slack
+slack|0|1|0|sent|slack
+off|0|0|0|skipped|mode off
+native|0|0|1|sent|native
+native|1|0|1|skipped|native send failed (exit 1): lost
+auto|0|0|1|sent|native
+auto|1|1|1|sent|slack: the laptop didn't answer
+EOF
+}
+
+scenario_without_the_site_lib_slack_isn_t_configured() {
+    echo "Scenario: the Slack send is agent-site-lib's (private: it names the site's tools); without it a Slack ping is logged skipped, Slack not configured, and leaves a dead letter"
+
+    # given: no site lib (the suite's default)
+    fresh; fake_ps_outside
+    export AGENT_SITE_LIB="$T/none/agent-site-lib"
+
+    # when
+    notify stop '{"session_id": "m4", "last_assistant_message": "done"}'
+    wait_for 'notes | grep -q skipped' 40 0.2 || true
+
+    # then
+    check "logged: skipped, Slack not configured (got $(notes | jq -c "[.to, .why]" | tail -1))" \
+        'notes | jq -se "last | .to == \"skipped\" and .why == \"slack not configured (no agent-site-lib)\""'
+    check "a dead letter says it's lost" 'grep -q "no agent-site-lib: Slack isn.t configured, the notification is lost" "$T/home/.cache/agent-sessions/hooks-deadletter.log"'
+}
+
+scenario_a_lost_native_ping_leaves_a_dead_letter() {
+    echo "Scenario: native, devbridge failing: nothing goes to Slack, and the lost ping leaves a dead letter with devbridge's own error (2026-11-11: seven pings lost on a dev server, the cause unknown: the error went to /dev/null)"
+
+    # given
+    fresh; fake_slack 0; fake_devbridge 1; fake_ps_outside; set_mode native
+
+    # when
+    notify stop '{"session_id": "m2", "last_assistant_message": "done"}'
+    wait_for 'notes | grep -q skipped' 40 0.2 || true
+
+    # then
+    check "nothing on Slack" '[ "$(sends)" -eq 0 ]'
+    check "a dead letter says it's lost" 'grep -q "native send failed (exit 1): the notification is lost" "$T/home/.cache/agent-sessions/hooks-deadletter.log"'
+    check "and why, in devbridge's words (got: $(grep "native send" "$T/home/.cache/agent-sessions/hooks-deadletter.log" 2>/dev/null | cut -f5))" \
+        'grep "native send failed" "$T/home/.cache/agent-sessions/hooks-deadletter.log" | grep -q "devbridge: \[2026-11-12 10:20:16\] Connection refused on localhost:19998"'
+}
+
+scenario_a_native_ping_lost_while_the_mac_is_away_is_no_failure() {
+    echo "Scenario: native, devbridge failing while the Mac is away (its last check-in of this host over 30 s old: asleep, or its tabs closed): logged skipped, the Mac away, with the check-in's age, and no dead letter (the doctor's hook failures counted each: 226 in a week, 2026-11-29); a fresh check-in: a failure, a dead letter, as before"
+
+    # given: a laptop entry, its last check-in 10 minutes ago
+    fresh; fake_slack 0; fake_devbridge 1; fake_ps_outside; set_mode native
+    mkdir -p "$T/home/.config/agent-sessions" "$T/home/.cache/agent-sessions"
+    printf 'default = "dev"\n\n[servers.dev]\nhost = "dev.invalid"\n\n[servers.lap]\nhost = "laptop.invalid"\nlaptop = true\n' \
+        > "$T/home/.config/agent-sessions/servers.toml"
+    local checkin="$T/home/.cache/agent-sessions/laptop-lap.json" dl="$T/home/.cache/agent-sessions/hooks-deadletter.log"
+    echo '{}' > "$checkin"; touch -d "10 minutes ago" "$checkin"
+
+    # when
+    notify stop '{"session_id": "m5", "last_assistant_message": "done"}' TMUX_REMOTE_SERVERS=
+    wait_for 'notes | grep -q skipped' 40 0.2 || true
+
+    # then
+    check "logged: skipped, the Mac away, its check-in 10m ago (got: $(notes | tail -1 | jq -r .why 2>/dev/null))" \
+        'notes | tail -1 | grep -qF "the Mac away (last check-in 10m ago)"'
+    check "no dead letter" '[ ! -s "$dl" ]'
+
+    # when: a fresh check-in (awake, a tab open), devbridge still failing
+    touch "$checkin"
+    notify stop '{"session_id": "m6", "last_assistant_message": "done"}' TMUX_REMOTE_SERVERS=
+    wait_for "grep -q 'native send failed' '$dl'" 40 0.2 || true
+
+    # then
+    check "a dead letter, as before" 'grep -q "native send failed (exit 1): the notification is lost" "$dl"'
+}
+
+scenario_agent_notify_mode_reads_and_sets_the_mode() {
+    echo "Scenario: agent-notify mode prints the mode (slack when none is set) and sets one of off, slack, native, auto; anything else: exit 2, the mode unchanged"
+
+    # given
+    fresh
+    mode_cmd() { env HOME="$T/home" "$BIN_DIR/agent-notify" mode "$@" </dev/null; }
+    local out rc
+
+    # when/then: none set
+    check "none set: slack" '[ "$(mode_cmd)" = slack ]'
+
+    # when/then: set auto
+    out=$(mode_cmd auto)
+    check "set auto: it says so (got: $out)" '[ "$out" = auto ]'
+    check "the file holds it" '[ "$(cat "$T/home/.config/agent-sessions/notify-mode")" = auto ]'
+    check "and it reads back" '[ "$(mode_cmd)" = auto ]'
+
+    # when/then: a bogus mode
+    rc=0; out=$(mode_cmd loud 2>&1) || rc=$?
+    check "a bogus mode: exit 2 (got $rc)" '[ "$rc" -eq 2 ]'
+    check "it names the modes (got: $out)" '[[ "$out" == *"off|slack|native|auto"* ]]'
+    check "the mode unchanged" '[ "$(mode_cmd)" = auto ]'
+}
+
+scenario_agent_notify_quiet_mutes_a_pane_s_routine_pings() {
+    echo "Scenario: agent-notify quiet on|off sets the pane's own mute (@notify_quiet; not a swarm worker's @swarm_quiet), the pane from TMUX_PANE or --pane; alone it says on or off; with no pane, exit 2 (a project session's ask, Augustin's OK, 2026-11-12)"
+
+    # given
+    fresh; agent_pane; local mine="$PANE"; agent_pane; local other="$PANE"
+    quiet_cmd() { env HOME="$T/home" TMUX_PANE="$mine" "$BIN_DIR/agent-notify" quiet "$@" </dev/null; }
+    local out rc
+
+    # when/then
+    check "off at first" '[ "$(quiet_cmd)" = off ]'
+    out=$(quiet_cmd on)
+    check "on: said (got: $out), the pane marked" '[ "$out" = on ] && [ "$(tmux show-options -p -t "$mine" -qv @notify_quiet)" = 1 ]'
+    check "reads back on" '[ "$(quiet_cmd)" = on ]'
+    check "not a swarm worker's mark" '[ -z "$(tmux show-options -p -t "$mine" -qv @swarm_quiet)" ]'
+    check "the other pane untouched" '[ -z "$(tmux show-options -p -t "$other" -qv @notify_quiet)" ]'
+    out=$(quiet_cmd on --pane "$other")
+    check "--pane: that pane (got: $out)" '[ "$(tmux show-options -p -t "$other" -qv @notify_quiet)" = 1 ]'
+    out=$(quiet_cmd off)
+    check "off: said (got: $out), the mark gone" '[ "$out" = off ] && [ -z "$(tmux show-options -p -t "$mine" -qv @notify_quiet)" ]'
+    rc=0; out=$(env -u TMUX_PANE HOME="$T/home" "$BIN_DIR/agent-notify" quiet on </dev/null 2>&1) || rc=$?
+    check "no pane: exit 2 (got $rc: $out)" '[ "$rc" -eq 2 ]'
+    rc=0; out=$(quiet_cmd loud 2>&1) || rc=$?
+    check "neither on nor off: exit 2 (got $rc)" '[ "$rc" -eq 2 ]'
+}
+
+scenario_agent_notify_orchestrator_marks_a_pane_as_an_orchestrator_s() {
+    echo "Scenario: agent-notify orchestrator on|off marks a pane as an orchestrator's (@notify_orchestrator: its turn ends ping only for his turns, T1), the pane from TMUX_PANE or --pane; alone it says on or off; with no pane, exit 2"
+
+    # given
+    fresh; agent_pane; local mine="$PANE"; agent_pane; local other="$PANE"
+    orch_cmd() { env HOME="$T/home" TMUX_PANE="$mine" "$BIN_DIR/agent-notify" orchestrator "$@" </dev/null; }
+    local out rc
+
+    # when/then
+    check "off at first" '[ "$(orch_cmd)" = off ]'
+    out=$(orch_cmd on)
+    check "on: said (got: $out), the pane marked" '[ "$out" = on ] && [ "$(tmux show-options -p -t "$mine" -qv @notify_orchestrator)" = 1 ]'
+    check "reads back on" '[ "$(orch_cmd)" = on ]'
+    check "not muted by it" '[ -z "$(tmux show-options -p -t "$mine" -qv @notify_quiet)" ]'
+    check "the other pane untouched" '[ -z "$(tmux show-options -p -t "$other" -qv @notify_orchestrator)" ]'
+    out=$(orch_cmd on --pane "$other")
+    check "--pane: that pane (got: $out)" '[ "$(tmux show-options -p -t "$other" -qv @notify_orchestrator)" = 1 ]'
+    out=$(orch_cmd off)
+    check "off: said (got: $out), the mark gone" '[ "$out" = off ] && [ -z "$(tmux show-options -p -t "$mine" -qv @notify_orchestrator)" ]'
+    rc=0; out=$(env -u TMUX_PANE HOME="$T/home" "$BIN_DIR/agent-notify" orchestrator on </dev/null 2>&1) || rc=$?
+    check "no pane: exit 2 (got $rc: $out)" '[ "$rc" -eq 2 ]'
+    rc=0; out=$(orch_cmd loud 2>&1) || rc=$?
+    check "neither on nor off: exit 2 (got $rc)" '[ "$rc" -eq 2 ]'
+}
+
+scenario_agent_notify_quiet_says_a_quiet_swarm_worker_is_muted() {
+    echo "Scenario: agent-notify quiet on a quiet swarm worker's pane (swarm-spawn --quiet: @swarm_quiet) says on, a quiet swarm worker, not off: agent-notify skips its pings all the same (the oncall orchestrator, 2026-11-18)"
+
+    # given
+    fresh; agent_pane; local worker="$PANE"
+    tmux set -p -t "$worker" @swarm_quiet 1
+
+    # when
+    local out
+    out=$(env HOME="$T/home" "$BIN_DIR/agent-notify" quiet --pane "$worker" </dev/null)
+
+    # then
+    check "on, a quiet swarm worker (got: $out)" 'grep -q "^on: a quiet swarm worker" <<< "$out"'
+}
+
+scenario_agent_notify_quiet_off_unmutes_a_quiet_swarm_worker() {
+    echo "Scenario: agent-notify quiet off on a quiet swarm worker (SWARM_QUIET=1 in its process, @swarm_quiet 1 on its pane) makes it loud (Augustin, 2026-12-03: a lead spawned quiet couldn't be unmuted): its pane marked @swarm_quiet 0, which wins over the env, so its turn end is sent; its launcher without export SWARM_QUIET=1, so a swarm-resume brings it back loud; it says off"
+
+    # given: worker "w" of swarm "s-q", spawned quiet: its launcher, its tag, its mark
+    fresh; fake_slack 0; fake_ps_outside; agent_pane; local worker="$PANE"
+    local dir="$SWARM_ROOT/s-q"; mkdir -p "$dir"
+    printf '#!/bin/bash\nexport SWARM_ID=s-q\nexport SWARM_QUIET=1\nclaude\n' > "$dir/launch-w.sh"
+    echo "w:local:$worker" > "$dir/panes.txt"
+    tmux set -p -t "$worker" @swarm_worker s-q/w
+    tmux set -p -t "$worker" @swarm_quiet 1
+
+    # when
+    local out; out=$(env HOME="$T/home" "$BIN_DIR/agent-notify" quiet off --pane "$worker" </dev/null)
+    notify stop '{"session_id": "uq1", "last_assistant_message": "done"}' TMUX_PANE="$worker" SWARM_QUIET=1
+    wait_for '[ "$(sends)" -eq 1 ]' 40 0.2 || true
+
+    # then
+    check "off: said (got: $out)" '[ "$out" = off ]'
+    check "the pane marked loud (got: '$(tmux show-options -p -t "$worker" -qv @swarm_quiet)')" \
+        '[ "$(tmux show-options -p -t "$worker" -qv @swarm_quiet)" = 0 ]'
+    check "its turn end sent, SWARM_QUIET=1 in its env all the same" '[ "$(sends)" -eq 1 ]'
+    check "its launcher no longer exports SWARM_QUIET, the rest kept (got: $(paste -sd ";" "$dir/launch-w.sh"))" \
+        '! grep -q SWARM_QUIET "$dir/launch-w.sh" && grep -qx "export SWARM_ID=s-q" "$dir/launch-w.sh" && grep -qx claude "$dir/launch-w.sh"'
+}
+
+scenario_a_quiet_pane_skips_its_turn_ends_not_its_questions() {
+    echo "Scenario: a pane under agent-notify quiet: its turn end isn't sent (logged skipped: muted); a permission prompt from it still is"
+
+    # given
+    fresh; fake_slack 0; fake_ps_outside; agent_pane
+    env HOME="$T/home" TMUX_PANE="$PANE" "$BIN_DIR/agent-notify" quiet on </dev/null >/dev/null
+
+    # when: the turn ends
+    notify stop '{"session_id": "q1", "last_assistant_message": "done"}' TMUX_PANE="$PANE"
+    wait_for 'notes | grep -q skipped' 40 0.2 || true
+
+    # then
+    check "nothing sent" '[ "$(sends)" -eq 0 ]'
+    check "logged skipped: muted (got: $(notes | jq -c "[.to, .why]" | tail -1))" \
+        '[ "$(notes | jq -r "select(.session == \"q1\") | .to + \" \" + .why" | tail -1)" = "skipped muted" ]'
+
+    # when: it asks for a permission
+    state_file waiting permission_prompt
+    notify notification '{"session_id": "q2", "tool_name": "Bash", "message": "Claude needs your permission"}' TMUX_PANE="$PANE"
+    wait_for '[ "$(sends)" -eq 1 ]' 40 0.2 || true
+
+    # then
+    check "the question sent" '[ "$(sends)" -eq 1 ]'
+}
+
+# snooze_cmd <args>… — agent-notify snooze in the sandbox, from no pane
+snooze_cmd() { env -u TMUX_PANE HOME="$T/home" PATH="$T/fake:$PATH" "$BIN_DIR/agent-notify" snooze "$@" </dev/null; }
+snooze_until() { tmux show-options -p -t "$1" -qv @snooze_until; }
+
+scenario_agent_notify_snooze_parks_a_pane_for_an_hour() {
+    echo "Scenario: agent-notify snooze on|off|toggle parks a pane for an hour (@snooze_until, the epoch it ends) or wakes it; alone it says on until HH:MM, or off; an hour run out reads off, and toggle parks it again; with no pane, exit 2 (item 4: the snooze key)"
+
+    # given
+    fresh; agent_pane; local a="$PANE"; agent_pane; local b="$PANE"
+    local out rc now
+
+    # when/then
+    check "off at first" '[ "$(snooze_cmd --pane "$a")" = off ]'
+    now=$(date +%s); out=$(snooze_cmd on --pane "$a")
+    check "on: an hour from now (got: $(snooze_until "$a"))" \
+        '[ "$(snooze_until "$a")" -ge $((now + 3600)) ] && [ "$(snooze_until "$a")" -le $((now + 3602)) ]'
+    check "says until when (got: $out)" '[ "$out" = "on until $(date -d @"$(snooze_until "$a")" +%H:%M)" ]'
+    check "the other pane untouched" '[ -z "$(snooze_until "$b")" ]'
+    out=$(snooze_cmd toggle --pane "$a")
+    check "toggle on a snoozed pane: off (got: $out), the option gone" '[ "$out" = off ] && [ -z "$(snooze_until "$a")" ]'
+    out=$(snooze_cmd toggle --pane "$a")
+    check "toggle again: on (got: $out)" '[[ "$out" == "on until "* ]] && [ -n "$(snooze_until "$a")" ]'
+    out=$(snooze_cmd off --pane "$a")
+    check "off (got: $out)" '[ "$out" = off ] && [ -z "$(snooze_until "$a")" ]'
+    tmux set -p -t "$a" @snooze_until $(( $(date +%s) - 5 ))
+    check "an hour run out reads off" '[ "$(snooze_cmd --pane "$a")" = off ]'
+    out=$(snooze_cmd toggle --pane "$a")
+    check "and toggle parks it again (got: $out)" '[ "$(snooze_until "$a")" -gt "$(date +%s)" ]'
+    rc=0; out=$(snooze_cmd on 2>&1) || rc=$?
+    check "no pane: exit 2 (got $rc: $out)" '[ "$rc" -eq 2 ]'
+    rc=0; out=$(snooze_cmd later --pane "$a" 2>&1) || rc=$?
+    check "neither on, off nor toggle: exit 2 (got $rc)" '[ "$rc" -eq 2 ]'
+}
+
+scenario_the_snooze_key_parks_the_window_s_agent_and_says_so() {
+    echo "Scenario: the key's call (--client, --pane the focused pane): from a shell beside the agent, it parks the window's agent pane (one the status bar knows), and says so on that client (a tmux message), nothing on stdout (run-shell would show it)"
+
+    # given: a window with a shell pane and an agent pane the bar knows (its dot); a tmux that
+    # logs the messages it is asked to show
+    fresh; agent_pane; local agent="$PANE" shell
+    shell=$(tmux split-window -d -t "$agent" -P -F '#{pane_id}' "sleep 600")
+    printf '{"%s": {"dot": "unread", "since": 1}}\n' "$agent" > "$T/home/.cache/agent-sessions/statusbar-dots.json"
+    printf '#!/bin/bash\n[ "$1" = display-message ] && [ "$2" = -c ] && { echo "$*" >> "%s/messages"; exit 0; }\nexec %q "$@"\n' \
+        "$T" "$(command -v tmux)" > "$T/fake/tmux"; chmod +x "$T/fake/tmux"
+
+    # when
+    local out; out=$(snooze_cmd toggle --pane "$shell" --client cli)
+
+    # then
+    check "the agent pane parked" '[ -n "$(snooze_until "$agent")" ]'
+    check "not the shell" '[ -z "$(snooze_until "$shell")" ]'
+    check "nothing on stdout (got: $out)" '[ -z "$out" ]'
+    check "said on the client (got: $(cat "$T/messages" 2>/dev/null))" 'grep -q "^display-message -c cli .*💤.*until [0-9][0-9]:[0-9][0-9]" "$T/messages"'
+
+    # when: again
+    : > "$T/messages"; snooze_cmd toggle --pane "$shell" --client cli >/dev/null
+
+    # then
+    check "awake" '[ -z "$(snooze_until "$agent")" ] && grep -q "^display-message -c cli .*awake" "$T/messages"'
+}
+
+scenario_a_snoozed_pane_pings_nothing() {
+    echo "Scenario: a snoozed pane pings nothing, its questions neither (logged skipped: snoozed); woken, its permission prompt is sent again"
+
+    # given
+    fresh; fake_slack 0; fake_ps_outside; agent_pane
+    snooze_cmd on --pane "$PANE" >/dev/null
+
+    # when: its turn ends, it asks for a permission, the bar says its dot stays red
+    notify stop '{"session_id": "z1", "last_assistant_message": "done"}' TMUX_PANE="$PANE"
+    state_file waiting permission_prompt
+    notify notification '{"session_id": "z2", "tool_name": "Bash", "message": "Claude needs your permission"}' TMUX_PANE="$PANE"
+    notify needs-input '{"session_id": "z3"}' --pane "$PANE"
+    wait_for '[ "$(notes | grep -c skipped)" -ge 3 ]' 40 0.2 || true
+
+    # then
+    check "nothing sent" '[ "$(sends)" -eq 0 ]'
+    check "each logged skipped: snoozed (got: $(notes | jq -c "[.session, .to, .why]" | paste -sd " "))" \
+        '[ "$(notes | jq -r "select(.why == \"snoozed\") | .session" | sort | paste -sd " ")" = "z1 z2 z3" ]'
+
+    # when: woken, it asks again
+    snooze_cmd off --pane "$PANE" >/dev/null
+    notify notification '{"session_id": "z4", "tool_name": "Bash", "message": "Claude needs your permission"}' TMUX_PANE="$PANE"
+    wait_for '[ "$(sends)" -eq 1 ]' 40 0.2 || true
+
+    # then
+    check "the question sent" '[ "$(sends)" -eq 1 ]'
+}
+
+scenario_a_pane_snoozed_during_the_countdown_is_not_pinged() {
+    echo "Scenario: a turn end waits out its countdown unwatched; parked meanwhile (the key pressed then), it isn't sent: the second decision reads the snooze again"
+
+    # given
+    fresh; fake_slack 0; fake_ps_outside; agent_pane
+
+    # when: a 2 s countdown, the pane parked after 0.5 s
+    notify stop '{"session_id": "zc1", "last_assistant_message": "done"}' TMUX_PANE="$PANE" AGENT_NOTIFY_COUNTDOWN=2
+    sleep 0.5; snooze_cmd on --pane "$PANE" >/dev/null
+    wait_for 'notes | grep -q "\"zc1\".*skipped"' 40 0.2 || true
+
+    # then
+    check "nothing sent" '[ "$(sends)" -eq 0 ]'
+    check "logged skipped: snoozed (got: $(notes | jq -c "[.to, .why]" | tail -1))" \
+        '[ "$(notes | jq -r "select(.session == \"zc1\") | .to + \" \" + .why" | tail -1)" = "skipped snoozed" ]'
+}
+
+scenario_a_native_ping_s_text_cannot_break_the_mac_s_applescript() {
+    echo "Scenario: a native ping goes as devbridge's notify with a title (no markdown) and a message (the excerpt, then host and window), with no \" or \\ (they'd end or escape the AppleScript string the Mac's handler builds) and no leading @ (devbridge would read a file by that name)"
+
+    # given: an excerpt with quotes, a backslash and a leading @
+    fresh; fake_slack 0; fake_devbridge 0; fake_ps_outside; set_mode native
+
+    # when
+    notify stop '{"session_id": "m3", "last_assistant_message": "@all said \"hi\" \\ then left"}'
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+    local args; args=$(cat "$T/devbridge-calls" 2>/dev/null)
+
+    # then
+    check "devbridge send notify (got: $(head -2 <<< "$args" | paste -sd " "))" '[ "$(sed -n 1p <<< "$args")" = send ] && [ "$(sed -n 2p <<< "$args")" = notify ]'
+    check "a title without markdown: this host, then the session (no pane: no window) (got: $(grep "^title=" <<< "$args"))" \
+        'grep -qx "title=$(hostname -f | cut -d. -f1) · Claude" <<< "$args"'
+    check "the message: the excerpt, cleaned, then the host (got: $(grep "^message=" <<< "$args"))" \
+        'grep -qx "message=all said '"'"'hi'"'"' / then left · $(hostname -s)" <<< "$args"'
+    check "no \" or \\ anywhere" '! grep -q "[\"\\\\]" <<< "$args"'
+}
+
+scenario_a_native_ping_on_the_laptop_goes_to_its_own_server() {
+    echo "Scenario: on the laptop (servers.toml's laptop entry is this host) a native ping goes to the laptop's own devbridge server (-p \$DEVBRIDGE_MAC_PORT, 19998): devbridge's default send port there is the devserver side, which has no notify handler, so every Mac ping was lost (a Mac session, 12-14: 165 lost in two days); on a devserver, devbridge's default (no -p)"
+
+    # given: this host is the laptop entry
+    fresh; fake_slack 0; fake_devbridge 0; fake_ps_outside; set_mode native
+    printf 'default = "dev"\n[servers.dev]\nhost = "dev.invalid"\n[servers.lap]\nhost = "%s"\nlaptop = true\n' "$(hostname -f)" \
+        > "$T/home/.config/agent-sessions/servers.toml"
+
+    # when
+    notify stop '{"session_id": "lp1", "last_assistant_message": "done"}' TMUX_REMOTE_SERVERS=
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+    local args; args=$(cat "$T/devbridge-calls" 2>/dev/null)
+
+    # then
+    check "send -p 19998 notify (got: $(head -4 <<< "$args" | paste -sd " "))" \
+        '[ "$(head -4 <<< "$args" | paste -sd " ")" = "send -p 19998 notify" ]'
+
+    # when: this host is a plain server
+    fresh; fake_slack 0; fake_devbridge 0; fake_ps_outside; set_mode native
+    printf 'default = "here"\n[servers.here]\nhost = "%s"\n' "$(hostname -f)" > "$T/home/.config/agent-sessions/servers.toml"
+    notify stop '{"session_id": "lp2", "last_assistant_message": "done"}' TMUX_REMOTE_SERVERS=
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+    args=$(cat "$T/devbridge-calls" 2>/dev/null)
+
+    # then
+    check "on a devserver, no -p (got: $(head -2 <<< "$args" | paste -sd " "))" \
+        '[ "$(head -2 <<< "$args" | paste -sd " ")" = "send notify" ] && ! grep -qx -- -p <<< "$args"'
+}
+
+scenario_a_native_ping_s_title_says_where_the_session_is() {
+    echo "Scenario: a native ping's title says where the session is, first (macOS cuts a long title): its icon, this host's alias, window.pane (not the window's name: Augustin, 2026-11-11), then the session's name"
+
+    # given: this host named "here" in servers.toml; a pane waiting on a permission dialog, its
+    # title (the session's name) not its window's
+    fresh; fake_slack 0; fake_devbridge 0; set_mode native
+    printf 'default = "here"\n[servers.here]\nhost = "%s"\n' "$(hostname -f)" > "$T/home/.config/agent-sessions/servers.toml"
+    agent_pane; state_file waiting permission_prompt
+    tmux select-pane -t "$PANE" -T "✳ feature work impl5"
+    local where; where=$(tmux display-message -t "$PANE" -p '#{window_index}.#{pane_index}')
+
+    # when
+    notify notification '{"session_id": "t1", "tool_name": "Bash", "message": "Claude needs your permission"}' TMUX_PANE="$PANE"
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+
+    # then
+    check "the title (got: $(grep "^title=" "$T/devbridge-calls" 2>/dev/null))" \
+        'grep -qx "title=⚠️ here $where · feature work impl5" "$T/devbridge-calls"'
+}
+
+scenario_a_native_ping_carries_where_to_jump() {
+    echo "Scenario: a native ping carries where its session is, for a click to bring it forward (Augustin, 2026-12-01): jump=<this host's alias>:<pane> and session=<its session id>, agent-jump's target; a ping without a pane, or without a real session id, carries none of it"
+
+    # given: this host named "here"; a pane waiting on a permission dialog
+    fresh; fake_slack 0; fake_devbridge 0; set_mode native
+    printf 'default = "here"\n[servers.here]\nhost = "%s"\n' "$(hostname -f)" > "$T/home/.config/agent-sessions/servers.toml"
+    agent_pane; state_file waiting permission_prompt
+
+    # when: a ping from the pane, one from it without a session id, one from nowhere
+    notify notification '{"session_id": "t-jump-1", "tool_name": "Bash", "message": "Claude needs your permission"}' TMUX_PANE="$PANE"
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+    local first; first=$(cat "$T/devbridge-calls" 2>/dev/null)
+    : > "$T/devbridge-calls"
+    notify notification '{"tool_name": "Bash", "message": "Claude needs your permission"}' TMUX_PANE="$PANE" AGENT_NOTIFY_GAP_NEEDS_INPUT=0
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+    local no_id; no_id=$(cat "$T/devbridge-calls" 2>/dev/null)
+    : > "$T/devbridge-calls"
+    fake_ps_outside
+    notify stop '{"last_assistant_message": "done"}'
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+    local second; second=$(cat "$T/devbridge-calls" 2>/dev/null)
+
+    # then
+    check "the pane's ping: jump=here:<pane> (got: $(grep "^jump=" <<< "$first"))" 'grep -qx "jump=here:$PANE" <<< "$first"'
+    check "and its session" 'grep -qx "session=t-jump-1" <<< "$first"'
+    check "and its workspace, for the click to focus its tab at once (got: $(grep "^workspace=" <<< "$first"))" \
+        'grep -qx "workspace=n" <<< "$first"'
+    check "no session id: the jump, no session (got: $(grep -E "^(jump|session)=" <<< "$no_id" | paste -sd " "))" \
+        'grep -qx "jump=here:$PANE" <<< "$no_id" && ! grep -q "^session=" <<< "$no_id"'
+    check "the paneless ping: none of them (got: $(grep -E "^(jump|session|workspace)=" <<< "$second" | paste -sd " "))" \
+        '[ -n "$second" ] && ! grep -qE "^(jump|session|workspace)=" <<< "$second"'
+}
+
+scenario_a_slack_ping_ends_with_the_jump_link_of_its_template() {
+    echo "Scenario: a Slack ping ends with the jump link of ~/.config/agent-sessions/jump-link, {alias} {pane} {session} {workspace} filled in, URL-encoded, for a click in Slack to bring the session forward (Augustin, 2026-12-01; the Mac's link listener is a Mac-only tool, and {workspace} lets it focus the tab at once: a Mac session, 12-02); no template, or a ping without a pane: no link"
+
+    # given: this host named "here"; a pane waiting on a permission dialog; Slack mode; a template
+    fresh; fake_slack 0; set_mode slack
+    printf 'default = "here"\n[servers.here]\nhost = "%s"\n' "$(hostname -f)" > "$T/home/.config/agent-sessions/servers.toml"
+    echo '↪ <http://127.0.0.1:19997/jump?alias={alias}&pane={pane}&session={session}&workspace={workspace}|jump there>' > "$T/home/.config/agent-sessions/jump-link"
+    agent_pane; state_file waiting permission_prompt
+
+    # when: a ping from the pane
+    notify notification '{"session_id": "t-link-1", "tool_name": "Bash", "message": "Claude needs your permission"}' TMUX_PANE="$PANE"
+    wait_for '[ "$(sends)" -eq 1 ]' 40 0.2 || true
+    local linked; linked=$(sed '/^--$/d' "$T/slack-calls" 2>/dev/null); rm -f "$T/slack-calls"
+
+    # when: the same without the template
+    rm "$T/home/.config/agent-sessions/jump-link"
+    notify notification '{"session_id": "t-link-1", "tool_name": "Bash", "message": "Claude needs your permission"}' TMUX_PANE="$PANE" AGENT_NOTIFY_GAP_NEEDS_INPUT=0
+    wait_for '[ "$(sends)" -eq 1 ]' 40 0.2 || true
+    local plain; plain=$(sed '/^--$/d' "$T/slack-calls" 2>/dev/null)
+    local plain_end; plain_end=$(grep -B1 -x -- '--' "$T/slack-calls" 2>/dev/null | head -1); rm -f "$T/slack-calls"
+
+    # when: a ping from no pane, the template back
+    echo '↪ {alias} {pane} {session}' > "$T/home/.config/agent-sessions/jump-link"
+    fake_ps_outside
+    notify stop '{"session_id": "t-link-2", "last_assistant_message": "done"}'
+    wait_for '[ "$(sends)" -eq 1 ]' 40 0.2 || true
+    local paneless; paneless=$(sed '/^--$/d' "$T/slack-calls" 2>/dev/null)
+
+    # then
+    local want="↪ <http://127.0.0.1:19997/jump?alias=here&pane=%25${PANE#%}&session=t-link-1&workspace=n|jump there>"
+    check "the last line is the filled template (got: $(tail -1 <<< "$linked"))" '[ "$(tail -1 <<< "$linked")" = "$want" ]'
+    check "the ping above it unchanged" '[ "$(head -n -1 <<< "$linked")" = "$plain" ]'
+    check "no template: no link (got: $(tail -1 <<< "$plain"))" '[ -n "$plain" ] && ! grep -q "19997\|↪" <<< "$plain"'
+    check "no template: not even a blank line at its end (got: '$plain_end')" '[ -n "$plain_end" ]'
+    check "no pane: no link (got: $(tail -1 <<< "$paneless"))" '[ -n "$paneless" ] && ! grep -q "↪" <<< "$paneless"'
+}
+
+scenario_with_two_tmux_sessions_a_ping_names_the_window_with_its_session() {
+    echo "Scenario: with more than one tmux session (an oncall session beside the main one, 2026-11-18), a ping names its window with the session's (n:3.1): window 3 alone is ambiguous then; in the native title and in Slack's line"
+
+    # given: this host named "here"; a pane waiting on a permission dialog; a second session
+    fresh; fake_slack 0; fake_devbridge 0; set_mode native
+    printf 'default = "here"\n[servers.here]\nhost = "%s"\n' "$(hostname -f)" > "$T/home/.config/agent-sessions/servers.toml"
+    agent_pane; state_file waiting permission_prompt
+    tmux select-pane -t "$PANE" -T "✳ oncall triage"
+    tmux new-session -d -s oncall-$$ -x 120 -y 30
+    local where; where=$(tmux display-message -t "$PANE" -p '#{session_name}:#{window_index}.#{pane_index}')
+
+    # when
+    notify notification '{"session_id": "t1", "tool_name": "Bash", "message": "Claude needs your permission"}' TMUX_PANE="$PANE"
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+
+    # then
+    check "the native title (got: $(grep "^title=" "$T/devbridge-calls" 2>/dev/null))" \
+        'grep -qx "title=⚠️ here $where · oncall triage" "$T/devbridge-calls"'
+
+    # when: Slack, for another pane (the same pane's second needs-input would be within its dedupe window)
+    set_mode slack
+    agent_pane; state_file waiting permission_prompt
+    where=$(tmux display-message -t "$PANE" -p '#{session_name}:#{window_index}.#{pane_index}')
+    notify notification '{"session_id": "t2", "tool_name": "Bash", "message": "Claude needs your permission"}' TMUX_PANE="$PANE"
+
+    # then
+    check "Slack's line (got: $(grep -o "w:[^ ]*" "$T/slack-calls" 2>/dev/null | tr "\n" " "))" 'wait_for "grep -qF \"w:$where\" \"$T/slack-calls\"" 40 0.2'
+
+    tmux kill-session -t oncall-$$ 2>/dev/null || true
+}
+
+scenario_a_ping_names_the_session_as_claude_does_not_as_vim_left_its_title() {
+    echo "Scenario: a claude ping's name: the session's own (the transcript's last custom-title, what /rename writes), not the pane title a program claude ran left behind (Vim: 'Thanks for flying Vim', 2026-11-12, window 7); with no custom title, a title without claude's mark is dropped (signed Claude)"
+
+    # given: a claude pane whose title Vim left; a transcript renamed twice
+    fresh; fake_slack 0; fake_devbridge 0; set_mode native
+    agent_pane; state_file waiting permission_prompt
+    tmux select-pane -t "$PANE" -T "Thanks for flying Vim"
+    printf '%s\n' '{"type":"custom-title","customTitle":"first name","sessionId":"v1"}' '{"type":"user","message":"hi"}' \
+        '{"type":"custom-title","customTitle":"wren_first","sessionId":"v1"}' > "$T/v1.jsonl"
+
+    # when
+    notify notification '{"session_id": "v1", "transcript_path": "'"$T/v1.jsonl"'", "message": "Claude needs your permission"}' TMUX_PANE="$PANE"
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+
+    # then
+    check "named by the transcript's last custom title (got: $(grep "^title=" "$T/devbridge-calls" 2>/dev/null))" \
+        'grep -q "^title=.* · wren_first$" "$T/devbridge-calls"'
+
+    # when: another such pane, its transcript with no custom title
+    fresh; fake_slack 0; fake_devbridge 0; set_mode native
+    agent_pane; state_file waiting permission_prompt
+    tmux select-pane -t "$PANE" -T "Thanks for flying Vim"
+    printf '%s\n' '{"type":"user","message":"hi"}' > "$T/v2.jsonl"
+    notify notification '{"session_id": "v2", "transcript_path": "'"$T/v2.jsonl"'", "message": "Claude needs your permission"}' TMUX_PANE="$PANE"
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+
+    # then
+    check "Vim's title dropped: signed Claude (got: $(grep "^title=" "$T/devbridge-calls" 2>/dev/null))" \
+        '[ "$(grep "^title=" "$T/devbridge-calls" | sed "s/.* · //")" = Claude ]'
+}
+
+scenario_a_quiet_worker_is_logged_not_sent() {
+    echo "Scenario: a --quiet worker's turn end: nothing sent, the log says skipped: quiet"
+
+    # given
+    fresh; fake_slack 0; fake_ps_outside
+
+    # when
+    notify stop '{"session_id": "n2"}' SWARM_QUIET=1
+    sleep 1
+
+    # then
+    check "nothing sent" '[ "$(sends)" -eq 0 ]'
+    check "logged: skipped, quiet" 'notes | jq -se "last | .to == \"skipped\" and .why == \"quiet\""'
+}
+
+scenario_one_ping_per_turn_the_idle_reminder_after_a_sent_turn_end_is_a_duplicate() {
+    echo "Scenario: a turn end pinged, then claude's idle reminder (~60 s later) for the same session: one ping, the reminder is skipped: duplicate"
+
+    # given: the turn end was pinged
+    fresh; fake_slack 0; fake_ps_outside
+    notify stop '{"session_id": "n9", "last_assistant_message": "done"}'
+    wait_for '[ "$(sends)" -eq 1 ]' 30 0.2 || true
+
+    # when: claude's idle notification, no tool (category reminder)
+    notify notification '{"session_id": "n9", "message": "Claude is waiting for your input"}'
+    sleep 1
+
+    # then
+    check "one ping (got $(sends))" '[ "$(sends)" -eq 1 ]'
+    check "the reminder: skipped, duplicate" 'notes | jq -se "last | .category == \"reminder\" and .to == \"skipped\" and .why == \"duplicate\""'
+}
+
+scenario_a_reminder_with_no_turn_end_ping_still_pings() {
+    echo "Scenario: claude's idle reminder when no turn-end ping went out for the session: it pings (the safety net stays)"
+
+    # given
+    fresh; fake_slack 0; fake_ps_outside
+
+    # when
+    notify notification '{"session_id": "n10", "message": "Claude is waiting for your input"}'
+    wait_for '[ "$(sends)" -eq 1 ]' 30 0.2 || true
+
+    # then
+    check "one ping" '[ "$(sends)" -eq 1 ]'
+    check "logged: reminder, sent" 'notes | jq -se "last | .category == \"reminder\" and .to == \"sent\""'
+}
+
+scenario_a_second_dialog_ping_inside_the_gap_is_a_duplicate() {
+    echo "Scenario: two needs_input events for one pane inside the gap: one ping, then skipped: duplicate"
+
+    # given: a pane whose claude waits on a permission dialog
+    fresh; fake_slack 0; agent_pane; state_file waiting permission_prompt
+    local json='{"session_id": "n3", "tool_name": "Bash", "message": "Claude needs your permission"}'
+
+    # when
+    notify notification "$json" TMUX_PANE="$PANE"
+    wait_for '[ "$(sends)" -eq 1 ]' 30 0.2 || true
+    notify notification "$json" TMUX_PANE="$PANE"
+    sleep 1
+
+    # then
+    check "one ping" '[ "$(sends)" -eq 1 ]'
+    check "the second: skipped, duplicate" 'notes | jq -se "last | .to == \"skipped\" and .why == \"duplicate\" and .category == \"needs_input\""'
+}
+
+scenario_the_hook_and_the_status_bar_ping_once_for_one_dialog() {
+    echo "Scenario: claude's Notification hook and the status bar's needs-input fire together: exactly one ping"
+
+    # given: a dialog the status bar also sees
+    fresh; fake_slack 0; agent_pane; state_file waiting permission_prompt
+    printf '{"%s": {"dot": "needs_input", "since": %s}}\n' "$PANE" "$(date +%s)" > "$T/home/.cache/agent-sessions/statusbar-dots.json"
+
+    # when: both at once
+    notify notification '{"session_id": "n4", "tool_name": "Bash"}' TMUX_PANE="$PANE" &
+    notify needs-input '{"session_id": "n4"}' --pane "$PANE" &
+    wait
+    wait_for '[ "$(notes | wc -l)" -ge 2 ]' 30 0.2 || true
+    sleep 1
+
+    # then
+    check "one ping" '[ "$(sends)" -eq 1 ]'
+    check "one sent, one skipped (duplicate, or pending: whichever guard saw it first)" \
+        '[ "$(notes | jq -r .to | sort | paste -sd " ")" = "sent skipped" ] && notes | grep -qE "\"why\":\"(duplicate|pending)"'
+}
+
+scenario_a_dialog_answered_during_the_countdown_is_not_pinged() {
+    echo "Scenario: the dialog is answered before the countdown ends: skipped, resolved"
+
+    # given
+    fresh; fake_slack 0; agent_pane; state_file waiting permission_prompt
+
+    # when: a 2 s countdown; the dialog is answered 1 s in (PostToolUse: working)
+    notify notification '{"session_id": "n5", "tool_name": "Bash"}' TMUX_PANE="$PANE" AGENT_NOTIFY_COUNTDOWN=2
+    sleep 1; state_file working ""
+    wait_for 'notes | grep -q skipped' 30 0.2 || true
+
+    # then
+    check "nothing sent" '[ "$(sends)" -eq 0 ]'
+    check "logged: resolved" 'notes | jq -se "last | .to == \"skipped\" and .why == \"resolved\""'
+}
+
+scenario_needs_input_from_the_status_bar_checks_the_dot() {
+    echo "Scenario: the status bar's needs-input: sent while the dot is red, skipped once it isn't"
+
+    # given: a muse pane whose approval only the screen shows (its hook state says working)
+    fresh; fake_slack 0; agent_pane; state_file working ""
+    local dots="$T/home/.cache/agent-sessions/statusbar-dots.json"
+    printf '{"%s": {"dot": "needs_input", "since": 1}}\n' "$PANE" > "$dots"
+
+    # when/then
+    notify needs-input '{"session_id": "n6"}' --pane "$PANE" --runtime muse
+    wait_for '[ "$(sends)" -eq 1 ]' 30 0.2 || true
+    check "red: sent" '[ "$(sends)" -eq 1 ] && grep -q "Needs your input" "$T/slack-calls"'
+    printf '{"%s": {"dot": "working", "since": 1}}\n' "$PANE" > "$dots"
+    notify needs-input '{"session_id": "n7"}' --pane "$PANE" --runtime muse
+    sleep 1
+    check "no longer red: skipped, resolved" '[ "$(sends)" -eq 1 ] && notes | jq -se "last | .why == \"resolved\""'
+}
+
+scenario_the_header_s_folder_drops_the_prefixes_listed_in_notify_strip() {
+    echo "Scenario: the ping header's folder drops /data/users/<user>/ and ~/, then each prefix listed in ~/.config/agent-sessions/notify-strip (one per line); with no file, nothing more (the code names no repo, so the public copy and the devserver's are one file)"
+
+    # given: a turn end outside tmux in a repo's subfolder; the strip file lists another prefix,
+    # then the repo's
+    fresh; fake_slack 0; fake_ps_outside
+    mkdir -p "$T/home/.config/agent-sessions"
+    printf 'elsewhere/\nmonorepo/src/\n' > "$T/home/.config/agent-sessions/notify-strip"
+    local cwd="/data/users/$USER/monorepo/src/widgets"
+
+    # when
+    notify stop '{"session_id": "n20", "last_assistant_message": "done", "cwd": "'"$cwd"'"}'
+    wait_for '[ "$(sends)" -eq 1 ]' 30 0.2 || true
+
+    # then
+    check "the folder without the listed prefix (got: $(grep -o '· [^ *]*widgets' "$T/slack-calls" 2>/dev/null || true))" \
+        'grep -qF "· widgets" "$T/slack-calls"'
+
+    # given: no strip file
+    fresh; fake_slack 0; fake_ps_outside
+
+    # when
+    notify stop '{"session_id": "n21", "last_assistant_message": "done", "cwd": "'"$cwd"'"}'
+    wait_for '[ "$(sends)" -eq 1 ]' 30 0.2 || true
+
+    # then
+    check "without it, the repo's path stays (got: $(grep -o '· [^ *]*widgets' "$T/slack-calls" 2>/dev/null || true))" \
+        'grep -qF "· monorepo/src/widgets" "$T/slack-calls"'
+}
+
+scenario_an_unnamed_session_s_ping_is_not_titled_with_the_host() {
+    echo "Scenario: a pane still under tmux's default title (the host name: a muse with no session name yet) gives a ping titled with the agent, not the host's FQDN (finding 12)"
+
+    # given: a muse pane with tmux's default title, its dot red
+    fresh; fake_slack 0; agent_pane; state_file working ""
+    local host; host=$(tmux display-message -t "$PANE" -p '#{host}')
+    printf '{"%s": {"dot": "needs_input", "since": 1}}\n' "$PANE" > "$T/home/.cache/agent-sessions/statusbar-dots.json"
+
+    # when
+    notify needs-input '{"session_id": "n12"}' --pane "$PANE" --runtime muse
+    wait_for '[ "$(sends)" -eq 1 ]' 30 0.2 || true
+
+    # then
+    check "precondition: the title is the host ($host)" '[ "$(tmux display-message -t "$PANE" -p "#{pane_title}")" = "$host" ]'
+    check "sent, titled Muse (got: $(head -c 120 "$T/slack-calls" 2>/dev/null))" \
+        '[ "$(sends)" -eq 1 ] && grep -qF "**Muse**" "$T/slack-calls" && ! grep -qF "**$host**" "$T/slack-calls"'
+}
+
+# title <bash args> — agent-hooks-lib's session_title
+title() { bash -c '. "$0/agent-hooks-lib"; session_title "$@"' "$BIN_DIR" "$@"; }
+
+scenario_session_title_drops_codex_s_decorations() {
+    echo "Scenario: session_title for codex: its title is [a spinner or \"[ ! ] Action Required | \"]<thread title> | <project>; the session's name is the thread title (none before it has one), other runtimes' titles are kept whole"
+
+    # then
+    check "working: the spinner and the project dropped" '[ "$(title "⠙ probe-worker | proj" h h.x codex)" = probe-worker ]'
+    check "a question open (the mark blinks ! and .)" \
+        '[ "$(title "[ ! ] Action Required | probe-worker | proj" h h.x codex)" = probe-worker ] && [ "$(title "[ . ] Action Required | Run shell command | proj" h h.x codex)" = "Run shell command" ]'
+    check "the project alone (no thread title yet): none" '[ -z "$(title "proj" h h.x codex)" ]'
+    check "a thread title holding \" | \": only the project dropped" '[ "$(title "a | b | proj" h h.x codex)" = "a | b" ]'
+    check "claude: kept whole after its mark" '[ "$(title "✳ a | b" h h.x claude)" = "a | b" ] && [ "$(title "⠙ a | b" h h.x)" = "a | b" ]'
+    check "claude: a title without its mark (✳ or a spinner) is another program's: none" \
+        '[ -z "$(title "Thanks for flying Vim" h h.x claude)" ] && [ -z "$(title "Thanks for flying Vim" h h.x)" ]'
+    check "muse: kept whole" '[ "$(title "a | b" h h.x muse)" = "a | b" ]'
+}
+
+# title_in <locale> <bash args> — session_title under that LC_ALL, its stderr kept
+title_in() { local loc="$1"; shift; env LC_ALL="$loc" bash -c '. "$0/agent-hooks-lib"; session_title "$@"' "$BIN_DIR" "$@" 2>&1; }
+
+scenario_session_title_whatever_the_locale() {
+    echo "Scenario: session_title drops claude's mark the same under C.UTF-8 and C as under en_US.UTF-8: no sed error (glibc's C.UTF-8 refused the [⠀-⣿] range, so the ping lost its session's name: a session's FYI, 2026-11-20), and no other leading letter goes"
+
+    local loc
+    for loc in C.UTF-8 C en_US.UTF-8; do
+        check "$loc: the spinner dropped, nothing on stderr (got: $(title_in "$loc" "⠙ a | b" h h.x claude))" \
+            '[ "$(title_in "$loc" "⠙ a | b" h h.x claude)" = "a | b" ]'
+        check "$loc: ✳ dropped" '[ "$(title_in "$loc" "✳ x" h h.x claude)" = x ]'
+        check "$loc: a leading É kept (got: $(title_in "$loc" "Équipe x" h h.x muse))" \
+            '[ "$(title_in "$loc" "Équipe x" h h.x muse)" = "Équipe x" ]'
+    done
+}
+
+# codex_pane — PANE: a pane on the private server whose process parents a "codex" (a sleep),
+# titled as codex titles it while a question waits
+codex_pane() {
+    mkdir -p "$T/agents"; ln -sf "$(command -v sleep)" "$T/agents/codex"
+    tmux has-session -t n 2>/dev/null || tmux new-session -d -s n -x 120 -y 30
+    PANE=$(tmux new-window -d -t n: -P -F '#{pane_id}' "bash -c '\"$T/agents/codex\" 600; true'")
+    tmux select-pane -t "$PANE" -T "[ ! ] Action Required | probe-worker | proj"
+    local pane_pid; pane_pid=$(tmux display-message -t "$PANE" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"codex\"' | grep -q ." 30 || true
+}
+
+scenario_codex_s_side_sessions_never_ping_its_own_stop_does() {
+    echo "Scenario: codex's thread-title generator's Stop (transcript_path null, 5 s before the turn's end) and a codex run in a claude pane: no ping, no decision; codex's own Stop pings, headed by its thread title, signed Codex"
+
+    # given: a codex pane (unwatched) and a plain pane
+    fresh; fake_slack 0
+    codex_pane; local codex="$PANE"
+    agent_pane; local other="$PANE"
+
+    # when
+    notify stop '{"session_id": "c1", "transcript_path": null, "last_assistant_message": "{\"title\":\"Run shell command\"}"}' \
+        --runtime codex TMUX_PANE="$codex"
+    notify stop '{"session_id": "c2", "transcript_path": "/x/r.jsonl", "last_assistant_message": "exec done"}' \
+        --runtime codex TMUX_PANE="$other"
+    sleep 1
+    local side_sends side_notes
+    side_sends=$(sends); side_notes=$(notes | grep -c . || true)
+    notify stop '{"session_id": "c3", "transcript_path": "/x/r.jsonl"}' --runtime codex TMUX_PANE="$codex"
+    wait_for '[ "$(sends)" -eq 1 ]' 30 0.2 || true
+
+    # then
+    check "the side sessions: nothing sent, nothing decided" '[ "$side_sends" -eq 0 ] && [ "$side_notes" -eq 0 ]'
+    check "codex's own Stop: one ping" '[ "$(sends)" -eq 1 ]'
+    check "headed by the thread title (got: $(head -c 160 "$T/slack-calls" 2>/dev/null))" \
+        'grep -qF "**probe-worker**" "$T/slack-calls" && ! grep -qF "Action Required" "$T/slack-calls"'
+    check "signed Codex" 'grep -qF "Codex has finished." "$T/slack-calls"'
+}
+
+scenario_the_status_bar_s_needs_input_for_a_codex_pane_is_no_side_session() {
+    echo "Scenario: the status bar's needs-input for a codex pane (its payload has no transcript_path) still pings: the side-session filter is for codex's own hook calls"
+
+    # given: a codex pane, its dot red
+    fresh; fake_slack 0; codex_pane; state_file waiting request_user_input
+    printf '{"%s": {"dot": "needs_input", "since": 1}}\n' "$PANE" > "$T/home/.cache/agent-sessions/statusbar-dots.json"
+
+    # when
+    notify needs-input '{"session_id": "c4"}' --pane "$PANE" --runtime codex
+    wait_for '[ "$(sends)" -eq 1 ]' 30 0.2 || true
+
+    # then
+    check "sent" '[ "$(sends)" -eq 1 ]'
+}
+
+scenario_the_send_holds_the_pane_s_lock() {
+    echo "Scenario: the second decision and the send hold the pane's lock (so the hook and the status bar can't both ping)"
+
+    # given: the pane's needs_input lock held for 2 s by someone else
+    fresh; fake_slack 0; agent_pane; state_file waiting permission_prompt
+    local key lock
+    key="$(tmux display-message -p '#{pid}')-${PANE#%}"; lock="$T/notify/sent/$key.needs_input.lock"
+    mkdir -p "${lock%/*}"
+    ( flock 9; touch "$T/held"; sleep 2 ) 9>>"$lock" &
+    wait_for '[ -e "$T/held" ]' 20 0.1
+
+    # when
+    local t0 t1
+    t0=${EPOCHREALTIME/[.,]/}
+    notify notification '{"session_id": "n8", "tool_name": "Bash"}' TMUX_PANE="$PANE"
+    wait_for '[ "$(sends)" -eq 1 ]' 50 0.1 || true
+    t1=${EPOCHREALTIME/[.,]/}
+
+    # then
+    check "it sent once the lock was free (1.5 s at least)" '[ "$(sends)" -eq 1 ] && [ $((t1 - t0)) -ge 1500000 ]'
+}
+
+scenario_a_turn_end_waits_for_its_unread_mark() {
+    echo "Scenario: agent-state's unread mark can land after agent-notify starts: the turn end still pings"
+
+    # given: a pane, not unread yet (agent-state's Stop runs alongside)
+    fresh; fake_slack 0; agent_pane
+    local unread="$T/home/.cache/agent-sessions/unread.json"
+    echo '[]' > "$unread"
+
+    # when: a 2 s countdown; the unread mark lands 1 s in
+    notify stop '{"session_id": "n9", "last_assistant_message": "done"}' TMUX_PANE="$PANE" AGENT_NOTIFY_COUNTDOWN=2
+    sleep 1; printf '["%s"]\n' "$PANE" > "$unread"
+    wait_for '[ "$(sends)" -eq 1 ]' 40 0.2 || true
+
+    # then
+    check "sent" '[ "$(sends)" -eq 1 ]'
+
+    # when: the next turn end, read (not unread) by then
+    echo '[]' > "$unread"
+    notify stop '{"session_id": "n9", "last_assistant_message": "again"}' TMUX_PANE="$PANE" AGENT_NOTIFY_GAP_FINISHED=0 AGENT_NOTIFY_COUNTDOWN=1
+    wait_for 'notes | jq -se "last | .why == \"resolved\"" >/dev/null' 40 0.2 || true
+
+    # then
+    check "read by the time it would send: skipped, resolved" '[ "$(sends)" -eq 1 ] && notes | jq -se "last | .why == \"resolved\""'
+}
+
+# ── an orchestrator's pane: pings for his turns only (T1) ──────────────────
+
+# The probe's 14 real claude hook calls (claude 2.1.319, 2026-12-12; agent-hooks-test says what
+# each is): turns his, a task notification's, his (a prompt of his riding it), a swarm-tell post's;
+# claude's idle reminder after the last two.
+CLAUDE_HOOK_EVENTS="$BIN_DIR/agent-hooks-fixtures/claude-2.1.319/hook-events.jsonl"
+
+# replay_claude <session id> [VAR=value]... — those calls in order, from PANE, as claude's settings
+# wire them: agent-state for each, then agent-notify for Stop and Notification, its decision logged
+# before the next call (no countdown, no duplicate gap: a ping per turn end)
+replay_claude() {
+    local sid="$1" line event payload n; shift
+    while IFS= read -r line; do
+        event=$(jq -r .event <<< "$line")
+        payload=$(jq -c --arg s "$sid" '.payload | .session_id = $s' <<< "$line")
+        env -u TMUX -u SWARM_QUIET -u AGENT_SESSIONS_HOOKS HOME="$T/home" TMUX_PANE="$PANE" \
+            "$BIN_DIR/agent-state" "$(jq -rn --arg e "$event" '{SessionStart: "session-start",
+                UserPromptSubmit: "prompt-submit", Stop: "stop", Notification: "notification"}[$e]')" <<< "$payload"
+        case "$event" in
+            Stop|Notification)
+                n=$(notes | wc -l)
+                notify "${event,,}" "$payload" TMUX_PANE="$PANE" AGENT_NOTIFY_GAP_FINISHED=0 "$@"
+                wait_for "[ \$(notes | wc -l) -gt $n ]" 40 0.2 || true
+                ;;
+        esac
+    done < "$CLAUDE_HOOK_EVENTS"
+}
+# decisions <session id> — each agent-notify decision for it: "<event> <turn> <to> <why>"
+decisions() { notes | jq -r --arg s "$1" 'select(.session == $s) | "\(.event) \(.turn) \(.to) \(.why)"'; }
+
+scenario_an_orchestrator_s_pane_pings_his_turns_only() {
+    echo "Scenario: the his-asks rule off (agent-notify asks off): claude's real hook calls replayed on a pane marked agent-notify orchestrator: his turns' ends are sent; the task notification's and the post's are skipped (not his turn), the reminder after the post too; the log names each turn's origin"
+
+    # given: an unwatched pane, marked
+    fresh; fake_slack 0; agent_pane; set_asks off
+    env HOME="$T/home" TMUX_PANE="$PANE" "$BIN_DIR/agent-notify" orchestrator on </dev/null >/dev/null
+
+    # when
+    replay_claude "$SID-o"
+
+    # then
+    check "three pings, his three turns (got $(sends))" '[ "$(sends)" -eq 3 ]'
+    check "the decisions, in order (got: $(decisions "$SID-o" | paste -sd ";"))" \
+        '[ "$(decisions "$SID-o" | paste -sd ";")" = "stop him sent slack;stop him sent slack;stop notification skipped not his turn;stop him sent slack;notification him skipped duplicate;stop post skipped not his turn;notification post skipped not his turn" ]'
+    check "the last ping is his answer (B), not the post's (POSTED)" 'tail -2 "$T/slack-calls" | grep -qx B'
+}
+
+scenario_an_unmarked_pane_pings_every_turn_and_logs_whose_it_was() {
+    echo "Scenario: the his-asks rule off: the same calls on a pane not marked: every turn end is sent, as before; the log still names each turn's origin (what a mark would cut)"
+
+    # given: an unwatched pane, not marked
+    fresh; fake_slack 0; agent_pane; set_asks off
+
+    # when
+    replay_claude "$SID-u"
+
+    # then
+    check "five pings (got $(sends))" '[ "$(sends)" -eq 5 ]'
+    check "each turn's origin logged (got: $(decisions "$SID-u" | grep "^stop" | cut -d" " -f2 | paste -sd " "))" \
+        '[ "$(decisions "$SID-u" | grep "^stop" | cut -d" " -f2 | paste -sd " ")" = "him him notification him post" ]'
+}
+
+scenario_his_asks_a_turn_he_did_not_start_pings_once_to_end_his_ask() {
+    echo "Scenario: the his-asks rule (on by default; Augustin, 12-15: 'only interested by notifications when this is something I triggered manually'): a lead's, a post's or a task notification's turn end pings only to end work he asked for, once: a lead's turn before any ask of his is skipped (not his ask); his own turn pings as before and leaves his ask open (it often only dispatched the work: the replay's pings 2-4 min after his ask); the next lead turn's end pings and closes it; the one after is skipped"
+
+    # given: an unwatched pane, not marked, the rule on (no switch file)
+    fresh; fake_slack 0; agent_pane
+
+    # when: a lead's turn; his; a lead's; a lead's again
+    prompt "$SID-h" k1 "[from lead-x | wren:3] status"; turn_end "$SID-h" k1
+    prompt "$SID-h" k2 "please look at the build"; turn_end "$SID-h" k2
+    prompt "$SID-h" k3 "[from lead-x | wren:3] build fixed"; turn_end "$SID-h" k3
+    prompt "$SID-h" k4 "[from lead-x | wren:3] one more thing"; turn_end "$SID-h" k4
+
+    # then
+    check "the decisions, in order (got: $(decisions "$SID-h" | paste -sd ";"))" \
+        '[ "$(decisions "$SID-h" | paste -sd ";")" = "stop lead skipped not his ask;stop him sent slack;stop lead sent slack;stop lead skipped not his ask" ]'
+}
+
+scenario_his_ask_waits_while_a_background_agent_runs_not_for_a_watcher() {
+    echo "Scenario: his ask's end-of-work ping waits while the session's claude still runs a background agent (its own status busy at the turn's end: work not done), but not for a background shell (◐, shell: a watcher or a wait may never end, as on an orchestrator)"
+
+    # given: a claude pane whose own status is busy; his ask
+    fresh; fake_slack 0; native_claude_pane busy
+    prompt "$SID-b" k1 "run the survey"; turn_end "$SID-b" k1
+
+    # when: a task notification's turn ends while busy; another once its status is shell
+    prompt "$SID-b" k2 "<task-notification> done"; turn_end "$SID-b" k2
+    native_status shell
+    prompt "$SID-b" k3 "<task-notification> done"; turn_end "$SID-b" k3
+
+    # then
+    check "busy: skipped, said; shell: sent (got: $(decisions "$SID-b" | paste -sd ";"))" \
+        '[ "$(decisions "$SID-b" | paste -sd ";")" = "stop him sent slack;stop notification skipped his ask, a background agent running;stop notification sent slack" ]'
+}
+
+scenario_his_asks_on_an_orchestrator_end_his_ask_where_t1_skipped_it() {
+    echo "Scenario: with the rule on, a pane marked agent-notify orchestrator follows it too (every session): the end of the work he asked for pings once, where T1 alone skipped every turn he didn't start"
+
+    # given: a marked pane; his ask
+    fresh; fake_slack 0; agent_pane
+    env HOME="$T/home" TMUX_PANE="$PANE" "$BIN_DIR/agent-notify" orchestrator on </dev/null >/dev/null
+    prompt "$SID-r" k1 "dispatch the ramp"; turn_end "$SID-r" k1
+
+    # when: two leads report
+    prompt "$SID-r" k2 "[from heron-lead | wren:5] ramp done"; turn_end "$SID-r" k2
+    prompt "$SID-r" k3 "[from egret-lead | wren:6] tests done"; turn_end "$SID-r" k3
+
+    # then
+    check "his turn, then the first lead's end, then nothing (got: $(decisions "$SID-r" | paste -sd ";"))" \
+        '[ "$(decisions "$SID-r" | paste -sd ";")" = "stop him sent slack;stop lead sent slack;stop lead skipped not his ask" ]'
+}
+
+scenario_agent_notify_asks_switches_the_rule() {
+    echo "Scenario: agent-notify asks prints the rule's state (on without a file), asks off turns it off (a lead's turn pings again on an unmarked pane), asks on back; anything else is a usage error"
+
+    # given
+    fresh; fake_slack 0; agent_pane
+    local first off on bad rc=0
+
+    # when
+    first=$(env HOME="$T/home" "$BIN_DIR/agent-notify" asks </dev/null)
+    off=$(env HOME="$T/home" "$BIN_DIR/agent-notify" asks off </dev/null)
+    prompt "$SID-s" k1 "[from lead-x | wren:3] status"; turn_end "$SID-s" k1
+    on=$(env HOME="$T/home" "$BIN_DIR/agent-notify" asks on </dev/null)
+    env HOME="$T/home" "$BIN_DIR/agent-notify" asks maybe </dev/null >/dev/null 2>&1 || rc=$?
+
+    # then
+    check "on by default (got: $first)" '[ "$first" = on ]'
+    check "off, said (got: $off)" '[ "$off" = off ]'
+    check "off: the lead's turn pings (got: $(decisions "$SID-s"))" '[ "$(decisions "$SID-s")" = "stop lead sent slack" ]'
+    check "on again (got: $on)" '[ "$on" = on ]'
+    check "a usage error (got $rc)" '[ $rc -eq 2 ]'
+}
+
+scenario_an_orchestrator_s_turn_with_no_stamp_of_its_own_pings() {
+    echo "Scenario: on a marked pane, a turn end whose key isn't the stamp's (a turn that came with no prompt hook), or with no stamp at all: sent, logged unknown (fail open: never miss his answer)"
+
+    # given: a marked pane; a lead's turn k1 stamped
+    fresh; fake_slack 0; agent_pane
+    env HOME="$T/home" TMUX_PANE="$PANE" "$BIN_DIR/agent-notify" orchestrator on </dev/null >/dev/null
+    env -u TMUX HOME="$T/home" TMUX_PANE="$PANE" "$BIN_DIR/agent-state" prompt-submit \
+        <<< "{\"session_id\": \"$SID-k\", \"prompt_id\": \"k1\", \"prompt\": \"[from lead-x | wren:3]\"}"
+
+    # when: turn k2 ends; then a session with no stamp
+    notify stop "{\"session_id\": \"$SID-k\", \"prompt_id\": \"k2\", \"last_assistant_message\": \"done\"}" TMUX_PANE="$PANE"
+    wait_for '[ "$(sends)" -eq 1 ]' 40 0.2 || true
+    notify stop "{\"session_id\": \"$SID-n\", \"prompt_id\": \"k3\", \"last_assistant_message\": \"done\"}" TMUX_PANE="$PANE" AGENT_NOTIFY_GAP_FINISHED=0
+    wait_for '[ "$(sends)" -eq 2 ]' 40 0.2 || true
+
+    # then
+    check "another turn's stamp: sent, unknown (got: $(decisions "$SID-k"))" '[ "$(decisions "$SID-k")" = "stop unknown sent slack" ]'
+    check "no stamp: sent, unknown (got: $(decisions "$SID-n"))" '[ "$(decisions "$SID-n")" = "stop unknown sent slack" ]'
+}
+
+# ── the status bar's trigger ────────────────────────────────────────────────
+
+# claude_pane — PANE runs a fake claude (sleep, by that name) as its pane process's child
+claude_pane() {
+    mkdir -p "$T/agents"; ln -sf "$(command -v sleep)" "$T/agents/claude"
+    tmux has-session -t n 2>/dev/null || tmux new-session -d -s n -x 120 -y 30
+    PANE=$(tmux new-window -d -t n: -P -F '#{pane_id}' "bash -c '\"$T/agents/claude\" 600; true'")
+    local pane_pid
+    pane_pid=$(tmux display-message -t "$PANE" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"claude\"' | grep -q ." 30 || true
+}
+status_bar() {
+    HOME="$T/home" PATH="$T/fake:$PATH" TMUX_REMOTE_SERVERS="" AGENT_NOTIFY_DIR="$T/notify" \
+        AGENT_NOTIFY_NEEDS_INPUT_AFTER=1 "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+}
+
+scenario_the_status_bar_pings_a_dot_that_stays_red() {
+    echo "Scenario: a dot red for AGENT_NOTIFY_NEEDS_INPUT_AFTER s makes the status bar start agent-notify needs-input, once"
+
+    # given: an agent asking a question (AskUserQuestion: red)
+    fresh; fake_slack 0; claude_pane; state_file waiting AskUserQuestion
+
+    # when/then: first seen red: too early
+    status_bar
+    sleep 0.5
+    check "just red: nothing yet" '[ "$(sends)" -eq 0 ]'
+
+    # when/then: red for over a second
+    sleep 1
+    status_bar
+    wait_for '[ "$(sends)" -eq 1 ]' 40 0.2 || true
+    check "red long enough: one ping" '[ "$(sends)" -eq 1 ] && grep -q "Needs your input" "$T/slack-calls"'
+    check "logged by agent-notify: needs-input, sent" 'notes | jq -se "last | .event == \"needs-input\" and .to == \"sent\" and .pane == \"$PANE\""'
+
+    # when/then: still red on later polls
+    status_bar; sleep 1; status_bar; sleep 0.5
+    check "once per episode" '[ "$(notes | wc -l)" -eq 1 ]'
+
+    # when/then: answered, then red again (a new episode)
+    state_file working ""; status_bar
+    state_file waiting AskUserQuestion; status_bar; sleep 1.2; status_bar
+    wait_for '[ "$(notes | wc -l)" -ge 2 ]' 40 0.2 || true
+    check "a new episode is decided again (inside the gap: duplicate)" 'notes | jq -se "last | .why == \"duplicate\""'
+    private_tmux_reset
+}
+
+run_suite "agent-notify tests" "$@"

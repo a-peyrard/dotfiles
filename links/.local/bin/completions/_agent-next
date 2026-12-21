@@ -1,0 +1,5 @@
+#compdef agent-next
+
+_arguments '(- *)'{-h,--help}'[show the help]' \
+    '(1)--dry-run[print the order and where a press would go; change nothing]' \
+    '1:tmux client:' '2:current pane:_agent_panes'

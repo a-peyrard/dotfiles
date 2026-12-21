@@ -1,0 +1,4 @@
+#compdef tmux-layout-legacy-test
+
+# tmux-layout-legacy-test's scenarios (agent-test-lib's run_suite), or --list
+_arguments '(- *)--list[list the scenarios]' '(- *)'{-h,--help}'[show the help]' '*:scenario:_agent_scenarios'

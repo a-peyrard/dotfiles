@@ -1,0 +1,97 @@
+#!/usr/bin/env bash
+# agent-tower-test — agent-tower's command line, its probe on a tmux server, and its UI suite
+# Covers: agent-tower
+#
+# Usage: agent-tower-test              Run all scenarios
+#        agent-tower-test <name>       Run a specific scenario
+#        agent-tower-test --list       List available scenarios
+#
+# The tower's own tests (pytest, agent-tower-fixtures/test_agent_tower.py: the tree, the card,
+# the keys, the jump, the probe's card rules, on recorded rows) run under the Textual the
+# launcher pins; the smoke checks run the launcher. tmux is a private server; the UI suite uses
+# its own scratch state file and a fake agent-jump: never the real state file, never a real jump.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-tower-test
+
+# the launcher's pin (its PEP 723 header), so the UI suite runs what the tower runs
+TEXTUAL=$(sed -n 's/^# dependencies = \["\(textual==[^"]*\)"\]$/\1/p' "$BIN_DIR/agent-tower")
+
+T=""
+suite_check_host() {
+    if command -v uv >/dev/null; then echo ready; return 0; fi
+    echo "no uv: the tower is a uv script" >&2
+    return 1
+}
+suite_setup() { T="$(mktemp -d)"; }
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+
+scenario_help_shows_the_usage_and_the_snapshot_flag() {
+    echo "Scenario: agent-tower --help prints its usage, keys and --snapshot, and exits 0"
+
+    # when
+    local out rc=0
+    out=$(agent-tower --help 2>&1) || rc=$?
+
+    # then
+    check "exit 0 (got $rc)" '[ "$rc" -eq 0 ]'
+    check "the usage line" 'grep -q "^Usage: agent-tower " <<< "$out"'
+    check "the --snapshot flag" 'grep -q -- "--snapshot" <<< "$out"'
+    check "the keys, Enter's jump among them" 'grep -q "Enter (or a double-click) jump to the session" <<< "$out"'
+}
+
+scenario_an_unknown_argument_exits_1_naming_it() {
+    echo "Scenario: agent-tower --bogus says which argument it doesn't know, exit 1"
+
+    # when
+    local out rc=0
+    out=$(agent-tower --bogus 2>&1) || rc=$?
+
+    # then
+    check "exit 1 (got $rc)" '[ "$rc" -eq 1 ]'
+    check "it names --bogus (got: $out)" 'grep -q "unknown argument --bogus" <<< "$out"'
+}
+
+scenario_snapshot_lists_this_hosts_sessions() {
+    echo "Scenario: agent-tower --snapshot on a tmux server with a claude in it: one JSON object, its session and row"
+
+    # given: a session whose pane runs a sleep named claude
+    ln -sf "$(command -v sleep)" "$T/claude"
+    tmux new-session -d -s tower-test "bash -c '\"$T/claude\" 600; true'"
+    # the fake itself, a child of the pane's shell: any real claude on the host satisfied a bare
+    # `ps -eo comm=`, so under load the snapshot could run before the fake started (12-12)
+    local pane_pid
+    pane_pid=$(tmux display-message -p -t tower-test '#{pane_pid}')
+    wait_for "pgrep -x claude -P $pane_pid" 30 || true
+
+    # when
+    local out
+    # stdout only: a first run under a new path has uv print "Installed N packages" on stderr,
+    # which broke the JSON (12-12)
+    out=$(agent-tower --snapshot 2>"$T/snapshot.err") || true
+
+    # then
+    check "one JSON object with rows, sessions and ts" 'jqe ".rows and .sessions and .ts" <<< "$out"'
+    check "its session" 'jqe ".sessions | has(\"tower-test\")" <<< "$out"'
+    check "a claude row in it" 'jqe "any(.rows[]; .session == \"tower-test\" and .engine == \"claude\")" <<< "$out"'
+}
+
+scenario_the_ui_suite_passes() {
+    echo "Scenario: the tower's pytest suite (agent-tower-fixtures/test_agent_tower.py) passes under the pinned Textual"
+
+    # when
+    local out rc=0
+    out=$(cd "$T" && PYTHONPATH="$BIN_DIR" uv run --quiet --with "$TEXTUAL" --with pytest \
+        python -m pytest -q -rf -p no:cacheprovider "$BIN_DIR/agent-tower-fixtures/test_agent_tower.py" 2>&1) || rc=$?
+
+    # then
+    check "the launcher pins Textual ($TEXTUAL)" '[ -n "$TEXTUAL" ]'
+    check "every test passed: $(tail -1 <<< "$out")" '[ "$rc" -eq 0 ] && tail -1 <<< "$out" | grep -q " passed"'
+    # which ones failed, so a flaky one can be named (-rf's summary lines)
+    if [ "$rc" -ne 0 ]; then grep '^FAILED' <<< "$out" | sed 's/^/    /' || true; fi
+}
+
+run_suite "agent-tower tests" "$@"

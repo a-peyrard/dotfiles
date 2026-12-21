@@ -1,0 +1,610 @@
+#!/usr/bin/env bash
+# agent-thaw-test — agent-thaw resumes frozen sessions into the right panes (F19)
+# Covers: agent-thaw
+#
+# Usage: agent-thaw-test              Run all scenarios
+#        agent-thaw-test <name>       Run a specific scenario
+#        agent-thaw-test --list       List available scenarios
+#
+# A private tmux server, a sandbox HOME holding a snapshot (the shape agent-freeze
+# writes). Nothing is really resumed: a pane "at a shell" runs a fake `bash` that
+# writes each line agent-thaw types into a file, then runs it with fake agents
+# (claude, muse, codex) that stay up, or die at once for a session id with "dies".
+# No user certificate to wait for (no agent-site-lib) unless a scenario names one;
+# agent-thaw checks the agents 2 s after the last resume.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-thaw-test
+export AGENT_SITE_LIB=/nonexistent/agent-site-lib AGENT_THAW_ALIVE_AFTER=2
+unset AGENT_THAW_CERT AGENT_THAW_CERT_WAIT AGENT_THAW_CERT_POLL AGENT_THAW_IN_BACKGROUND
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+fresh() {
+    suite_teardown
+    private_tmux_reset
+    T="$(mktemp -d)"
+    mkdir -p "$T/fake" "$T/home/.cache/agent-sessions/snapshots" "$T/cwd"
+    # the shell: writes each line typed into its file, then runs it, the fake agents first on PATH
+    cat > "$T/fake/bash" <<EOF
+#!/bin/bash
+export PATH="$T/fake:\$PATH"
+: >> "\$1"
+while IFS= read -r l; do printf '%s\n' "\$l" >> "\$1"; eval "\$l"; done
+EOF
+    # the agents: up until killed; for a session id with "dies", dead at once, saying why
+    local agent
+    for agent in claude muse codex; do
+        cat > "$T/fake/$agent" <<'EOF'
+#!/bin/bash
+case "$*" in *dies*) echo "User certificate not found" >&2; exit 1 ;; esac
+sleep 600
+EOF
+    done
+    chmod +x "$T"/fake/*
+    # nvc and nvim, stubbed, first on agent-thaw's PATH (thaw): nvc logs its pane and its args,
+    # nvim waits on its terminal (a cat named nvim)
+    mkdir -p "$T/stub"
+    printf '#!/bin/bash\nprintf "%%s %%s\\n" "${TMUX_PANE:-}" "$*" >> %q\n' "$T/nvc.log" > "$T/stub/nvc"
+    chmod +x "$T/stub/nvc"
+    ln -s "$(command -v cat)" "$T/stub/nvim"
+    tmux new-session -d -s t -x 200 -y 50 -n first "sleep 600"
+}
+
+# shell_window <name> — a window whose pane is "at a shell", recording what's typed
+# into $T/typed-<name>
+shell_window() {
+    tmux new-window -d -t t: -n "$1" "$T/fake/bash $T/typed-$1"
+    wait_for "[ \"\$(tmux display-message -t t:$1 -p '#{pane_current_command}')\" = bash ]" 30 || true
+}
+
+# snapshot <session json>... — the last snapshot, with these sessions
+snapshot() {
+    local f="$T/home/.cache/agent-sessions/snapshots/frozen_1.json"
+    jq -n '{frozen_at: "2026-09-30T10:00:00Z", sessions: $ARGS.positional}' --jsonargs "$@" > "$f"
+    ln -sfn frozen_1.json "$T/home/.cache/agent-sessions/snapshots/last"
+}
+
+# entry <id> <runtime> <window> <window index> [cwd] [unread] [status_since]
+entry() {
+    jq -nc --arg id "$1" --arg rt "$2" --arg wn "$3" --argjson wi "$4" --arg cwd "${5:-}" \
+        --argjson u "${6:-false}" --arg ss "${7:-2026-09-30T09:00:00Z}" \
+        '{session_id: $id, runtime: $rt, window_name: $wn, window_index: $wi, pane_index: 0,
+          tmux_session: "t", unread: $u, status: "waiting", status_since: $ss}
+         + (if $cwd == "" then {} else {cwd: $cwd} end)'
+}
+
+OUT="" RC=0
+thaw() { RC=0; OUT=$(HOME="$T/home" PATH="$T/stub:$PATH" "$BIN_DIR/agent-thaw" --no-stagger "$@" 2>&1) || RC=$?; }
+typed() { cat "$T/typed-$1" 2>/dev/null; }
+widx() { tmux display-message -t "t:$1" -p '#{window_index}'; }
+
+scenario_thaw_resumes_each_runtime_in_its_pane() {
+    echo "Scenario: each frozen session is resumed in its pane with its runtime's verb, after a cd to its cwd when it still exists"
+
+    # given: three shell panes, a snapshot with a claude (cwd kept), a muse (cwd gone) and a codex
+    fresh
+    shell_window wa; shell_window wb; shell_window wc
+    snapshot "$(entry s-claude claude wa "$(widx wa)" "$T/cwd")" "$(entry s-muse muse wb "$(widx wb)" /no/such/dir)" \
+        "$(entry s-codex codex wc "$(widx wc)" "$T/cwd")"
+
+    # when
+    thaw
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "claude: cd, then claude --resume (got: $(typed wa))" 'wait_for "[ \"\$(typed wa)\" = \"cd $T/cwd && claude --resume s-claude\" ]" 20 0.1'
+    check "muse, its cwd gone: no cd (got: $(typed wb))" 'wait_for "[ \"\$(typed wb)\" = \"muse resume s-muse\" ]" 20 0.1'
+    check "codex: cd, then codex resume (got: $(typed wc))" 'wait_for "[ \"\$(typed wc)\" = \"cd $T/cwd && codex resume s-codex\" ]" 20 0.1'
+    check "says so" 'echo "$OUT" | grep -q "done: 3 resumed, 0 skipped"'
+}
+
+scenario_thaw_skips_what_it_cannot_resume() {
+    echo "Scenario: a pane not at a shell, a missing window and an unknown runtime (relic, retired) are skipped and said; --dry-run types nothing"
+
+    # given
+    fresh
+    shell_window wa; shell_window wb
+    tmux new-window -d -t t: -n busy "sleep 600"
+    wait_for "[ \"\$(tmux display-message -t t:busy -p '#{pane_current_command}')\" = sleep ]" 30 || true
+    snapshot "$(entry s-busy claude busy "$(widx busy)")" "$(entry s-gone claude nowhere 9)" \
+        "$(entry s-mc relic wb "$(widx wb)")" "$(entry s-ok claude wa "$(widx wa)")"
+
+    # when/then: a dry run
+    thaw --dry-run
+    check "dry run: would resume the one it can" 'echo "$OUT" | grep -q "would resume s-ok"'
+    check "and types nothing" '[ -z "$(typed wa)" ]'
+
+    # when/then: for real
+    thaw
+    check "not a shell: skipped" 'echo "$OUT" | grep -q "SKIP s-busy — pane .* running .sleep., not a shell"'
+    check "missing window: skipped" 'echo "$OUT" | grep -q "SKIP s-gone — window .nowhere. not found"'
+    check "unknown runtime: skipped, nothing typed there" \
+        'echo "$OUT" | grep -q "unknown runtime .relic." && [ -z "$(typed wb)" ]'
+    check "the good one resumed" 'wait_for "[ \"\$(typed wa)\" = \"claude --resume s-ok\" ]" 20 0.1'
+    check "1 resumed, 3 skipped" 'echo "$OUT" | grep -q "done: 1 resumed, 3 skipped"'
+}
+
+scenario_thaw_skips_a_shell_that_runs_an_agent() {
+    echo "Scenario: a pane whose bash runs an agent (a swarm worker's launcher: tmux reports bash) is not at a shell: skipped, nothing typed (finding 26)"
+
+    # given: a pane running `bash -c '<claude> 600; true'`; its child's comm is claude
+    fresh
+    tmux new-window -d -t t: -n worker "$(command -v bash) -c '$T/fake/claude 600; true'"
+    wait_for "[ \"\$(tmux display-message -t t:worker -p '#{pane_current_command}')\" = bash ] \
+        && pgrep -x claude -P \"\$(tmux display-message -t t:worker -p '#{pane_pid}')\"" 30 || true
+    snapshot "$(entry s-worker claude worker "$(widx worker)")"
+
+    # when/then: a dry run
+    thaw --dry-run
+    check "dry run: would not resume it" '! echo "$OUT" | grep -q "would resume s-worker"'
+
+    # when/then: for real
+    thaw
+    check "skipped, says an agent runs there (got: $(echo "$OUT" | grep SKIP))" \
+        'echo "$OUT" | grep -q "SKIP s-worker — pane .* runs claude"'
+    check "nothing typed into the pane" '! tmux capture-pane -p -t t:worker | grep -q "resume"'
+    check "0 resumed, 1 skipped" 'echo "$OUT" | grep -q "done: 0 resumed, 1 skipped"'
+}
+
+scenario_thaw_finds_a_moved_window_by_name() {
+    echo "Scenario: a window that moved (another index after the restore) is found by its name"
+
+    # given: the snapshot says index 7; the window is elsewhere
+    fresh
+    shell_window moved
+    snapshot "$(entry s-moved claude moved 7)"
+
+    # when
+    thaw
+
+    # then
+    check "resumed there (got: $(typed moved))" 'wait_for "[ \"\$(typed moved)\" = \"claude --resume s-moved\" ]" 20 0.1'
+}
+
+scenario_thaw_takes_the_newest_session_per_pane_and_restores_unread() {
+    echo "Scenario: two sessions frozen for one pane: only the newest is resumed (N1); an unread one is unread again"
+
+    # given
+    fresh
+    shell_window wa
+    snapshot "$(entry s-old claude wa "$(widx wa)" "" false 2026-09-30T08:00:00Z)" \
+        "$(entry s-new claude wa "$(widx wa)" "" true 2026-09-30T09:30:00Z)"
+
+    # when
+    thaw
+
+    # then
+    check "only the newest (got: $(typed wa))" 'wait_for "[ \"\$(typed wa)\" = \"claude --resume s-new\" ]" 20 0.1'
+    check "the older one dropped, said" 'echo "$OUT" | grep -q "1 older duplicate(s) dropped"'
+    local pane; pane=$(tmux display-message -t t:wa -p '#{pane_id}')
+    check "its pane ($pane) unread again" 'jqe --arg p "$pane" "index(\$p) != null" "$T/home/.cache/agent-sessions/unread.json"'
+}
+
+scenario_thaw_says_ok_only_for_an_agent_still_up_after_its_resume() {
+    echo "Scenario: ✓ only for an agent still running AGENT_THAW_ALIVE_AFTER s after its resume (on 2026-12-05 all 22 resumes died at once, each had said ✓ when typed); one that died is ✗ with its pane's last lines, counted, with the command that resumes it again; a dead letter, exit 2"
+
+    # given: two shell panes; one session's agent stays up, the other's dies at once
+    fresh
+    shell_window wa; shell_window wb
+    snapshot "$(entry s-up claude wa "$(widx wa)")" "$(entry s-dies codex wb "$(widx wb)")"
+
+    # when
+    thaw
+
+    # then
+    check "exit 2 (got $RC)" '[ $RC -eq 2 ]'
+    check "✓ for the one up (got: $(echo "$OUT" | grep "✓ wa"))" 'echo "$OUT" | grep -q "✓ wa:0 → s-up (claude) running"'
+    check "✗ for the one that died, with its last lines (got: $(echo "$OUT" | grep "✗"))" \
+        'echo "$OUT" | grep -A4 "✗ wb:0 → s-dies (codex) not running 2 s after its resume" | grep -q "^ *User certificate not found"'
+    check "no ✓ for it" '! echo "$OUT" | grep -q "✓ wb:0"'
+    check "counted (got: $(echo "$OUT" | grep done:))" 'echo "$OUT" | grep -q "done: 1 resumed, 1 not running, 0 skipped"'
+    check "with the command that resumes it again" \
+        'echo "$OUT" | grep -q "1 resumed agent(s) not running: once the cause is fixed, agent-thaw --from frozen_1.json resumes them again"'
+    check "in a dead letter" 'grep -qP "^\S+\tagent-thaw\tthaw\t-\t1 resumed agent\(s\) not running: .*agent-thaw --from frozen_1.json" "$T/home/.cache/agent-sessions/hooks-deadletter.log"'
+}
+
+# as_worker <swarm id/name> [pane before] — the entry on stdin, frozen as that swarm worker
+as_worker() { jq -c --arg w "$1" --arg p "${2:-}" '. + {swarm_worker: $w} + (if $p == "" then {} else {pane_id: $p} end)'; }
+
+scenario_thaw_resumes_a_swarm_worker_through_swarm_resume() {
+    echo "Scenario: a swarm worker (swarm_worker in the snapshot) comes back through swarm-resume, into its restored pane (--id --name --session --pane <it> --no-wait: its launcher's environment, quiet mark, turn-end marker and death trailer; typed, claude --resume brought it back plain: 2026-12-06), checked running as any agent; swarm-resume failing: the typed resume, said; its agent ending at once, its pane closed: ✗, with where its launcher left its last lines and the command that brings it back"
+
+    # given: three workers' shells; swarm-resume stubbed: it logs its arguments, brings w1 back
+    # (its pane respawned, an agent in it), fails for w2, and w3's agent ends at once
+    fresh
+    shell_window w1; shell_window w2; shell_window w3
+    mkdir -p "$T/stub-swarm"
+    cat > "$T/stub-swarm/swarm-resume" <<EOF
+#!/bin/bash
+echo "\$*" >> "$T/swarm-resume.log"
+while [ \$# -gt 0 ]; do case "\$1" in --name) name=\$2; shift 2 ;; --pane) pane=\$2; shift 2 ;; *) shift ;; esac; done
+case "\$name" in
+    w1) tmux respawn-pane -k -t "\$pane" "$(command -v bash) -c '$T/fake/claude via-swarm-resume; true'" ;;
+    w2) echo "swarm-resume: no launcher for w2" >&2; exit 1 ;;
+    w3) tmux respawn-pane -k -t "\$pane" true ;;
+esac
+EOF
+    chmod +x "$T/stub-swarm/swarm-resume"
+    snapshot "$(entry s-w1 claude w1 "$(widx w1)" | as_worker swarm-x/w1)" \
+        "$(entry s-w2 claude w2 "$(widx w2)" | as_worker swarm-x/w2)" \
+        "$(entry s-w3 claude w3 "$(widx w3)" | as_worker swarm-x/w3)"
+    local p1 p3
+    p1=$(tmux display-message -t t:w1 -p '#{pane_id}'); p3=$(tmux display-message -t t:w3 -p '#{pane_id}')
+
+    # when
+    PATH="$T/stub-swarm:$PATH" thaw
+
+    # then
+    check "w1: swarm-resume into its pane (got: $(head -n 1 "$T/swarm-resume.log" 2>/dev/null))" \
+        'grep -qxF -- "--id swarm-x --name w1 --session s-w1 --pane $p1 --no-wait" "$T/swarm-resume.log"'
+    check "nothing typed there, said (got: $(echo "$OUT" | grep "resuming w1"))" \
+        '[ -z "$(typed w1)" ] && echo "$OUT" | grep -q "resuming w1:0 → s-w1 (claude) .* through swarm-resume"'
+    check "running: ✓" 'echo "$OUT" | grep -q "✓ w1:0 → s-w1 (claude) running"'
+    check "w2: swarm-resume failed, said, its resume typed (got: $(echo "$OUT" | grep "swarm-resume failed"))" \
+        'echo "$OUT" | grep -q "(swarm-resume failed: swarm-resume: no launcher for w2; typing its resume instead)" &&
+         wait_for "[ \"\$(typed w2)\" = \"claude --resume s-w2\" ]" 20 0.1'
+    check "w3: ✗, its pane closed, its launcher's last lines and the way back (got: $(echo "$OUT" | grep -A1 "✗ w3"))" \
+        'echo "$OUT" | grep -q "✗ w3:0 → s-w3 (claude) not running" &&
+         echo "$OUT" | grep -qF "its pane closed: its launcher left its last lines in $SWARM_ROOT/swarm-x/error-w3.md; swarm-resume --id swarm-x --name w3 --session s-w3 brings it back"'
+    check "exit 2 (got $RC)" '[ $RC -eq 2 ]'
+}
+
+# launcher <name> — swarm-x's launcher for worker <name>, swarm-spawn's shape (its env, its agent
+# line, an end after it), the fake agents first on its PATH
+launcher() {
+    local d="$SWARM_ROOT/swarm-x"
+    mkdir -p "$d" "$T/agents"
+    ln -sf "$T/fake/claude" "$T/agents/claude"
+    {
+        printf '#!/usr/bin/env bash\nexport SWARM_ID=swarm-x\nexport SWARM_NAME=%s\nexport SWARM_DIR=%q\n' "$1" "$d"
+        printf 'export SWARM_LAUNCHER=1\nexport PATH=%q:"$PATH"\n' "$T/agents"
+        printf 'claude --name %s "$SWARM_PROMPT"\nrc=$?\nexit $rc\n' "$1"
+    } > "$d/launch-$1.sh"
+    chmod +x "$d/launch-$1.sh"
+}
+
+# agent_env <pane> — the environment of the agent that pane's process runs
+agent_env() { tr '\0' '\n' < "/proc/$(pgrep -x claude -P "$(tmux display-message -t "$1" -p '#{pane_pid}')" | head -n 1)/environ"; }
+
+scenario_thaw_brings_a_swarm_worker_back_with_its_launcher_s_environment() {
+    echo "Scenario: with the real swarm-resume, a worker comes back in its restored pane running its launcher (SWARM_ID and SWARM_NAME in its agent's environment), tagged, its panes.txt line that pane once (thaw's own rewrite doesn't fight swarm-resume's); also when an earlier thaw left its tag on that shell and panes.txt naming it (its typed resume died): a stale tag, not a live worker"
+
+    # given: w's launcher, panes.txt naming its pane before the restart; swarm-resume's panes start
+    # with sh (fast, no rc file)
+    fresh
+    tmux set -g default-shell /bin/sh
+    shell_window ww
+    launcher w
+    echo "w:local:%77" > "$SWARM_ROOT/swarm-x/panes.txt"
+    snapshot "$(entry s-w claude ww "$(widx ww)" | as_worker swarm-x/w %77)"
+    local pw; pw=$(tmux display-message -t t:ww -p '#{pane_id}')
+
+    # when
+    AGENT_THAW_ALIVE_AFTER=4 thaw
+
+    # then
+    check "its agent runs its launcher's environment (got: $(agent_env "$pw" 2>/dev/null | grep ^SWARM_ | tr "\n" " "))" \
+        'agent_env "$pw" | grep -qx SWARM_ID=swarm-x && agent_env "$pw" | grep -qx SWARM_NAME=w'
+    check "resuming its session (got: $(ps -o args= -p "$(pgrep -x claude -P "$(tmux display-message -t "$pw" -p "#{pane_pid}")" | head -n 1)" 2>/dev/null))" \
+        'pgrep -x claude -P "$(tmux display-message -t "$pw" -p "#{pane_pid}")" | xargs -r ps -o args= -p | grep -q -- "--resume s-w"'
+    check "✓, through swarm-resume" 'echo "$OUT" | grep -q "through swarm-resume" && echo "$OUT" | grep -q "✓ ww:0 → s-w (claude) running"'
+    check "tagged, its panes.txt line that pane, once (got: $(tr "\n" " " < "$SWARM_ROOT/swarm-x/panes.txt"))" \
+        '[ "$(tmux show -pv -t "$pw" @swarm_worker)" = swarm-x/w ] && [ "$(cat "$SWARM_ROOT/swarm-x/panes.txt")" = "w:local:$pw" ]'
+
+    # given: worker v's shell, tagged by an earlier thaw, panes.txt naming it
+    shell_window wv
+    launcher v
+    local pv; pv=$(tmux display-message -t t:wv -p '#{pane_id}')
+    tmux set -p -t "$pv" @swarm_worker swarm-x/v
+    echo "v:local:$pv" >> "$SWARM_ROOT/swarm-x/panes.txt"
+    snapshot "$(entry s-v claude wv "$(widx wv)" | as_worker swarm-x/v)"
+
+    # when
+    AGENT_THAW_ALIVE_AFTER=4 thaw
+
+    # then
+    check "through swarm-resume too, not typed (got: $(echo "$OUT" | grep -e "resuming wv" -e "swarm-resume failed"))" \
+        '! echo "$OUT" | grep -q "swarm-resume failed" && agent_env "$pv" | grep -qx SWARM_NAME=v'
+}
+
+# with_nvim <file:line> — the entry on stdin, frozen with its nvim at pane index 1, showing that
+with_nvim() { jq -c --arg f "$1" '. + {nvim: {pane: "%90", pane_index: 1, file: $f}}'; }
+
+scenario_thaw_reopens_each_agent_s_nvim_card_pane() {
+    echo "Scenario: an agent frozen with its nvim card pane gets it back once it runs again (after a restart its nvim comes back unpaired, or as a bare shell: tmux-resurrect saves an nvc-started nvim with no command): an nvim at the recorded index is paired again (nvc pair) and shows its file (nvc <file>:<line>), a bare shell there runs nvim first (respawn-pane), nothing there is skipped and said, an agent not running gets none; nvc only ever with TMUX_PANE = the agent's pane, then nvc clean once"
+
+    # given: beside each agent's shell, wa: an nvim; wb: a bare shell; wc: no pane; wd: an nvim,
+    # its agent dies at once
+    fresh
+    local w
+    for w in wa wb wc wd; do shell_window $w; done
+    tmux split-window -d -t t:wa -h "$T/stub/nvim"
+    tmux split-window -d -t t:wb -h "$T/fake/bash $T/typed-wb-1"
+    tmux split-window -d -t t:wd -h "$T/stub/nvim"
+    wait_for "[ \"\$(tmux display-message -t t:wb.1 -p '#{pane_current_command}')\" = bash ]" 30 || true
+    touch "$T/card-a.md" "$T/card-b.md" "$T/card-c.md" "$T/card-d.md"
+    snapshot "$(entry s-a claude wa "$(widx wa)" | with_nvim "$T/card-a.md:3")" \
+        "$(entry s-b claude wb "$(widx wb)" | with_nvim "$T/card-b.md:5")" \
+        "$(entry s-c claude wc "$(widx wc)" | with_nvim "$T/card-c.md:7")" \
+        "$(entry s-dies claude wd "$(widx wd)" | with_nvim "$T/card-d.md:9")"
+    local a b c d
+    a=$(tmux display-message -t t:wa.0 -p '#{pane_id}'); b=$(tmux display-message -t t:wb.0 -p '#{pane_id}')
+    c=$(tmux display-message -t t:wc.0 -p '#{pane_id}'); d=$(tmux display-message -t t:wd.0 -p '#{pane_id}')
+
+    # when
+    thaw
+
+    # then
+    check "wa: its nvim paired again, showing its file (got: $(grep "^$a " "$T/nvc.log" 2>/dev/null | tr "\n" ";"))" \
+        '[ "$(grep "^$a " "$T/nvc.log")" = "$(printf "%s pair\n%s %s" "$a" "$a" "$T/card-a.md:3")" ]'
+    check "said (got: $(echo "$OUT" | grep "nvim beside wa"))" \
+        'echo "$OUT" | grep -qF "nvim beside wa:0 → s-a (claude): pane 1 paired again, showing $T/card-a.md:3"'
+    check "wb: nvim started in its shell" '[ "$(tmux display-message -t t:wb.1 -p "#{pane_current_command}")" = nvim ]'
+    check "then paired, showing its file (got: $(grep "^$b " "$T/nvc.log" 2>/dev/null | tr "\n" ";"))" \
+        '[ "$(grep "^$b " "$T/nvc.log")" = "$(printf "%s pair\n%s %s" "$b" "$b" "$T/card-b.md:5")" ]'
+    check "said (got: $(echo "$OUT" | grep "nvim beside wb"))" \
+        'echo "$OUT" | grep -qF "nvim beside wb:0 → s-b (claude): pane 1 started nvim, paired, showing $T/card-b.md:5"'
+    check "wc: nothing there, skipped and said (got: $(echo "$OUT" | grep "nvim beside wc"))" \
+        '! grep -q "^$c " "$T/nvc.log" && echo "$OUT" | grep -qF "nvim beside wc:0 → s-c (claude): skipped, no pane 1 in its window"'
+    check "wd: its agent not running, no nvim (got: $(echo "$OUT" | grep "nvim beside wd"))" \
+        '! grep -q "^$d " "$T/nvc.log" && echo "$OUT" | grep -q "nvim beside wd:0 → s-dies (claude): not reopened, its agent isn.t running"'
+    check "nvc only with an agent's pane, then nvc clean once, last (got: $(cat "$T/nvc.log" 2>/dev/null | tr "\n" ";"))" \
+        '! cut -d" " -f1 "$T/nvc.log" | grep -qvxE "$a|$b|" && [ "$(grep -c "^ clean$" "$T/nvc.log")" -eq 1 ] &&
+         [ "$(tail -n 1 "$T/nvc.log")" = " clean" ]'
+    check "the summary counts wc's and wd's files as not shown (got: $(echo "$OUT" | grep done:))" \
+        'echo "$OUT" | grep -qxF "agent-thaw: done: 3 resumed, 1 not running, 0 skipped; nvim: 2 of 4 files not shown"'
+}
+
+scenario_thaw_pairs_a_respawned_nvim_once_it_answers() {
+    echo "Scenario: a bare shell where the agent's nvim was runs nvim, then thaw pairs it once it answers on its socket (nvc pair succeeds: the ready signal; its pane's command and an nvc-me file are there before it answers), retrying up to 30 s (with its plugins, under load, a start took ~12 s), then shows its file"
+
+    # given: a bare shell beside the agent's; nvc pair fails until that nvim answers, 18 s on
+    fresh
+    shell_window wa
+    tmux split-window -d -t t:wa -h "$T/fake/bash $T/typed-wa-1"
+    wait_for "[ \"\$(tmux display-message -t t:wa.1 -p '#{pane_current_command}')\" = bash ]" 30 || true
+    touch "$T/card.md"
+    printf '#!/bin/bash\nprintf "%%s %%s\\n" "${TMUX_PANE:-}" "$*" >> %q\nif [ "$1" = pair ] && [ ! -e %q ]; then echo "error: no nvim in this window without a Claude pane" >&2; exit 1; fi\n' \
+        "$T/nvc.log" "$T/nvim-up" > "$T/stub/nvc"
+    snapshot "$(entry s-a claude wa "$(widx wa)" | with_nvim "$T/card.md:3")"
+    local a up
+    a=$(tmux display-message -t t:wa.0 -p '#{pane_id}')
+
+    # when
+    ( sleep 18; touch "$T/nvim-up" ) &
+    up=$!
+    thaw
+    kill "$up" 2>/dev/null || true
+
+    # then
+    check "paired once it answered, after tries (got: $(grep -c "^$a pair$" "$T/nvc.log" 2>/dev/null) tries)" \
+        '[ "$(grep -c "^$a pair$" "$T/nvc.log")" -gt 1 ] && grep -qxF "$a $T/card.md:3" "$T/nvc.log"'
+    check "said (got: $(echo "$OUT" | grep "nvim beside"))" \
+        'echo "$OUT" | grep -qF "nvim beside wa:0 → s-a (claude): pane 1 started nvim, paired, showing $T/card.md:3"'
+}
+
+scenario_thaw_pairs_a_running_nvim_that_answers_late() {
+    echo "Scenario: an nvim already back at the recorded index (tmux-resurrect re-ran it) gets the same 30 s to answer as a started one: right after a restart nvims answer slowly (the nvim session, 12-13: three panes on a dev server not re-paired within 5 s)"
+
+    # given: an nvim beside the agent's shell; nvc pair fails until that nvim answers, 8 s on
+    fresh
+    shell_window wa
+    tmux split-window -d -t t:wa -h "$T/stub/nvim"
+    touch "$T/card.md"
+    printf '#!/bin/bash\nprintf "%%s %%s\\n" "${TMUX_PANE:-}" "$*" >> %q\nif [ "$1" = pair ] && [ ! -e %q ]; then echo "error: no nvim in this window without a Claude pane" >&2; exit 1; fi\n' \
+        "$T/nvc.log" "$T/nvim-up" > "$T/stub/nvc"
+    snapshot "$(entry s-a claude wa "$(widx wa)" | with_nvim "$T/card.md:3")"
+    local a up
+    a=$(tmux display-message -t t:wa.0 -p '#{pane_id}')
+
+    # when
+    ( sleep 8; touch "$T/nvim-up" ) &
+    up=$!
+    thaw
+    kill "$up" 2>/dev/null || true
+
+    # then
+    check "paired once it answered (got: $(echo "$OUT" | grep "nvim beside"))" \
+        'grep -qxF "$a $T/card.md:3" "$T/nvc.log" && echo "$OUT" | grep -qF "nvim beside wa:0 → s-a (claude): pane 1 paired again, showing $T/card.md:3"'
+    check "its file shown: the summary says nothing of nvim (got: $(echo "$OUT" | grep done:))" \
+        'echo "$OUT" | grep -qxF "agent-thaw: done: 1 resumed, 0 skipped"'
+}
+
+scenario_thaw_counts_the_nvim_files_it_did_not_show() {
+    echo "Scenario: the summary counts the nvim card files thaw didn't show, so a quick look at its last line tells whether every card came back (a Mac session, 12-14: after a dev server's user@ restart three cards came back paired but empty, and the summary said nothing); nvc failing on the file is not shown either, said with nvc's error, not 'showing'"
+
+    # given: an nvim beside each agent's shell; wa's file there but nvc fails on it, wb's file
+    # deleted since the freeze, wc's shown
+    fresh
+    local w
+    for w in wa wb wc; do
+        shell_window $w
+        tmux split-window -d -t t:$w -h "$T/stub/nvim"
+    done
+    touch "$T/card-a.md" "$T/card-c.md"
+    printf '#!/bin/bash\nprintf "%%s %%s\\n" "${TMUX_PANE:-}" "$*" >> %q\ncase "$1" in *card-a.md*) echo "error: nvim did not answer" >&2; exit 1 ;; esac\n' \
+        "$T/nvc.log" > "$T/stub/nvc"
+    snapshot "$(entry s-a claude wa "$(widx wa)" | with_nvim "$T/card-a.md:3")" \
+        "$(entry s-b claude wb "$(widx wb)" | with_nvim "$T/card-b.md:5")" \
+        "$(entry s-c claude wc "$(widx wc)" | with_nvim "$T/card-c.md:7")"
+
+    # when
+    thaw
+
+    # then
+    check "wa: nvc's error said, not 'showing' (got: $(echo "$OUT" | grep "nvim beside wa"))" \
+        'echo "$OUT" | grep -qxF "agent-thaw:   nvim beside wa:0 → s-a (claude): pane 1 paired again; nvc couldn'"'"'t show $T/card-a.md:3: error: nvim did not answer"'
+    check "wb: its file not there, said (got: $(echo "$OUT" | grep "nvim beside wb"))" \
+        'echo "$OUT" | grep -qF "nvim beside wb:0 → s-b (claude): pane 1 paired again; its file ($T/card-b.md:5) isn'"'"'t there"'
+    check "wc: shown (got: $(echo "$OUT" | grep "nvim beside wc"))" \
+        'echo "$OUT" | grep -qF "nvim beside wc:0 → s-c (claude): pane 1 paired again, showing $T/card-c.md:7"'
+    check "the summary counts wa's and wb's (got: $(echo "$OUT" | grep done:))" \
+        'echo "$OUT" | grep -qxF "agent-thaw: done: 3 resumed, 0 skipped; nvim: 2 of 3 files not shown"'
+}
+
+scenario_thaw_runs_nvc_clean_only_when_tmux_lists_its_panes() {
+    echo "Scenario: nvc clean takes every pane tmux doesn't list for dead, so when tmux lists none (a server it can't reach: every pairing file on the host would go), thaw skips it and says so, after the re-pairs; an nvim that showed a directory shows it again (nvc opens one)"
+
+    # given: an nvim beside the agent's shell, frozen showing a directory; a tmux whose
+    # list-panes -a lists nothing
+    fresh
+    shell_window wa
+    tmux split-window -d -t t:wa -h "$T/stub/nvim"
+    mkdir "$T/project"
+    snapshot "$(entry s-a claude wa "$(widx wa)" | with_nvim "$T/project:1")"
+    printf '#!/bin/bash\nif [ "$1 $2" = "list-panes -a" ]; then exit 0; fi\nexec %q "$@"\n' "$TEST_TMUX_BIN/tmux" > "$T/stub/tmux"
+    chmod +x "$T/stub/tmux"
+    local a; a=$(tmux display-message -t t:wa.0 -p '#{pane_id}')
+
+    # when
+    thaw
+
+    # then
+    check "paired, its directory shown (got: $(cat "$T/nvc.log" 2>/dev/null | tr "\n" ";"))" \
+        'grep -qx "$a pair" "$T/nvc.log" && grep -qxF "$a $T/project:1" "$T/nvc.log"'
+    check "no nvc clean, said (got: $(echo "$OUT" | grep "nvc clean"))" \
+        '! grep -q " clean$" "$T/nvc.log" && echo "$OUT" | grep -qF "nvc clean skipped: tmux listed no pane"'
+}
+
+# on_screen <window> <text> — the text shows on that window's pane
+on_screen() { tmux capture-pane -p -J -t "t:$1" | grep -qF -- "$2"; }
+
+# The log of the run thaw leaves in the background while it waits for the user certificate
+thaw_log() { echo "$T/home/.cache/agent-sessions/agent-thaw.log"; }
+
+# thaw_until_done [args...] — thaw, then the end of the run it left in the background, if any
+# (BG: that run's pid, from the line that says so)
+BG=""
+thaw_until_done() {
+    thaw "$@"
+    BG=$(echo "$OUT" | sed -n 's/.*in the background, pid \([0-9]*\),.*/\1/p')
+    if [ -n "$BG" ]; then wait_for "! kill -0 $BG" 100 0.2 || kill "$BG" 2>/dev/null || true; fi
+}
+
+scenario_thaw_waits_for_the_user_certificate_in_the_background() {
+    echo "Scenario: the user certificate isn't there yet (a dev server's comes only once the user logs in, also after a reboot: on 2026-12-05 every resume died without it): thaw returns at once, saying it waits in the background (its pid, its log), as the restore hook runs it (a wait there held tmux-resurrect's restore open); that run, in a session of its own, types nothing meanwhile, then resumes once the certificate comes"
+
+    # given: a shell pane, its session frozen, no certificate
+    fresh
+    shell_window wa
+    snapshot "$(entry s-a claude wa "$(widx wa)")"
+
+    # when: thaw runs, with 30 s to wait
+    AGENT_THAW_CERT="$T/creds/me.pem" AGENT_THAW_CERT_WAIT=30 AGENT_THAW_CERT_POLL=0.2 HOME="$T/home" \
+        "$BIN_DIR/agent-thaw" --no-stagger > "$T/out" 2>&1 &
+    local caller=$!
+
+    # then: it returns at once, a run of its own waits
+    check "returns at once" 'wait_for "! kill -0 $caller" 30 0.1'
+    OUT=$(cat "$T/out")
+    BG=$(echo "$OUT" | sed -n 's/.*in the background, pid \([0-9]*\),.*/\1/p')
+    check "says it waits in the background, its pid and log (got: $(echo "$OUT" | grep -i certificate))" \
+        '[ -n "$BG" ] && echo "$OUT" | grep -qF "no user certificate yet ($T/creds/me.pem): waiting for it in the background, pid $BG, log $(thaw_log)"'
+    check "that run waits, in a session of its own" \
+        '[ -n "$BG" ] && wait_for "[ \"\$(ps -o sid= -p $BG | tr -d \" \")\" = $BG ]" 30 0.1'
+    check "nothing typed meanwhile" 'sleep 1; [ -z "$(typed wa)" ]'
+
+    # when: the certificate comes
+    mkdir -p "$T/creds"; touch "$T/creds/me.pem"
+
+    # then
+    check "resumed (got: $(typed wa))" 'wait_for "[ \"\$(typed wa)\" = \"claude --resume s-a\" ]" 50 0.1'
+    check "its log: it waited, resumed, exited 0 (got: $(tail -n 1 "$(thaw_log)" 2>/dev/null))" \
+        'wait_for "! kill -0 $BG" 50 0.2 && grep -q "waiting up to 30 s for the user certificate" "$(thaw_log)" &&
+         grep -q "✓ wa:0 → s-a (claude) running" "$(thaw_log)" && [ "$(tail -n 1 "$(thaw_log)")" = "agent-thaw: exited 0" ]'
+
+    if [ -n "$BG" ]; then kill "$BG" 2>/dev/null || true; fi
+    wait "$caller" 2>/dev/null || true
+}
+
+scenario_thaw_defers_when_the_certificate_never_comes() {
+    echo "Scenario: no user certificate within AGENT_THAW_CERT_WAIT: its background run resumes nothing, and says so with the command to run once logged in (its snapshot named: a later freeze moves last), on each pane's screen, in a dead letter and its log; it exits 3; that command resumes them"
+
+    # given: two shell panes, their sessions frozen, no certificate
+    fresh
+    shell_window wa; shell_window wb
+    snapshot "$(entry s-a claude wa "$(widx wa)")" "$(entry s-b codex wb "$(widx wb)")"
+    local cmd="agent-thaw --from frozen_1.json"
+
+    # when/then: a dry run
+    AGENT_THAW_CERT="$T/creds/me.pem" thaw --dry-run
+    check "dry run: says a real run would wait" \
+        'echo "$OUT" | grep -q "no user certificate yet ($T/creds/me.pem): a real run waits for it, up to 1800 s"'
+
+    # when: for real
+    AGENT_THAW_CERT="$T/creds/me.pem" AGENT_THAW_CERT_WAIT=1 AGENT_THAW_CERT_POLL=0.2 thaw_until_done
+
+    # then
+    check "it waited in the background, which exited 3 (got: $(tail -n 1 "$(thaw_log)" 2>/dev/null))" \
+        '[ $RC -eq 0 ] && [ -n "$BG" ] && [ "$(tail -n 1 "$(thaw_log)")" = "agent-thaw: exited 3" ]'
+    check "nothing typed" 'sleep 0.5; [ -z "$(typed wa)$(typed wb)" ]'
+    check "says so, with the command (got: $(grep deferred "$(thaw_log)" 2>/dev/null))" \
+        'grep -q "deferred: 2 session(s) not resumed, no user certificate after 1 s ($T/creds/me.pem); once logged in, run: $cmd" "$(thaw_log)"'
+    check "on each pane's screen (got: $(tmux capture-pane -p -J -t t:wa | grep agent-thaw))" \
+        'on_screen wa "$cmd" && on_screen wb "$cmd"'
+    check "in a dead letter" 'grep -qP "^\S+\tagent-thaw\tthaw\t-\tdeferred: .*$cmd\t" "$T/home/.cache/agent-sessions/hooks-deadletter.log"'
+
+    # when: the user logs in, then runs it
+    mkdir -p "$T/creds"; touch "$T/creds/me.pem"
+    AGENT_THAW_CERT="$T/creds/me.pem" thaw --from frozen_1.json
+
+    # then
+    check "resumed both, in the foreground" '[ $RC -eq 0 ] && ! echo "$OUT" | grep -q "in the background" &&
+        wait_for "[ \"\$(typed wa)\" = \"claude --resume s-a\" ] && [ \"\$(typed wb)\" = \"codex resume s-b\" ]" 20 0.1'
+}
+
+scenario_thaw_from_takes_a_snapshot_name_with_or_without_json() {
+    echo "Scenario: --from takes a snapshot's basename with or without .json (a Mac session, 12-13: a name copied without it, by a cut -c1-200 of the log, was 'not found'); a name with no such snapshot still is"
+
+    # given: one pane at a shell, its session in frozen_1.json
+    fresh
+    shell_window wa
+    snapshot "$(entry s-a claude wa "$(widx wa)")"
+
+    # when/then: without .json
+    thaw --dry-run --from frozen_1
+    check "found, as frozen_1.json (got $RC: $OUT)" '[ $RC -eq 0 ] && echo "$OUT" | grep -qF "(frozen_1.json)"'
+
+    # when/then: with it, as before
+    thaw --dry-run --from frozen_1.json
+    check "with .json: found (got $RC)" '[ $RC -eq 0 ] && echo "$OUT" | grep -qF "(frozen_1.json)"'
+
+    # when/then: no such snapshot
+    thaw --dry-run --from frozen_2
+    check "another name: not found (got $RC: $OUT)" '[ $RC -ne 0 ] && echo "$OUT" | grep -qF "snapshot not found: frozen_2"'
+}
+
+scenario_thaw_waits_only_where_the_site_issues_a_certificate() {
+    echo "Scenario: the certificate is agent-site-lib's (site_user_cert): a host that issues none (a laptop: it prints nothing) resumes at once, in the foreground, as without agent-site-lib; one it names that isn't there is waited for"
+
+    # given: a site that issues none
+    fresh
+    shell_window wa; shell_window wb
+    printf 'site_user_cert() { return 1; }\n' > "$T/site-none"
+    printf 'site_user_cert() { echo %q; }\n' "$T/creds/me.pem" > "$T/site-issues"
+    snapshot "$(entry s-a claude wa "$(widx wa)")"
+
+    # when
+    AGENT_SITE_LIB="$T/site-none" thaw
+
+    # then
+    check "resumed at once (got: $(typed wa))" 'wait_for "[ \"\$(typed wa)\" = \"claude --resume s-a\" ]" 20 0.1'
+    check "no word of a certificate" '[ $RC -eq 0 ] && ! echo "$OUT" | grep -qi certificate'
+
+    # given: a site that issues one, not there yet
+    snapshot "$(entry s-b claude wb "$(widx wb)")"
+
+    # when
+    AGENT_SITE_LIB="$T/site-issues" AGENT_THAW_CERT_WAIT=1 AGENT_THAW_CERT_POLL=0.2 thaw_until_done
+
+    # then
+    check "waited for the site's, then deferred (got: $(grep deferred "$(thaw_log)" 2>/dev/null))" \
+        '[ -n "$BG" ] && grep -q "no user certificate after 1 s ($T/creds/me.pem)" "$(thaw_log)"'
+    check "nothing typed there" 'sleep 0.5; [ -z "$(typed wb)" ]'
+}
+
+run_suite "agent-thaw tests" "$@"

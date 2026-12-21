@@ -1,0 +1,9 @@
+#autoload
+# the worker names in panes.txt of the swarm given with --id (its folder as swarm_dir finds it:
+# the root's, else /tmp/swarm's, a swarm begun there)
+local -a names
+local id=${opt_args[--id]} d
+d=${SWARM_ROOT:-$HOME/.cache/agent-sessions/swarm}/$id
+[[ -r $d/panes.txt ]] || d=${LEGACY_SWARM_ROOT:-/tmp/swarm}/$id
+[[ -n $id && -r $d/panes.txt ]] && names=(${(f)"$(cut -d: -f1 $d/panes.txt)"})
+_describe -t names 'worker name' names

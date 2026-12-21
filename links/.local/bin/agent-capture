@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# agent-capture — save an agent pane's screen as a detection fixture (F5)
+#
+# Usage: agent-capture <pane> <state> <name> [--engine <engine>] [--dir <dir>]
+#
+# Writes <dir>/<engine>/<state>/<name>.txt: the pane's visible screen with its
+# colours (tmux capture-pane -p -e), and prints the path. agent-detect-test checks
+# that agent-detect classifies every fixture as the state its directory names.
+#
+#   state   working | needs_input | idle
+#           | overlay (a menu drawn over the agent, e.g. muse's /theme: detection
+#             leaves the status to the hooks)
+#   engine  default: the engine of the agent the pane's process parents
+#   dir     default: agent-detect-fixtures next to this script
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+usage() { sed -n '2,/^$/{/^$/d;s/^# \{0,1\}//;p}' "$0"; }
+die() { echo "agent-capture: $1" >&2; exit 1; }
+
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # agent_pane_engine
+
+pane="" state="" name="" engine=""
+dir="${BASH_SOURCE[0]%/*}/agent-detect-fixtures"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --engine) engine="$2"; shift 2 ;;
+        --dir) dir="$2"; shift 2 ;;
+        -*) die "unknown option: $1" ;;
+        *)
+            if [ -z "$pane" ]; then pane="$1"
+            elif [ -z "$state" ]; then state="$1"
+            elif [ -z "$name" ]; then name="$1"
+            else die "unexpected argument: $1"; fi
+            shift ;;
+    esac
+done
+[ -n "$name" ] || { usage >&2; exit 1; }
+
+case "$state" in
+    working|needs_input|idle|overlay) ;;
+    *) die "state must be working, needs_input, idle or overlay (got '$state')" ;;
+esac
+tmux list-panes -a -F '#{pane_id}' 2>/dev/null | grep -qxF "$pane" || die "no pane $pane"
+if [ -z "$engine" ]; then
+    engine=$(agent_pane_engine "$pane")
+    [ "$engine" != unknown ] || die "$pane runs no agent: say which with --engine"
+fi
+
+out="$dir/$engine/$state/$name.txt"
+mkdir -p "${out%/*}"
+tmux capture-pane -p -e -t "$pane" > "$out"
+echo "$out"

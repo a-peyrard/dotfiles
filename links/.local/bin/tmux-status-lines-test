@@ -1,0 +1,515 @@
+#!/usr/bin/env bash
+# tmux-status-lines-test — the window list wrapping onto several status lines
+# Covers: tmux-status-lines agent-status-bar
+#
+# Usage: tmux-status-lines-test              Run all scenarios
+#        tmux-status-lines-test <name>       Run a specific scenario
+#        tmux-status-lines-test --list       List available scenarios
+#
+# tmux can't wrap its window list; tmux-status-lines packs the windows into up to 5 status
+# lines by their label widths and the narrowest client, from tmux hooks and from
+# agent-status-bar when a dot appears or goes. Everything runs on a private tmux server
+# (session s, HOME a sandbox) whose clients are panes of a second private server, the viewer:
+# a viewer window's width is its client's, and its screen shows the status lines as drawn.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux tmux-status-lines-test
+
+LINES_BIN="$BIN_DIR/tmux-status-lines"
+VIEWER="$TEST_TMUX_SOCK-viewer"
+T=""
+vt() { "$REAL_TMUX" -L "$VIEWER" -f /dev/null "$@"; }
+suite_teardown() {
+    vt kill-server 2>/dev/null || true
+    if [ -n "$T" ]; then rm -rf "$T"; fi
+}
+
+# fresh <n> — a new private server (HOME: a sandbox) with session s of <n> windows named
+# window-01..; status-right RIGHT, no status-left; window 0 current
+fresh() {
+    suite_teardown
+    private_tmux_reset
+    T="$(mktemp -d)"
+    mkdir -p "$T/home" "$T/agents"
+    HOME="$T/home" tmux new-session -d -s s -x 200 -y 20 -n window-01 'sleep 600'
+    local i
+    for i in $(seq 2 "$1"); do tmux new-window -d -t s: -n "$(printf 'window-%02d' "$i")" 'sleep 600'; done
+    tmux set -g status-left ''
+    tmux set -g status-right 'RIGHT'
+}
+
+# attach <width> [<name>] — a client of that width on s: viewer session <name> (default v)
+attach() {
+    vt new-session -d -s "${2:-v}" -x "$1" -y 12 "env -u TMUX $TEST_TMUX_BIN/tmux attach -t s"
+    wait_for "tmux list-clients -t s -F '#{client_width}' | grep -qx $1" 50 0.1 || true
+}
+resize() {
+    vt resize-window -t "${2:-v}" -x "$1"
+    wait_for "tmux list-clients -t s -F '#{client_width}' | grep -qx $1" 50 0.1 || true
+}
+
+# n_lines — s's number of status lines; status_rows [<viewer session>] — those lines, as drawn
+n_lines() { tmux display-message -p -t s '#{status}' | sed 's/^on$/1/'; }
+status_rows() { vt capture-pane -p -t "${1:-v}" | tail -n "$(n_lines)"; }
+
+# label_re <index:name> — that window's label in a status row (its flags may follow the name)
+label_re() { echo "(^| )$1[-*#!~MZ]*( |\$)"; }
+
+# every_window_once <rows> — each window of s shows exactly once in <rows>
+every_window_once() {
+    local w
+    while read -r w; do
+        [ "$(grep -oE "$(label_re "$w")" <<<"$1" | wc -l)" -eq 1 ] || return 1
+    done < <(tmux list-windows -t s -F '#{window_index}:#{window_name}')
+}
+
+# on_their_lines <rows> — each window shows on the row its @status_line names
+on_their_lines() {
+    local w line
+    while IFS=$'\t' read -r w line; do
+        [ "$(grep -nE "$(label_re "$w")" <<<"$1" | cut -d: -f1)" = "${line:-1}" ] || return 1
+    done < <(tmux list-windows -t s -F $'#{window_index}:#{window_name}\t#{@status_line}')
+}
+
+# our_hooks — the hooks running our pack, by name: session hooks and window hooks
+# (window-renamed is one: show-hooks -g doesn't list it)
+our_hooks() { { tmux show-hooks -g; tmux show-hooks -gw; } | grep status_lines_pack | cut -d"[" -f1; }
+
+# agent_pane <comm> — PANE: a pane in a new window named <comm> (no automatic rename: a rename
+# would start a pack) whose process parents a sleep named <comm>
+PANE=""
+agent_pane() {
+    local pane_pid
+    ln -sf "$(command -v sleep)" "$T/agents/$1"
+    PANE=$(tmux new-window -d -t s: -n "$1" -P -F '#{pane_id}' "bash -c '\"$T/agents/$1\" 600; true'")
+    pane_pid=$(tmux display-message -t "$PANE" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"$1\"' | grep -q ." 30 || true
+}
+
+# state <pane> <session> — a fresh working state file for the pane: its window gets a dot
+# (green) at the next status bar run (a waiting one without an unread mark is idle: no dot)
+state() {
+    local dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    jq -n --arg p "$1" --arg s "$2" --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: $s, pane_id: $p, status: "working", status_since: $t, current_tool: null}' \
+        > "$dir/$2.json"
+}
+
+bar() { HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true; }
+
+scenario_the_window_list_wraps_onto_as_many_lines_as_the_width_needs() {
+    echo "Scenario: installed, 12 windows on an 80-column client take 3 lines (5, 5, 2), each window once, on the line it's tagged with, none scrolled off, status-right once on line 1; a 250-column client gets them all on one line"
+
+    # given
+    fresh 12
+    "$LINES_BIN" install
+
+    # when
+    attach 80
+
+    # then: "0:window-01* " is 13 columns with its separator; line 1 (77 after 3 of slack, 5
+    # for RIGHT) takes 5, line 2 5, line 3 the two wider "10:", "11:"
+    wait_for '[ "$(n_lines)" = 3 ] && every_window_once "$(status_rows)"' 30 0.2 || true
+    local rows; rows=$(status_rows)
+    check "3 lines (got $(n_lines))" '[ "$(n_lines)" = 3 ]'
+    check "5, 5 and 2 windows (got $(tmux list-windows -t s -F "#{@status_line}" | uniq -c | tr -s " \n" " "))" \
+        '[ "$(tmux list-windows -t s -F "#{@status_line}" | uniq -c | tr -s " \n" " ")" = " 5 1 5 2 2 3 " ]'
+    check "every window once, the current one too" 'every_window_once "$rows"'
+    check "each on the line it's tagged with" 'on_their_lines "$rows"'
+    check "none scrolled off (no < > markers)" '! grep -q "[<>]" <<<"$rows"'
+    check "status-right once, on line 1" \
+        '[ "$(grep -c RIGHT <<<"$rows")" -eq 1 ] && head -1 <<<"$rows" | grep -q RIGHT'
+
+    # when
+    resize 250
+
+    # then
+    wait_for '[ "$(n_lines)" = 1 ]' 30 0.2 || true
+    rows=$(status_rows)
+    check "a wider client: one line (got $(n_lines))" '[ "$(n_lines)" = 1 ]'
+    check "every window on it, once" 'every_window_once "$rows"'
+}
+
+scenario_it_should_not_flip_back_to_fewer_lines_at_the_edge() {
+    echo "Scenario: a label that grows by 2 columns at the edge (an agent dot) takes the bar from 1 line to 2; when it shrinks back the bar stays at 2 until there are 6 columns to spare, so a dot that comes and goes doesn't resize every pane of the window each time (the tower's lead, 2026-11-29: labels 189 for room 187, flipping); a wider client then gets 1 line"
+
+    # given: 6 windows that fill one line exactly on an 86-column client ("0:window-01* " is 13
+    # with its separator: 6 × 13 + 5 for RIGHT = 83, the room after 3 of slack)
+    fresh 6
+    "$LINES_BIN" install
+    attach 86
+    wait_for '[ "$(n_lines)" = 1 ]' 30 0.2 || true
+    check "one line to start (got $(n_lines))" '[ "$(n_lines)" = 1 ]'
+
+    # when: a label 2 columns longer (as a dot would make it)
+    tmux rename-window -t s:3 window-04xx
+    wait_for '[ "$(n_lines)" = 2 ]' 30 0.2 || true
+
+    # then
+    check "it wraps: 2 lines (got $(n_lines))" '[ "$(n_lines)" = 2 ]'
+
+    # when: back to its width
+    tmux rename-window -t s:3 window-04
+    sleep 1
+
+    # then
+    check "it stays at 2 lines: no flip back at the edge (got $(n_lines))" '[ "$(n_lines)" = 2 ]'
+
+    # when: a client with room to spare
+    resize 100
+    wait_for '[ "$(n_lines)" = 1 ]' 30 0.2 || true
+
+    # then
+    check "a wider client: one line (got $(n_lines))" '[ "$(n_lines)" = 1 ]'
+}
+
+scenario_a_window_opened_or_renamed_gets_its_line() {
+    echo "Scenario: installed, a window opened with a long name that doesn't fit line 1 goes to line 2; renamed short, it comes back to line 1"
+
+    # given: 4 windows take 57 of line 1's 77 columns
+    fresh 4
+    "$LINES_BIN" install
+    attach 80
+    wait_for '[ "$(tmux show -wqv -t s:0 @status_line)" = 1 ]' 30 0.2 || true
+
+    # when
+    tmux new-window -d -t s:4 -n a-window-with-a-rather-long-name 'sleep 600'
+
+    # then
+    wait_for '[ "$(tmux show -wqv -t s:4 @status_line)" = 2 ] && on_their_lines "$(status_rows)"' 30 0.2 || true
+    check "it's on line 2 (got: $(tmux show -wqv -t s:4 @status_line))" '[ "$(tmux show -wqv -t s:4 @status_line)" = 2 ]'
+    check "shown there, every window once" 'on_their_lines "$(status_rows)" && every_window_once "$(status_rows)"'
+
+    # when
+    tmux rename-window -t s:4 short
+
+    # then
+    wait_for '[ "$(tmux show -wqv -t s:4 @status_line)" = 1 ] && [ "$(n_lines)" = 1 ]' 30 0.2 || true
+    check "renamed short: line 1 (got: $(tmux show -wqv -t s:4 @status_line))" '[ "$(tmux show -wqv -t s:4 @status_line)" = 1 ]'
+    check "and one line again" '[ "$(n_lines)" = 1 ]'
+}
+
+scenario_the_lines_fit_the_narrowest_client() {
+    echo "Scenario: installed, with a 200- and a 100-column client the 12 windows take 2 lines (the narrow one's); when the narrow client goes, 1"
+
+    # given
+    fresh 12
+    "$LINES_BIN" install
+    attach 200 wide
+
+    # when
+    attach 100 narrow
+
+    # then
+    wait_for '[ "$(n_lines)" = 2 ]' 30 0.2 || true
+    check "2 lines for the narrow client (got $(n_lines))" '[ "$(n_lines)" = 2 ]'
+    check "it shows every window once" 'every_window_once "$(status_rows narrow)"'
+
+    # when
+    vt kill-session -t narrow
+
+    # then
+    wait_for '[ "$(n_lines)" = 1 ]' 30 0.2 || true
+    check "the narrow client gone: 1 line (got $(n_lines))" '[ "$(n_lines)" = 1 ]'
+}
+
+scenario_uninstall_gives_back_tmux_s_single_line() {
+    echo "Scenario: installing twice adds each hook once and keeps a hook of yours at [0]; uninstall gives back tmux's default formats and one line, with no hook or tag of ours, yours still there"
+
+    # given
+    fresh 12
+    tmux set-hook -g 'client-attached[0]' 'set -g @yours 1'
+    local default; default=$(tmux show -g status-format)
+
+    # when
+    "$LINES_BIN" install
+    "$LINES_BIN" install
+    attach 80
+
+    # then
+    wait_for '[ "$(n_lines)" = 3 ]' 30 0.2 || true
+    check "several lines" '[ "$(n_lines)" = 3 ]'
+    check "our hooks, window-renamed (a window hook) too, none twice" \
+        'our_hooks | grep -qx window-renamed && [ -z "$(our_hooks | sort | uniq -d)" ]'
+    check "yours at [0] kept: it ran" '[ "$(tmux show -gqv @yours)" = 1 ]'
+
+    # when
+    "$LINES_BIN" uninstall
+
+    # then
+    wait_for '[ "$(n_lines)" = 1 ]' 30 0.2 || true
+    check "one line" '[ "$(n_lines)" = 1 ] && [ -z "$(tmux show -qv -t s status)" ]'
+    check "tmux's default formats" '[ "$(tmux show -g status-format)" = "$default" ]'
+    check "no hook of ours, window-renamed neither" '[ -z "$(our_hooks)" ]'
+    check "yours still at [0]" 'tmux show-hooks -g | grep -qE "^client-attached\[0\] .*@yours 1"'
+    check "no window tagged" '[ -z "$(tmux list-windows -t s -F "#{@status_line}" | tr -d "\n")" ]'
+    check "no option of ours left" '! tmux show -g | grep -q "^@status_lines"'
+}
+
+scenario_not_installed_it_changes_nothing() {
+    echo "Scenario: on a server where it isn't installed, a pack changes nothing"
+
+    # given
+    fresh 12
+    attach 80
+    local default; default=$(tmux show -g status-format)
+
+    # when
+    "$LINES_BIN"
+
+    # then
+    check "one line" '[ "$(n_lines)" = 1 ]'
+    check "no window tagged" '[ -z "$(tmux list-windows -t s -F "#{@status_line}" | tr -d "\n")" ]'
+    check "tmux's formats untouched" '[ "$(tmux show -g status-format)" = "$default" ]'
+}
+
+scenario_a_dot_appearing_starts_a_pack() {
+    echo "Scenario: installed, agent-status-bar giving a window its dot starts a pack, which records the windows with a dot; with the same dots its next run starts none, another dot starts one; not installed, a dot starts nothing"
+
+    # given: the real labels' shape (the dot after the flags); a claude pane working in its window
+    fresh 4
+    tmux set -g window-status-format ' #I:#W#F#{E:#{@agent}} '
+    "$LINES_BIN" install
+    attach 120
+    agent_pane claude; local agent="$PANE" win; win=$(tmux display-message -t "$PANE" -p '#{window_id}')
+    state "$agent" s-claude
+
+    # when
+    bar
+
+    # then
+    check "its window got a dot" '[ -n "$(tmux show -wqv -t "$win" @agent)" ]'
+    wait_for '[ "$(tmux show -gqv @status_lines_dots)" = "$win" ]' 30 0.2 || true
+    check "a pack ran and recorded it (got: $(tmux show -gqv @status_lines_dots))" \
+        '[ "$(tmux show -gqv @status_lines_dots)" = "$win" ]'
+    check "every window once, the dotted one too" 'every_window_once "$(status_rows)"'
+
+    # when: the same dots, the pack command a marker
+    tmux set -g @status_lines_pack "touch $T/packed"
+    state "$agent" s-claude
+    bar
+    sleep 1
+
+    # then
+    check "the same dots: no pack" '[ ! -e "$T/packed" ]'
+
+    # when: a second agent's window, once its own hook's pack is done, gets a dot
+    agent_pane claude
+    wait_for '[ -e "$T/packed" ]' 20 0.2 || true
+    rm -f "$T/packed"
+    state "$PANE" s-claude-2
+    bar
+
+    # then
+    wait_for '[ -e "$T/packed" ]' 20 0.2 || true
+    check "another dot: a pack" '[ -e "$T/packed" ]'
+
+    # given: not installed, a pack command known all the same
+    "$LINES_BIN" uninstall
+    tmux set -g @status_lines_pack "touch $T/packed-uninstalled"
+    agent_pane claude
+    state "$PANE" s-claude-3
+
+    # when
+    bar
+    sleep 1
+
+    # then
+    check "the new window got its dot" '[ -n "$(tmux show -wqv -t "$PANE" @agent)" ]'
+    check "but no pack started" '[ ! -e "$T/packed-uninstalled" ]'
+}
+
+scenario_a_window_shows_the_quiet_mark_only_when_all_its_agents_are_quiet() {
+    echo "Scenario: 🔕 on a window means nothing in it pings: a quiet helper beside a loud lead (a claude split into a codex lead's window) gives no mark; the lead quiet too, the mark (Augustin, 2026-12-01: one quiet pane marking the window misled)"
+
+    # given: a codex lead and a claude helper split into its window, both working
+    fresh 4
+    tmux set -g window-status-format ' #I:#W#F#{E:#{@agent}} '
+    "$LINES_BIN" install
+    attach 120
+    agent_pane codex; local lead="$PANE" win helper helper_pid
+    win=$(tmux display-message -t "$lead" -p '#{window_id}')
+    ln -sf "$(command -v sleep)" "$T/agents/claude"
+    helper=$(tmux split-window -d -t "$lead" -P -F '#{pane_id}' "bash -c '\"$T/agents/claude\" 600; true'")
+    helper_pid=$(tmux display-message -t "$helper" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$helper_pid '\$1 == p && \$2 == \"claude\"' | grep -q ." 30 || true
+    state "$lead" s-lead; state "$helper" s-helper
+
+    # when: the helper quiet
+    tmux set -p -t "$helper" @swarm_quiet 1
+    bar
+
+    # then
+    check "a dot, no mark (got: $(tmux show -wqv -t "$win" @agent))" \
+        '[[ "$(tmux show -wqv -t "$win" @agent)" == *●* ]] && [[ "$(tmux show -wqv -t "$win" @agent)" != *🔕* ]]'
+
+    # when: the lead quiet too
+    tmux set -p -t "$lead" @notify_quiet 1
+    bar
+
+    # then
+    check "the mark (got: $(tmux show -wqv -t "$win" @agent))" '[[ "$(tmux show -wqv -t "$win" @agent)" == *●*🔕* ]]'
+}
+
+scenario_a_run_with_nothing_changed_redraws_no_client() {
+    echo "Scenario: a status bar run that changes nothing writes no option, so the attached client isn't redrawn (Augustin, 2026-12-02: the cursor blinked ~10 times a second on a dev server: each run, per client, rewrote every window's options); a change still shows"
+
+    # given: a claude pane working, its dot drawn; what tmux writes to the client recorded
+    fresh 4
+    tmux set -g window-status-format ' #I:#W#F#{E:#{@agent}} '
+    attach 120
+    agent_pane claude; local agent="$PANE" win; win=$(tmux display-message -t "$PANE" -p '#{window_id}')
+    state "$agent" s-claude
+    bar
+    sleep 0.5
+    vt pipe-pane -o -t v "cat >> $T/client.out"
+    sleep 0.3; : > "$T/client.out"
+
+    # when: two runs, nothing changed
+    bar; bar
+    sleep 0.5
+    local unchanged; unchanged=$(wc -c < "$T/client.out")
+
+    # when: the pane muted (its window's label gets a 🔕)
+    tmux set -p -t "$agent" @notify_quiet 1
+    bar
+    wait_for '[ "$(wc -c < "$T/client.out")" -gt "$unchanged" ]' 20 0.1 || true
+    local changed; changed=$(wc -c < "$T/client.out")
+    vt pipe-pane -t v
+
+    # then
+    check "nothing changed: no redraw (got $unchanged bytes)" '[ "$unchanged" -eq 0 ]'
+    check "muted: redrawn (got $((changed - unchanged)) more bytes), the mark set (got: $(tmux show -wqv -t "$win" @agent))" \
+        '[ "$changed" -gt "$unchanged" ] && [[ "$(tmux show -wqv -t "$win" @agent)" == *🔕* ]]'
+}
+
+scenario_a_quiet_pane_s_window_shows_a_mark_and_repacks() {
+    echo "Scenario: a pane under agent-notify quiet (@notify_quiet) puts 🔕 after its window's dot; the mark widens the label, so turning it on starts a pack, which records the window with a q"
+
+    # given: a claude pane working, its dot recorded
+    fresh 4
+    tmux set -g window-status-format ' #I:#W#F#{E:#{@agent}} '
+    "$LINES_BIN" install
+    attach 120
+    agent_pane claude; local agent="$PANE" win; win=$(tmux display-message -t "$PANE" -p '#{window_id}')
+    state "$agent" s-claude
+    bar
+    wait_for '[ "$(tmux show -gqv @status_lines_dots)" = "$win" ]' 30 0.2 || true
+
+    # when: quiet on, the pack command a marker
+    tmux set -p -t "$agent" @notify_quiet 1
+    tmux set -g @status_lines_pack "touch $T/packed"
+    bar
+
+    # then
+    check "the mark after the dot (got: $(tmux show -wqv -t "$win" @agent))" \
+        '[[ "$(tmux show -wqv -t "$win" @agent)" == *●*🔕* ]]'
+    check "a pack started" 'wait_for "[ -e $T/packed ]" 20 0.2'
+
+    # when: the pack runs
+    "$LINES_BIN"
+
+    # then
+    check "it records the window with a q (got: $(tmux show -gqv @status_lines_dots))" \
+        '[ "$(tmux show -gqv @status_lines_dots)" = "${win}q" ]'
+
+    # when: the same again
+    rm -f "$T/packed"
+    bar
+    sleep 1
+
+    # then
+    check "the same marks: no pack" '[ ! -e "$T/packed" ]'
+
+    # when: quiet off
+    tmux set -p -u -t "$agent" @notify_quiet
+    bar
+
+    # then
+    check "the dot alone (got: $(tmux show -wqv -t "$win" @agent))" \
+        '[[ "$(tmux show -wqv -t "$win" @agent)" == *●* && "$(tmux show -wqv -t "$win" @agent)" != *🔕* ]]'
+    check "a pack started again" 'wait_for "[ -e $T/packed ]" 20 0.2'
+}
+
+scenario_a_snoozed_window_repacks_once() {
+    echo "Scenario: a snoozed pane (agent-notify snooze: @snooze_until ahead) puts 💤 in its window's dot's place; the pack records the window with a z, as agent-status-bar names it, so the bar's next run with the same marks starts no pack"
+
+    # given: a claude pane working, its dot recorded
+    fresh 4
+    tmux set -g window-status-format ' #I:#W#F#{E:#{@agent}} '
+    "$LINES_BIN" install
+    attach 120
+    agent_pane claude; local agent="$PANE" win; win=$(tmux display-message -t "$PANE" -p '#{window_id}')
+    state "$agent" s-claude
+    bar
+    wait_for '[ "$(tmux show -gqv @status_lines_dots)" = "$win" ]' 30 0.2 || true
+
+    # when: snoozed for an hour, then the pack runs
+    tmux set -p -t "$agent" @snooze_until $(( $(date +%s) + 3600 ))
+    tmux set -g @status_lines_pack "true"
+    bar
+    "$LINES_BIN"
+
+    # then
+    check "💤 in the dot's place (got: $(tmux show -wqv -t "$win" @agent))" \
+        '[ "$(tmux show -wqv -t "$win" @agent)" = " 💤" ]'
+    check "it records the window with a z (got: $(tmux show -gqv @status_lines_dots))" \
+        '[ "$(tmux show -gqv @status_lines_dots)" = "${win}z" ]'
+
+    # when: the same marks, the pack command a marker
+    tmux set -g @status_lines_pack "touch $T/packed"
+    bar
+    sleep 1
+
+    # then
+    check "the same marks: no pack" '[ ! -e "$T/packed" ]'
+}
+
+scenario_the_context_mark_repacks_once() {
+    echo "Scenario: an agent past 60% of its context puts 🧠 after its window's dot (the 60% mark, Q28); the mark widens the label, so it starts a pack, which records the window with a c, as agent-status-bar names it: the bar's next run with the same marks starts none"
+
+    # given: a claude pane working, its dot recorded
+    fresh 4
+    tmux set -g window-status-format ' #I:#W#F#{E:#{@agent}} '
+    "$LINES_BIN" install
+    attach 120
+    agent_pane claude; local agent="$PANE" win; win=$(tmux display-message -t "$PANE" -p '#{window_id}')
+    state "$agent" s-claude
+    bar
+    wait_for '[ "$(tmux show -gqv @status_lines_dots)" = "$win" ]' 30 0.2 || true
+
+    # when: its transcript says 65% (130K of 200K), the pack command a marker
+    jq -cn '{type: "assistant", isSidechain: false, message: {model: "claude-sonnet-x",
+        usage: {input_tokens: 130000, output_tokens: 9}}}' > "$T/transcript.jsonl"
+    local dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    jq --arg t "$T/transcript.jsonl" '. + {transcript_path: $t}' "$dir/s-claude.json" > "$dir/s-claude.json.new"
+    mv "$dir/s-claude.json.new" "$dir/s-claude.json"
+    tmux set -g @status_lines_pack "touch $T/packed"
+    bar
+
+    # then
+    check "the mark after the dot (got: $(tmux show -wqv -t "$win" @agent))" \
+        '[[ "$(tmux show -wqv -t "$win" @agent)" == *●*🧠* ]]'
+    check "a pack started" 'wait_for "[ -e $T/packed ]" 20 0.2'
+
+    # when: the pack runs
+    "$LINES_BIN"
+
+    # then
+    check "it records the window with a c (got: $(tmux show -gqv @status_lines_dots))" \
+        '[ "$(tmux show -gqv @status_lines_dots)" = "${win}c" ]'
+
+    # when: the same again
+    rm -f "$T/packed"
+    bar
+    sleep 1
+
+    # then
+    check "the same marks: no pack" '[ ! -e "$T/packed" ]'
+}
+
+run_suite "tmux status lines tests" "$@"

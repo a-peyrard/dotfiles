@@ -1,0 +1,50 @@
+#compdef devbridge
+
+_devbridge() {
+    local curcontext="$curcontext" state line
+    typeset -A opt_args
+
+    _arguments -C \
+        '(-h --help)'{-h,--help}'[Show help]' \
+        '1: :->command' \
+        '*:: :->args'
+
+    case $state in
+        command)
+            local -a commands
+            commands=(
+                'server:Start the listener'
+                'send:Send a command'
+                "status:Check both listeners and run each side's checks"
+                "logs:Show both sides' logs, merged by time"
+            )
+            _describe -t commands 'devbridge command' commands
+            ;;
+        args)
+            case $line[1] in
+                server)
+                    _arguments \
+                        '(-p --port)'{-p,--port}'[Listen port]:port:'
+                    ;;
+                send)
+                    _arguments \
+                        '(-p --port)'{-p,--port}'[Target port]:port:' \
+                        '--host[Target host (default: localhost)]:host:_hosts' \
+                        "--no-wait[Don't wait for response]" \
+                        '1:command (a handler on the other side):' \
+                        '*:key=value (@file for base64):'
+                    ;;
+                logs)
+                    _arguments \
+                        '-n[The last N lines (default: 50, all with --since; 0: all)]:lines:' \
+                        '--since[Only lines from the last DURATION]:duration (30s, 10m, 2h, 1d):' \
+                        "(-f --follow)"{-f,--follow}"[Then print new lines as they're written]" \
+                        "(--remote)--local[Only this side's logs]" \
+                        "(--local)--remote[Only the other side's logs]"
+                    ;;
+            esac
+            ;;
+    esac
+}
+
+_devbridge "$@"

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+# local-git-backup-test — tests for local-git-backup (a git repo's whole history, bundled to a file)
+#
+# Usage: local-git-backup-test              Run all scenarios (seconds)
+#        local-git-backup-test <name>...    Run those scenarios, in order
+#        local-git-backup-test --list       List available scenarios
+#        local-git-backup-test --help       This help
+#
+# Exit code = failed checks. Built on agent-test-lib. Each scenario bundles a throwaway repo made
+# in a scratch folder: the real ~/.local isn't read.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+
+BACKUP="$BIN_DIR/local-git-backup"
+
+suite_setup() {
+    RUN_DIR=$(mktemp -d /tmp/local-git-backup-test-XXXXXX)
+}
+
+suite_teardown() {
+    [ -n "${RUN_DIR:-}" ] && rm -rf "$RUN_DIR"
+    return 0
+}
+
+# repo <dir> — a repo with two commits on main and one on a side branch
+repo() {
+    git init -q -b main "$1"
+    git -C "$1" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m one
+    git -C "$1" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m two
+    git -C "$1" branch side
+    git -C "$1" checkout -q side
+    git -C "$1" -c user.name=t -c user.email=t@example.com commit -q --allow-empty -m three
+    git -C "$1" checkout -q main
+}
+
+scenario_it_should_bundle_every_branch_and_overwrite_the_old_bundle() {
+    echo "Scenario: the bundle holds every branch, verifies, replaces yesterday's at the destination (no .new left), and the log line says ok with the commit count (~/.local's history lives on one host only: the nightly devserver backup skips ~/.local, 2026-12-06)"
+
+    local src="$RUN_DIR/a/repo" dest="$RUN_DIR/a/out/latest.bundle" out rc=0
+    # given: a repo with two branches, yesterday's bundle at the destination
+    repo "$src"
+    mkdir -p "$RUN_DIR/a/out"
+    echo stale > "$dest"
+
+    # when
+    out=$("$BACKUP" --repo "$src" "$dest" 2>&1) || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ "$rc" -eq 0 ]'
+    check "the destination verifies as a complete bundle" 'git -C "$src" bundle verify "$dest"'
+    check "it holds main and side" \
+        'git bundle list-heads "$dest" | grep -q "refs/heads/main$" && git bundle list-heads "$dest" | grep -q "refs/heads/side$"'
+    check "yesterday's content replaced" '! grep -qx stale "$dest"'
+    check "no .new file left" '[ ! -e "$dest.new" ]'
+    check "one log line: ok, 3 commits, the destination (got: $out)" \
+        '[ "$(echo "$out" | grep -c .)" -eq 1 ] && echo "$out" | grep -q "ok: 3 commits.*$dest$"'
+}
+
+scenario_it_should_keep_the_old_bundle_when_the_repo_cant_be_bundled() {
+    echo "Scenario: a folder with no git history fails (exit 1, a FAILED line) and leaves the bundle already at the destination as it was"
+
+    local src="$RUN_DIR/b/notrepo" dest="$RUN_DIR/b/latest.bundle" out rc=0
+    # given: a plain folder, last night's bundle at the destination
+    mkdir -p "$src"
+    echo "last night" > "$dest"
+
+    # when
+    out=$("$BACKUP" --repo "$src" "$dest" 2>&1) || rc=$?
+
+    # then
+    check "exit 1 (got $rc)" '[ "$rc" -eq 1 ]'
+    check "a FAILED line naming the repo (got: $out)" 'echo "$out" | grep -q "FAILED.*$src"'
+    check "last night's bundle untouched" 'grep -qx "last night" "$dest"'
+    check "no .new file left" '[ ! -e "$dest.new" ]'
+}
+
+scenario_it_should_refuse_a_missing_destination_argument() {
+    echo "Scenario: no destination is a usage error (exit 2), nothing bundled"
+
+    local out rc=0
+    # when
+    out=$("$BACKUP" 2>&1) || rc=$?
+
+    # then
+    check "exit 2 (got $rc)" '[ "$rc" -eq 2 ]'
+    check "says what's missing (got: $out)" 'echo "$out" | grep -q "destination"'
+}
+
+run_suite "local-git-backup tests" "$@"

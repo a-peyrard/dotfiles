@@ -1,0 +1,3 @@
+#compdef swarm-name
+
+_arguments '(- *)'{-h,--help}'[show the help]' '--runtime[the agent the worker runs]:runtime:(muse codex)' '1:pane:_agent_panes' '2:worker name:'

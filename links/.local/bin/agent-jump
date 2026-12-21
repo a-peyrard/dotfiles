@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# agent-jump — bring an agent session in front: its host's tmux selects the session's window and
+# pane, then the Mac brings forward the Ghostty tab that shows its workspace
+#
+# Usage: agent-jump [--dry-run] [--read] [--tmux-only] [--session <id>] <alias>:<pane>
+#        agent-jump [--dry-run] [--read] [--tmux-only] [--session <id>] <pane>   a pane on this host
+#        agent-jump -h | --help
+#
+# <alias> is a servers.toml name (dev_a, dev_b, mac), <pane> a tmux pane id there (%93).
+# Run on a devserver (agent-tower's Enter, a clicked ping, the jump back). The tmux part goes
+# first, through tmux-remote, so the tab comes forward already showing the right window; it also
+# notes the workspace's active pane before the select and hands it to the Mac as from=<pane>, the
+# place the jump leaves (the jump back's target when the jump stays in the tab in front). Then devbridge asks the Mac's jump
+# handler, which finds the tab by its title ("🏢 <alias>" for the workspace main, else
+# "🏢 <alias> · <workspace>": devs focus) and focuses it. A pane on the Mac (mac:%N): the handler
+# selects it in the Mac's own tmux and focuses that tab (👻). A workspace with no tab is reported,
+# not opened (Augustin, 2026-11-29).
+# --session <id>: the agent session that pane ran (a ping clicked hours later, a tower row). When
+# the pane no longer runs it (a tmux restart, a thaw, a resume elsewhere), the jump goes to the
+# pane that does, from that host's agent-state files. A swarm worker no pane runs any more (closed
+# by swarm-close, or ended): the window it was in, where its lead is (its close record), else its
+# swarm's master pane (Augustin, 2026-12-01: "land somewhere close to what was intended"); none
+# of them: exit 2, the session is gone.
+# Not checked for the laptop's panes (passed on to its handler, which doesn't check it yet).
+# --read: a deliberate read (a clicked ping, the Mac's jump-ping key; Augustin, 2026-12-02): once
+# the jump lands on the pane itself (focused; not a gone worker's fallback), its unread mark, its
+# prefix-u protection and the bar's dwell entry go at once on its host (mark_read). A laptop pane:
+# read=1 to its handler, which marks it on the Mac.
+# --tmux-only: the tmux part alone, for the Mac's click, which focuses the tab itself in parallel
+# (Augustin, 2026-12-02: one round trip). One JSON line on stdout: {"workspace", "window", "pane",
+# "from", "note"}; the Mac isn't asked; --read marks the pane read right after the select. A bare
+# %N (the click runs it on the pane's host) reads no registry: plain tmux. Not for a laptop pane.
+# --dry-run: what it would select, ask the Mac and mark read; selects, asks and marks nothing.
+# Runs from any PATH (a plain ssh's too): tmux-remote and devbridge are found beside it.
+# Traced (agent-trace-lib; Augustin, 2026-12-02: every jump, for a while) while $JUMP_TRACE names a
+# chain (the click passes it) or agent-jump-trace is on: start, registry, session, tmux,
+# devbridge, read, end rc= ms=, in ~/.cache/devbridge/jump-trace.log; trace= goes to the Mac.
+# Output: one line on stdout when it jumped ("🏢 dev_b · oncall: window 3, pane %93", plus "(the
+# session moved from %90)" or "(fix1 was closed: its window)"); otherwise one line on stderr.
+# Exit: 0 jumped (--tmux-only: selected); 1 usage, an unknown server, or an unexpected error; 2
+# no such pane on that host, or that session is gone; 3 no tab shows that workspace (the line gives the devs command that opens one); 4 the Mac
+# doesn't answer (asleep, or devs's bridge is down); 5 the pane's host doesn't answer (prefix C).
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -uo pipefail
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # agent_servers
+. "${BASH_SOURCE[0]%/*}/agent-trace-lib"   # jump_trace_start, jump_trace
+
+MAC_PORT="${DEVBRIDGE_MAC_PORT:-19998}"
+# Not always on the caller's PATH (a devbridge handler, a plain ssh): beside it, or ~/.bin
+TMUX_REMOTE=$(command -v tmux-remote || echo "${BASH_SOURCE[0]%/*}/tmux-remote")
+DEVBRIDGE=$(command -v devbridge || echo "$HOME/.bin/devbridge")
+
+usage() { sed -n '2,/^$/{/^$/d;s/^# \{0,1\}//;p}' "$0"; }
+die() { echo "agent-jump: $2" >&2; exit "$1"; }
+
+# need_alias — a bare pane's host alias, read once: a Python registry read (~100 ms), only when a
+# message or the Mac needs the name
+need_alias() { [ -n "$alias" ] || { alias=$(agent_servers --alias); jump_trace agent-jump registry what=alias; }; }
+
+# host_bash <code> — on the pane's host: for a bare pane bash here, else through tmux-remote (bash
+# -c there: a host's login shell may be zsh)
+host_bash() { if $LOCAL; then bash -c "$1"; else "$TMUX_REMOTE" exec "$alias" "bash -c $(printf '%q' "$1")"; fi; }
+
+# host_failed <rc> <stderr> — a tmux-remote call to the pane's host failed: exit as this tool says
+host_failed() {
+    need_alias
+    case "$2" in
+        *"can't find pane"*)                         die 2 "no pane $pane on $alias" ;;
+        *"ControlMaster dead"*|*"no answer within"*) die 5 "$alias unreachable: prefix C reopens it" ;;
+        *"unknown server"*)
+            # the laptop's alias isn't a server tmux-remote knows: read it only now
+            jump_trace agent-jump registry what=laptop why=unknown-server
+            if [ "$alias" = "$(agent_servers --laptop)" ]; then jump_laptop; fi
+            die 1 "unknown server $alias (tmux-remote servers lists them)" ;;
+        *)                                           die 1 "tmux on $alias failed: ${2:-exit $1}" ;;
+    esac
+}
+
+# session_pane <session id> — on this host's tmux server, the pane that runs that agent session:
+# the one its newest state file names, if that pane is there and its newest session is still this
+# one; else nothing. Sent whole to the pane's host (declare -f) with pane_session_id
+# (agent-hooks-lib): the state files are that host's.
+session_pane() {
+    local dir pane
+    dir="$HOME/.agent-sessions/state/$(tmux display-message -p '#{pid}' 2>/dev/null)"
+    pane=$(jq -rs --arg s "$1" '[.[] | select(.session_id == $s)] | sort_by(.status_since) | last | .pane_id // empty' \
+        "$dir"/*.json 2>/dev/null) || return 0
+    [ -n "$pane" ] && [ "$(tmux display-message -p -t "$pane" '#{pane_id}' 2>/dev/null)" = "$pane" ] || return 0
+    [ "$(pane_session_id "$pane")" = "$1" ] && echo "$pane"
+    return 0
+}
+
+# session_place <session id> — on this host, where to jump for that agent session, one line:
+# "pane <pane>" while a pane runs it; for a swarm worker that's gone, from its swarm folder's
+# records (the close record swarm-close writes, closed-<name>.txt, else the session swarm-hook-stop
+# records, session-<name>.txt): "window <its active pane> <name> <closed|gone>" while the window it
+# was in is there (its lead is), else "master <pane> <name> <closed|gone>" while its swarm's master
+# pane is (meta.txt); else nothing.
+session_place() {
+    local p root f how window master name
+    p=$(session_pane "$1")
+    if [ -n "$p" ]; then echo "pane $p"; return 0; fi
+    root="${SWARM_ROOT:-$HOME/.cache/agent-sessions/swarm}"
+    f=$(grep -l -x -F "session=$1" "$root"/*/closed-*.txt 2>/dev/null | xargs -r ls -t 2>/dev/null | head -1)
+    how=closed
+    if [ -z "$f" ]; then
+        f=$(grep -l -x -F "$1" "$root"/*/session-*.txt 2>/dev/null | xargs -r ls -t 2>/dev/null | head -1)
+        how=gone
+    fi
+    [ -n "$f" ] || return 0
+    name="${f##*/}"; name="${name#closed-}"; name="${name#session-}"; name="${name%.txt}"
+    window=$(sed -n 's/^window=//p' "$f")
+    if [ -n "$window" ] && [ "$(tmux display-message -p -t "$window" '#{window_id}' 2>/dev/null)" = "$window" ]; then
+        echo "window $(tmux display-message -p -t "$window" '#{pane_id}') $name $how"
+        return 0
+    fi
+    master=$(sed -n 's/^master_pane=//p' "${f%/*}/meta.txt" 2>/dev/null | head -1)
+    if [ -n "$master" ] && [ "$(tmux display-message -p -t "$master" '#{pane_id}' 2>/dev/null)" = "$master" ]; then
+        echo "master $master $name $how"
+    fi
+    return 0
+}
+
+# select_pane <pane> <dry> — on the pane's host, one tmux call: the workspace's active pane (its
+# "11 <pane>" line: the place the jump leaves), then the pane's window and the pane selected (dry:
+# read only), then "<pane id> <window index> <workspace>". list-panes fails first on a gone pane,
+# which stops the chain; display-message alone would succeed on one, empty: its pane id tells.
+select_pane() {
+    local active=(list-panes -s -t "$1" -F '#{window_active}#{pane_active} #{pane_id}' ';')
+    local select=(select-window -t "$1" ';' select-pane -t "$1" ';')
+    if [ "$2" = true ]; then select=(); fi
+    tmux "${active[@]}" "${select[@]}" display-message -p -t "$1" '#{pane_id} #{window_index} #{session_name}'
+}
+
+# on_host <session id or ""> <pane> <dry> — a jump's part on the pane's host, so it costs one round
+# trip (the tower's lead, 12-12: the session's place, then the select, took two, ~300 ms to a devserver): with
+# a session, where it is now ("place " + session_place's line; nowhere: stop there), then
+# select_pane on that pane; else select_pane on <pane>
+on_host() {
+    local p="$2" kind name how
+    if [ -n "$1" ]; then
+        read -r kind p name how <<< "$(session_place "$1")"
+        echo "place $kind $p $name $how"
+        [ -n "$p" ] || return 0
+    fi
+    select_pane "$p" "$3"
+}
+
+# take_place [<kind> <place> <name> <how>] — --session: session_place's answer, into pane; NOTE
+# says why when that isn't the pane given; nowhere (no answer): exit 2
+take_place() {
+    jump_trace agent-jump session result="${1:-gone}" pane="${2:-}"
+    case "${1:-}" in
+        pane)          [ "$2" = "$pane" ] || NOTE="the session moved from $pane" ;;
+        window|master) NOTE="$3 $([ "$4" = closed ] && echo "was closed" || echo "is gone"): its $1"
+                       FALLBACK=true ;;
+        *)             need_alias; die 2 "that session is gone: $session on $alias" ;;
+    esac
+    pane="$2"
+}
+
+# select_on_host — on_host on the pane's host, one call (bash -c there: its login shell may be zsh,
+# whose unmatched globs abort): --session's place (take_place), then the select read back: FROM
+# (the place the jump leaves, for the jump back), WINDOW, WORKSPACE. --dry-run reads only.
+select_on_host() {
+    local out rc=0 err code last
+    code="$(declare -f pane_session_id session_pane session_place select_pane on_host)"
+    code+="; on_host $(printf '%q ' "$session" "$pane" "$dry")"
+    err=$(mktemp)
+    out=$(host_bash "$code" 2> "$err") || rc=$?
+    if [ $rc -ne 0 ]; then local why; why=$(cat "$err"); rm -f "$err"; host_failed "$rc" "$why"; fi
+    rm -f "$err"
+
+    if [ -n "$session" ]; then
+        # shellcheck disable=SC2046  # the place's four words, as session_place prints them
+        take_place $(sed -n 's/^place //p' <<< "$out" | head -1)
+        out=$(sed '/^place /d' <<< "$out")
+    fi
+
+    last=$(tail -1 <<< "$out")
+    [ "${last%% *}" = "$pane" ] || { need_alias; die 2 "no pane $pane on $alias"; }
+    FROM=$(sed -n 's/^11 //p' <<< "$out" | head -1)
+    last="${last#* }"
+    WINDOW="${last%% *}" WORKSPACE="${last#* }"
+}
+
+# ask_mac <key=value>… — devbridge send jump to the Mac's handler; its JSON line in ANSWER.
+# devbridge send exits 1 on any failure: its own (the Mac unreachable) and the handler's alike.
+ask_mac() {
+    local rc=0 err why
+    err=$(mktemp)
+    ANSWER=$(timeout 12 "$DEVBRIDGE" send jump "$@" ${JUMP_TRACE:+"trace=$JUMP_TRACE"} 2> "$err") || rc=$?
+    why=$(sed -E 's/^\[[0-9: -]+\] //' "$err" | tail -1); rm -f "$err"
+    [ $rc -eq 0 ] && return 0
+    jump_trace agent-jump devbridge result=failed rc=$rc
+    case "$why" in
+        *"Connection refused"*|*"timed out"*|*"No response from server"*|"")
+            die 4 "the Mac doesn't answer on localhost:$MAC_PORT (asleep, or devs's bridge is down)" ;;
+        *) die 1 "the Mac's jump handler failed: $why" ;;
+    esac
+}
+
+# mark_read_on_host — --read: the pane read on its host (mark_read_call), detached (D24, the
+# brain's decision for Augustin, 12-12): the jump returns without waiting its round trip (~110 ms
+# the tower's status line and the Mac's click waited for). Its output kept off the caller's pipes
+# (the tower reads to their end); a failure goes to the dead-letter log. A child of this process
+# that ends with its one call: no session of its own, nothing left running.
+mark_read_on_host() {
+    mark_read_call < /dev/null > /dev/null 2>&1 &
+    disown
+}
+
+# mark_read_call — the pane read on its host, through agent_sessions_common's mark-read (on that
+# host's PATH, else in ~/.local/bin). A failure in the dead-letter log; the jump still counts.
+mark_read_call() {
+    local code err rc=0
+    code='IFS=: read -ra ds <<< "$PATH"; for d in "${ds[@]}" "$HOME/.local/bin"; do'
+    code+=' if [ -f "$d/agent_sessions_common.py" ]; then exec python3 "$d/agent_sessions_common.py" mark-read '
+    code+="$(printf '%q' "$pane")"'; fi; done; echo "agent_sessions_common.py not found" >&2; exit 1'
+    err=$(host_bash "$code" 2>&1 >/dev/null) || rc=$?
+    jump_trace agent-jump read rc=$rc
+    [ $rc -eq 0 ] || { need_alias; deadletter read - "couldn't mark $pane read on $alias: ${err:-no answer}"; }
+}
+
+# jump_laptop — a laptop pane (its alias, which tmux-remote doesn't know): its handler selects it
+# in the Mac's tmux and focuses that tab; exits
+jump_laptop() {
+    $tmux_only && die 1 "--tmux-only is for a devserver's pane: $alias is the laptop (its handler selects there)"
+    if $dry; then echo "would ask the Mac: devbridge send jump alias=$alias pane=$pane${session:+ session=$session}$($read && echo " read=1")"; exit 0; fi
+    ask_mac "alias=$alias" "pane=$pane" ${session:+"session=$session"} $($read && echo "read=1")
+    report
+    exit 0
+}
+
+# report — the handler's answer, {"result": "focused" | "no-tab" | "no-pane", "title",
+# "message", "window"}, as this tool's line and exit code
+report() {
+    local result
+    result=$(jq -r '.result // empty' <<< "$ANSWER" 2>/dev/null) || result=""
+    jump_trace agent-jump devbridge result="${result:-unreadable}"
+    case "$result" in
+        focused)
+            echo "$(jq -r '.title // ""' <<< "$ANSWER"): window ${WINDOW:-$(jq -r '.window // "?"' <<< "$ANSWER")}, pane $pane${NOTE:+ ($NOTE)}"
+            if $read && ! $FALLBACK && [ -n "$WINDOW" ]; then mark_read_on_host; fi ;;
+        no-tab)  die 3 "$(jq -r '.message // "no tab for that workspace on the Mac"' <<< "$ANSWER")" ;;
+        no-pane) die 2 "no pane $pane on $alias" ;;
+        *)       die 1 "the Mac's jump handler answered: $ANSWER" ;;
+    esac
+}
+
+dry=false read=false tmux_only=false target="" session="" NOTE="" FROM="" FALLBACK=false
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --dry-run) dry=true; shift ;;
+        --read) read=true; shift ;;
+        --tmux-only) tmux_only=true; shift ;;
+        --session)
+            [[ "${2:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || die 1 "--session takes an agent session id (see --help)"
+            session="$2"; shift 2 ;;
+        -*) die 1 "unknown flag $1 (see --help)" ;;
+        *) [ -z "$target" ] || die 1 "one pane at a time (see --help)"; target="$1"; shift ;;
+    esac
+done
+[ -n "$target" ] || die 1 "which pane? <alias>:<pane> or <pane> (see --help)"
+
+# The target: <alias>:%N, or a bare %N on this host (LOCAL: plain tmux, its alias read only when
+# needed)
+if [[ "$target" == *:* ]]; then
+    alias="${target%%:*}" pane="${target#*:}" LOCAL=false
+else
+    alias="" pane="$target" LOCAL=true
+fi
+[[ "$pane" =~ ^%[0-9]+$ ]] && { $LOCAL || [[ "$alias" =~ ^[A-Za-z0-9_.-]+$ ]]; } \
+    || die 1 "$target isn't <alias>:<pane> or <pane> (a pane is %N; see --help)"
+
+# Tracing: the host alias (a registry read) only when a trace may be on
+if [ -n "${JUMP_TRACE:-}" ] || [ -f "$JUMP_TRACE_UNTIL" ]; then jump_trace_start "$(agent_servers --alias)" || true; fi
+TRACE_T0="${EPOCHREALTIME/[.,]/}"
+trace_end() { jump_trace agent-jump end rc="$1" ms=$(( (${EPOCHREALTIME/[.,]/} - TRACE_T0) / 1000 )); }
+trap 'trace_end $?' EXIT
+jump_trace agent-jump start target="$target" $($dry && echo dry-run) $($read && echo read) \
+    $($tmux_only && echo tmux-only) ${session:+session=$session}
+
+# A devserver's pane: the laptop's shows up as an alias tmux-remote doesn't know (host_failed)
+select_on_host
+jump_trace agent-jump tmux via="$($LOCAL && echo local || echo remote)" window="$WINDOW" pane="$pane" from="$FROM"
+
+if $dry; then
+    need_alias
+    echo "would select window $WINDOW of $WORKSPACE and pane $pane on $alias${NOTE:+ ($NOTE)}"
+    $tmux_only || echo "would ask the Mac: devbridge send jump alias=$alias workspace=$WORKSPACE${FROM:+ from=$FROM}"
+    if $read && ! $FALLBACK; then echo "would mark $pane read on $alias"; fi
+    exit 0
+fi
+
+if $tmux_only; then
+    jq -cn --arg w "$WORKSPACE" --arg win "$WINDOW" --arg p "$pane" --arg f "$FROM" --arg n "$NOTE" \
+        '{workspace: $w, window: $win, pane: $p, from: ($f | if . == "" then null else . end),
+          note: ($n | if . == "" then null else . end)}'
+    if $read && ! $FALLBACK; then mark_read_on_host; fi
+    exit 0
+fi
+
+need_alias
+ask_mac "alias=$alias" "workspace=$WORKSPACE" ${FROM:+"from=$FROM"}
+report

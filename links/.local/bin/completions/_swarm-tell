@@ -1,0 +1,12 @@
+#compdef swarm-tell
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '(--pane --server)--id[the swarm]:swarm id:_agent_swarm_ids' \
+    '(--pane --server)--name[the worker]:name:_agent_swarm_names' \
+    '(--id --name)--pane[a pane id (or server:%N)]:pane:_agent_panes' \
+    '(--id --name)--server[the pane'"'"'s server]:server:_agent_servers' \
+    '--wait[claude: seconds to wait for the post in its transcript]:seconds:' \
+    '--paste[the paste lane instead (agent-inject)]' \
+    '--prompt[a prompt, not news: refused for muse]' \
+    '1:message file (- for stdin):_files'

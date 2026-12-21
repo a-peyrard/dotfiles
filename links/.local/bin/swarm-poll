@@ -1,9 +1,9 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # swarm-poll — Wait for expected files (fallback for multi-response waits)
 #
 # Usage: swarm-poll --id <id> [--interval 3] [--timeout 300] [--any] <file1> [file2 ...]
 #
-# Files are relative to /tmp/swarm/<id>/.
+# Files are relative to the swarm's folder (swarm_dir <id>: ~/.cache/agent-sessions/swarm/<id>/).
 # For single-response waits, prefer swarm-wait (uses tmux wait-for, zero polling).
 #
 # Exit codes:
@@ -11,13 +11,14 @@
 #   1 = timeout
 #   2 = tracked pane died
 
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
 set -euo pipefail
 
 if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
     cat << 'HELP'
 Usage: swarm-poll --id <id> [options] <file1> [file2 ...]
 
-Wait for expected files to appear under /tmp/swarm/<id>/.
+Wait for expected files to appear under ~/.cache/agent-sessions/swarm/<id>/.
 Fallback for multi-response waits. For single-response, prefer swarm-wait.
 
 Options:
@@ -55,7 +56,8 @@ if [ -z "$id" ] || [ ${#files[@]} -eq 0 ]; then
     exit 1
 fi
 
-swarm_dir="/tmp/swarm/${id}"
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # swarm_dir, swarm_panes
+swarm_dir="$(swarm_dir "$id")"
 panes_file="${swarm_dir}/panes.txt"
 
 elapsed=0
@@ -93,20 +95,27 @@ while true; do
         exit 1
     fi
 
-    # Pane liveness check
+    # Pane liveness check (panes.txt on fd 3: tmux-remote, ssh, would read stdin, eating it)
     if [ -f "$panes_file" ]; then
-        while IFS=: read -r pname pane; do
+        while IFS=: read -r -u 3 pname server pane; do
             [ -z "$pane" ] && continue
-            if ! tmux list-panes -a -F '#{pane_id}' 2>/dev/null | grep -q "^${pane}$"; then
+            if ! swarm_worker_alive "$server" "$pane" "$id" "$pname"; then
                 # Check if this pane's response file is still missing
                 for f in "${files[@]}"; do
                     if echo "$f" | grep -q "$pname" && [ ! -f "${swarm_dir}/${f}" ]; then
                         echo "DEAD: $pname ($pane) — response file missing"
+                        # The reason, if its launcher recorded one (on the worker's host).
+                        err="${swarm_dir}/error-${pname}.md"
+                        if [ "$server" = "local" ]; then
+                            [ -f "$err" ] && sed 's/^/  /' "$err"
+                        else
+                            tmux-remote exec "$server" "cat '$err'" 2>/dev/null | sed 's/^/  /' || true
+                        fi
                         exit 2
                     fi
                 done
             fi
-        done < "$panes_file"
+        done 3< <(swarm_panes "$panes_file")
     fi
 
     # Status output every 15 seconds

@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# agent-switch — the session switcher (prefix j): every agent session of every host (this one, the
+# other devservers, the laptop) in fzf, ranked by what needs you (waiting on you, the longest first;
+# then unread, working, idle, the newest first), with its status and age, host, window, name and
+# its card's Now line; typing filters, Enter brings the session in front, Esc closes.
+#
+# Usage: agent-switch            in a tmux popup: display-popup -E -w 90% -h 70% agent-switch
+#        agent-switch --list     the ranked lines fzf gets: <how>\t<target>\t<session>\t<shown part>
+#        agent-switch -h | --help
+#
+# Reads cached rows only, never a host on open: this host's from the status bar's dots and one
+# tmux list-panes, the others' from the bar's caches (remote-rows-<alias>.json, laptop-<alias>.json;
+# agent_switch.py). A host's rows past 30 s old say how old beside its name.
+# Enter: agent-jump --read [--session <id>] <alias>:<pane> (a pane of this host bare), as the
+# tower's Enter; on the laptop agent-jump-click <alias>:<pane> [<session>], as a ping's click. A
+# failed jump says why in tmux's message line. Exit: 0 jumped or closed, else agent-jump's code.
+
+set -uo pipefail
+
+BIN="${BASH_SOURCE[0]%/*}"
+# The lister's python: /usr/bin/python3 -I -S starts in ~20 ms, the devservers' python3 (fbpython,
+# its launcher forked) in ~60 (2026-12-12, agent-mac-jump's bridge_python). agent_switch.py is
+# stdlib and Python 3.9.
+PY=python3
+if [ -x /usr/bin/python3 ]; then PY=/usr/bin/python3; fi
+
+usage() { sed -n '2,/^$/{/^$/d;s/^# \{0,1\}//;p}' "$0"; }
+list() { "$PY" -I -S "$BIN/agent_switch.py" --list; }
+
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+    --list)    list; exit ;;
+    "")        ;;
+    *)         echo "agent-switch: unknown argument $1 (--help)" >&2; exit 1 ;;
+esac
+
+# fzf reads the list as it comes (its prompt is up at once); a process substitution, so a lister
+# that hangs never holds the popup once fzf is closed. --scheme=history: the list's order until
+# you type, then the best matches first, ties in the list's order. --no-hscroll: a match far
+# right would scroll the row's start away. ESCDELAY: how long fzf waits after an Esc for the rest
+# of an escape sequence, 100 ms by default (Esc → closed 120 ms, 27 with 10): tmux hands its pane
+# a key's whole sequence at once
+pick=$(ESCDELAY="${ESCDELAY:-10}" fzf --ansi --scheme=history --no-hscroll --layout=reverse \
+    --cycle --info=inline-right --gutter=' ' --delimiter=$'\t' --with-nth=4.. \
+    --prompt='switch › ' --header='Enter: jump there · Esc: close' < <(list)) || exit 0
+
+# its first three fields (read would merge the tabs around an empty session: tab is whitespace)
+how=${pick%%$'\t'*} pick=${pick#*$'\t'}
+target=${pick%%$'\t'*} pick=${pick#*$'\t'}
+session=${pick%%$'\t'*}
+
+if [ "$how" = click ]; then
+    jump=(agent-jump-click "$target" ${session:+"$session"})
+else
+    jump=(agent-jump --read ${session:+--session "$session"} "$target")
+fi
+# beside this script when not on PATH (a popup run by tmux gets its server's PATH)
+command -v "${jump[0]}" >/dev/null || jump[0]="$BIN/${jump[0]}"
+
+rc=0
+err=$("${jump[@]}" 2>&1 >/dev/null) || rc=$?
+if [ "$rc" -ne 0 ]; then
+    tmux display-message "agent-switch: $(tail -1 <<< "$err" | sed 's/^agent-jump[-a-z]*: //')"
+fi
+exit "$rc"

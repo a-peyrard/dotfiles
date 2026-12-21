@@ -1,0 +1,9 @@
+#compdef swarm-close
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--id[the swarm]:swarm id:_agent_swarm_ids' \
+    '--name[close only this worker]:name:_agent_swarm_names' \
+    '--kill[force-kill at once]' \
+    '--cleanup[also remove the swarm folder on every host]' \
+    '--server[run it on that remote]:server:_agent_servers'

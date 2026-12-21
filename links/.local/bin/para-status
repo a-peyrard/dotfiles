@@ -1,0 +1,256 @@
+#!/usr/bin/env bash
+# para-status — where each PARA project stands, from the Status block in its note
+#
+# Usage: para-status [--stale | --recent [N]] [--full] [PATTERN] | --board
+#   PATTERN     Only the project folders whose name matches it (case-insensitive regex)
+#   --stale     Only the stale blocks (older than 7 days) and the projects without one
+#   --recent    Only the blocks dated today or yesterday; --recent 2d, 1w: a wider range
+#   --full      Also print each project's "Start here" line
+#   --board     Your ranked projects, one line each (their Now line), from the priorities file
+#   --template  Print an empty Status block dated today (the format's one definition)
+#   -h, --help  This help
+#
+# Reads every folder in ~/gdrive/01_projects (PARA_STATUS_ROOT moves it: tests only) and prints
+# its note's Status block (the note: AGENTS.md, else CLAUDE.md, its name before 2026-11-09): the
+# fixed-shape block right after the title and intro, as --template prints it. The block ends at
+# its first blank line; its italic note line (the rule to keep it current, visible text so that
+# sessions loading the file see it) isn't printed. A ⚠ marks a block older than 7 days (its
+# heading's date) and a project without one (no "## Status (<date>)" heading). Read-only: it
+# never writes a file. The convention: the root note (~/gdrive/AGENTS.md) § Workspace Structure.
+# --board reads the order from the priorities file (PARA_PRIORITIES, default
+# ~/gdrive/02_areas/priorities/priorities.md: list items, each one's first word a project folder)
+# and prints a line per item: rank, ⚠ when stale or without a block, name, the block's date and
+# age, its "- Now:" bullet (with its continuation lines; else its first bullet, cut at 90
+# characters); an item without a folder says so. Then the projects updated in the last 7 days
+# that aren't ranked, so nothing active hides.
+# Tests: para-status-test.
+#
+# Colour on a terminal (the status bar's palette: names bold yellow, ⚠ rose, "Waiting on" gold, the other
+# labels sage, dates grey), never piped or with NO_COLOR; PARA_STATUS_COLOR=1 asks for it (tests,
+# `| less -R`). Without its colour codes the output is the plain one.
+
+set -euo pipefail
+
+ROOT="${PARA_STATUS_ROOT:-$HOME/gdrive/01_projects}"
+PRIORITIES="${PARA_PRIORITIES:-$HOME/gdrive/02_areas/priorities/priorities.md}"
+STALE_DAYS=7
+
+if [ -z "${NO_COLOR:-}" ] && { [ -t 1 ] || [ "${PARA_STATUS_COLOR:-}" = 1 ]; }; then
+    B=$'\e[1;38;2;229;192;123m' R=$'\e[0m' GREY=$'\e[38;2;160;152;128m'
+    ROSE=$'\e[38;2;192;112;136m' GOLD=$'\e[38;2;212;160;96m' SAGE=$'\e[38;2;136;192;136m'
+else
+    B="" R="" GREY="" ROSE="" GOLD="" SAGE=""
+fi
+
+# block_line <line> — a block line, indented, its "- Label:" coloured ("Waiting on" gold)
+block_line() {
+    local l="$1"
+    if [[ $l =~ ^(-[[:space:]]+)(Waiting on:)(.*)$ ]]; then
+        l="${BASH_REMATCH[1]}${GOLD}${BASH_REMATCH[2]}${R}${BASH_REMATCH[3]}"
+    elif [[ $l =~ ^(-[[:space:]]+)([A-Za-z][A-Za-z ]*:)(.*)$ ]]; then
+        l="${BASH_REMATCH[1]}${SAGE}${BASH_REMATCH[2]}${R}${BASH_REMATCH[3]}"
+    fi
+    printf '    %s\n' "$l"
+}
+
+usage() { sed -n 's/^# \{0,1\}//; 4,11p' "$0"; }
+die() { echo "para-status: $1" >&2; exit "${2:-1}"; }
+
+template() {
+    cat <<EOF
+## Status ($(date +%F))
+_Update this block whenever the phase, next step or what we're waiting on changes (a decision, a milestone, a new plan, a handoff, a new blocker), and before a session ends. Template: \`para-status --template\`._
+- Now: …
+- Phase: …
+- Last session: …
+- Next: …
+- Waiting on: …
+EOF
+}
+
+# status_block <file> — the block's date on the first line, then its lines but the italic note
+# (from a line starting with _ to one ending with _); nothing without one. Fenced code (``` or
+# ~~~) is skipped: a documented example isn't a block
+status_block() {
+    awk '
+        /^[[:space:]]*(```|~~~)/ { if (found) exit; fence = !fence; next }
+        fence { next }
+        found && /^[[:space:]]*$/ { if (started) exit; next }
+        found && /^#/ { exit }
+        found && note { if (/_[[:space:]]*$/) note = 0; next }
+        found && /^_/ { started = 1; if (!/.._[[:space:]]*$/) note = 1; next }
+        found { started = 1; print; next }
+        /^## Status \([0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]\)[[:space:]]*$/ {
+            found = 1; print substr($0, 12, 10)
+        }
+    ' "$1"
+}
+
+# start_here <file> — the first "Start here:" line and its continuation, up to a blank line, a
+# heading or the next list item at its indentation or less
+start_here() {
+    awk '
+        /^[[:space:]]*(```|~~~)/ { if (on) exit; fence = !fence; next }
+        fence { next }
+        on {
+            if (/^[[:space:]]*$/ || /^#/) exit
+            match($0, /^[[:space:]]*/)
+            if (RLENGTH <= indent && /^[[:space:]]*([-*+]|[0-9]+\.)[[:space:]]/) exit
+            print; next
+        }
+        tolower($0) ~ /start here(\*\*)?:/ { on = 1; match($0, /^[[:space:]]*/); indent = RLENGTH; print }
+    ' "$1"
+}
+
+# note_of <dir> — the project's note: AGENTS.md, else CLAUDE.md; nothing without one
+note_of() {
+    if [ -f "$1/AGENTS.md" ]; then echo "$1/AGENTS.md"; elif [ -f "$1/CLAUDE.md" ]; then echo "$1/CLAUDE.md"; fi
+}
+
+# age_days <YYYY-MM-DD> — whole days from that date to today; fails on an invalid date
+age_days() {
+    local then now
+    then=$(date -d "$1" +%s 2>/dev/null) || return 1
+    now=$(date -d "$(date +%F)" +%s)
+    echo $(( (now - then + 43200) / 86400 ))
+}
+
+# now_line <block line>... — the "- Now:" bullet's text, its continuation lines joined; else the
+# first bullet, cut at 90 characters
+now_line() {
+    local l text="" on=false
+    for l in "$@"; do
+        if $on; then
+            [[ $l =~ ^[[:space:]]+([^-[:space:]].*)$ ]] || break
+            text+=" ${BASH_REMATCH[1]}"
+        elif [[ $l =~ ^-[[:space:]]+Now:[[:space:]]*(.*)$ ]]; then
+            text="${BASH_REMATCH[1]}" on=true
+        fi
+    done
+    if $on; then echo "$text"; return; fi
+    text="${1#- }"
+    if [ ${#text} -gt 90 ]; then text="${text:0:90}…"; fi
+    echo "$text"
+}
+
+# board — the priorities file's projects in its order, one line each; then the projects updated
+# lately that it doesn't rank
+board() {
+    [ -f "$PRIORITIES" ] || die "no priorities file: $PRIORITIES (one project per line, in your order: '1. <project folder>')"
+    local l name width=0 rank=0 mark note age when text dir
+    local ranked=() lines=() unranked=()
+    while IFS= read -r l; do
+        if [[ $l =~ ^[[:space:]]*([0-9]+\.|[-*+])[[:space:]]+([^[:space:]]+) ]]; then ranked+=("${BASH_REMATCH[2]}"); fi
+    done < "$PRIORITIES"
+    for name in "${ranked[@]}"; do [ ${#name} -le "$width" ] || width=${#name}; done
+
+    for name in "${ranked[@]}"; do
+        rank=$((rank + 1)) mark=" " when="" text="" lines=()
+        if [ ! -d "$ROOT/$name" ]; then
+            text="${GREY}no PARA project${R}"
+        else
+            note=$(note_of "$ROOT/$name")
+            if [ -n "$note" ]; then while IFS= read -r l; do lines+=("$l"); done < <(status_block "$note"); fi
+            if [ ${#lines[@]} -eq 0 ]; then
+                mark="${ROSE}⚠${R}" text="${ROSE}no Status block${R}"
+            elif age=$(age_days "${lines[0]}"); then
+                [ "$age" -le "$STALE_DAYS" ] || mark="${ROSE}⚠${R}"
+                printf -v when '%s%s %-5s%s  ' "$GREY" "${lines[0]}" "(${age}d)" "$R"
+                text=$(now_line "${lines[@]:1}")
+            else
+                mark="${ROSE}⚠${R}" text="${ROSE}${lines[0]}: not a date${R}"
+            fi
+        fi
+        printf '%2d %s %s%-*s%s  %s%s\n' "$rank" "$mark" "$B" "$width" "$name" "$R" "$when" "$text"
+    done
+
+    for dir in "$ROOT"/*/; do
+        name=$(basename "$dir")
+        [[ " ${ranked[*]} " != *" $name "* ]] || continue
+        note=$(note_of "$dir") lines=()
+        if [ -n "$note" ]; then while IFS= read -r l; do lines+=("$l"); done < <(status_block "$note"); fi
+        [ ${#lines[@]} -gt 0 ] && age=$(age_days "${lines[0]}") && [ "$age" -le "$STALE_DAYS" ] || continue
+        unranked+=("$name")
+    done
+    if [ ${#unranked[@]} -gt 0 ]; then
+        printf -v l '%s, ' "${unranked[@]}"
+        printf '\nNot ranked, updated in the last %s days: %s\n' "$STALE_DAYS" "${l%, }"
+    fi
+}
+
+stale_only=false full=false pattern="" have_pattern=false recent=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --board) board; exit 0 ;;
+        --stale) stale_only=true ;;
+        --recent)
+            recent=1 recent_label=1d   # days: today or yesterday; the label as typed
+            if [[ "${2:-}" =~ ^([0-9]+)([dw]?)$ ]]; then
+                recent=${BASH_REMATCH[1]} recent_label="${BASH_REMATCH[1]}${BASH_REMATCH[2]:-d}"
+                [ "${BASH_REMATCH[2]}" != w ] || recent=$((recent * 7))
+                shift
+            fi ;;
+        --full) full=true ;;
+        --template) template; exit 0 ;;
+        -h|--help) usage; exit 0 ;;
+        -*) usage >&2; die "unknown option: $1" 2 ;;
+        *)
+            if $have_pattern; then usage >&2; die "one PATTERN at most" 2; fi
+            pattern="$1" have_pattern=true ;;
+    esac
+    shift
+done
+
+if [ -n "$recent" ] && $stale_only; then usage >&2; die "--recent and --stale exclude each other" 2; fi
+
+shopt -s nullglob nocasematch
+rc=0; [[ "" =~ $pattern ]] || rc=$?
+[ "$rc" != 2 ] || die "not a regex: $pattern" 2
+[ -d "$ROOT" ] || die "no projects folder: $ROOT"
+
+matched=0 shown=0 stale=0 missing=0 recent_n=0
+for dir in "$ROOT"/*/; do
+    name=$(basename "$dir")
+    [[ $name =~ $pattern ]] || continue
+    matched=$((matched + 1))
+
+    lines=()
+    note=$(note_of "$dir")
+    # a read loop, not mapfile: macOS's bash 3.2 has none
+    if [ -n "$note" ]; then while IFS= read -r l; do lines+=("$l"); done < <(status_block "$note"); fi
+
+    if [ ${#lines[@]} -eq 0 ]; then
+        missing=$((missing + 1)); header="${ROSE}⚠${R} ${B}$name${R}  ${ROSE}no Status block${R}"
+        [ -z "$recent" ] || continue
+    elif age=$(age_days "${lines[0]}"); then
+        if [ "$age" -gt "$STALE_DAYS" ]; then
+            stale=$((stale + 1)); header="${ROSE}⚠${R} ${B}$name${R}  ${GREY}${lines[0]}${R} ${ROSE}(${age}d)${R}"
+        else
+            $stale_only && continue
+            header="  ${B}$name${R}  ${GREY}${lines[0]} (${age}d)${R}"
+        fi
+        if [ -n "$recent" ]; then
+            [ "$age" -le "$recent" ] || continue
+            recent_n=$((recent_n + 1))
+        fi
+    else
+        missing=$((missing + 1)); header="${ROSE}⚠${R} ${B}$name${R}  ${lines[0]}: ${ROSE}not a date${R}"
+        [ -z "$recent" ] || continue
+    fi
+
+    shown=$((shown + 1))
+    echo "$header"
+    for line in "${lines[@]:1}"; do block_line "$line"; done
+    if $full; then
+        here=""
+        if [ -n "$note" ]; then here=$(start_here "$note"); fi
+        if [ -n "$here" ]; then sed 's/^/    /' <<<"$here"; else echo '    (no "Start here" line)'; fi
+    fi
+    echo
+done
+
+[ "$matched" -gt 0 ] || die "no project matches: $pattern"
+plural=s; [ "$matched" != 1 ] || plural=""
+stale_txt="$stale stale"; [ "$stale" = 0 ] || stale_txt="${ROSE}$stale_txt${R}"
+missing_txt="$missing without a Status block"; [ "$missing" = 0 ] || missing_txt="${ROSE}$missing_txt${R}"
+echo "$matched project$plural: $stale_txt, $missing_txt${recent:+, $recent_n updated in the last $recent_label}"

@@ -1,0 +1,9 @@
+#compdef agent-capture
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--engine[the engine (default: the agent the pane parents)]:engine:(claude muse codex)' \
+    '--dir[the fixtures dir]:dir:_directories' \
+    '1:pane:_agent_panes' \
+    '2:state:(working needs_input idle overlay)' \
+    '3:fixture name:'

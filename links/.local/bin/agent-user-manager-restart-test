@@ -1,0 +1,592 @@
+#!/usr/bin/env bash
+# agent-user-manager-restart-test — the restart of a wedged user manager, step by step: each step
+# checked, the first failure stops the run, --continue goes on from it
+# Covers: agent-user-manager-restart
+#
+# Usage: agent-user-manager-restart-test              Run all scenarios
+#        agent-user-manager-restart-test <name>       Run a specific scenario
+#        agent-user-manager-restart-test --list       List available scenarios
+#
+# A private tmux server stands for the host's (private_tmux: every tmux call names its socket,
+# none reaches yours), a sandbox HOME, and fakes first on PATH: sudo (runs the rest), systemctl
+# (the system manager's user@<uid>.service: MainPID, is-active, restart; the user manager's
+# tmux.service start), systemd-run (answers once restarted), resurrect's save.sh and restore.sh,
+# agent-thaw, and claude (a sleep by that name). The cgroups the tool reads come from a sandbox
+# /proc (AGENT_UMR_PROC). The fake restart does what the real one does to tmux: tmux.service's
+# stop (a save while the agents die, if asked, then kill-server), a new manager, tmux.service
+# started by it if its wants-link is there. Nothing reaches the real manager, sudo or tmux.
+# Every tmux call names its server: the tool's go to AGENT_UMR_TMUX_SOCKET (the private server's
+# socket; the fakes name it too), while a bare tmux on the tool's PATH reaches a decoy with no
+# server and its default socket sits in the sandbox (TMUX_TMPDIR), so an unnamed call finds nothing.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux umr-test
+# the private server's socket, named by the tool and by the fakes (inside the servers too)
+export AGENT_UMR_TMUX_SOCKET="${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$TEST_TMUX_SOCK"
+
+T=""
+suite_teardown() {
+    if [ -n "$T" ]; then
+        if [ -f "$T/sys/pids" ]; then xargs -r kill < "$T/sys/pids" 2>/dev/null || true; fi
+        # a decoy server a bare call may have started (by its full path: never a default socket)
+        "$REAL_TMUX" -S "$T/tmuxtmp/tmux-$(id -u)/umr-decoy" kill-server 2>/dev/null || true
+        rm -rf "$T"
+    fi
+}
+
+# write_fakes — the host's pieces (host-lib, sourced by the fakes and by start_host) and the
+# fakes, in $T/fake; they find the sandbox through UMR_T
+write_fakes() {
+    mkdir -p "$T/fake" "$T/resurrect" "$T/sys" "$T/proc/self" "$T/home/.config/systemd/user/default.target.wants" \
+        "$T/decoy" "$T/tmuxtmp"
+    # the tool's bare tmux: a decoy label, no server there
+    printf '#!/bin/sh\nexec %q -L umr-decoy -f /dev/null "$@"\n' "$REAL_TMUX" > "$T/decoy/tmux"
+    cp "$(command -v sleep)" "$T/fake/claude"
+    : > "$T/home/.zshrc"
+
+    cat > "$T/fake/host-lib" <<'EOF'
+# the test host, sourced by the fakes (UMR_T: the sandbox); their tmux names the private server
+tmux() { command tmux -S "$AGENT_UMR_TMUX_SOCKET" "$@"; }
+S="$UMR_T/sys"
+uid=$(id -u)
+log() { echo "$*" >> "$UMR_T/calls.log"; }
+# server_cgroup <cgroup> — the running server's cgroup, in the sandbox /proc
+server_cgroup() {
+    local pid
+    pid=$(tmux display -p '#{pid}')
+    mkdir -p "$UMR_T/proc/$pid"
+    echo "0::$1" > "$UMR_T/proc/$pid/cgroup"
+}
+# configure_server — what ~/.tmux.conf and resurrect's plugin set on a new server
+configure_server() {
+    tmux set -g @resurrect-save-script-path "$UMR_T/resurrect/save.sh"
+    tmux set -g @resurrect-restore-script-path "$UMR_T/resurrect/restore.sh"
+    tmux set -g @resurrect-hook-post-restore-all "echo hook ran >> $UMR_T/hook.log"
+}
+# start_unit [why] — tmux.service's start: a server with session 0 in the unit's cgroup, with
+# systemd's environment (no ssh agent); continuum restores at once unless its halt file is there
+start_unit() {
+    log "tmux.service started${1:+ $1}"
+    env -u SSH_AUTH_SOCK tmux -S "$AGENT_UMR_TMUX_SOCKET" new-session -d
+    configure_server
+    server_cgroup "/user.slice/user-$uid.slice/user@$uid.service/app.slice/tmux.service"
+    if [ ! -e "$HOME/tmux_no_auto_restore" ]; then log "continuum restored"; "$UMR_T/resurrect/restore.sh"; fi
+}
+# new_manager <wedged|healthy> — a stand-in systemd --user: a process with a zombie child
+new_manager() {
+    if [ -f "$S/mgr.pid" ]; then kill "$(cat "$S/mgr.pid")" 2>/dev/null || true; fi
+    ( sleep 0 & exec sleep 600 ) > /dev/null 2>&1 < /dev/null &
+    echo "$!" > "$S/mgr.pid"
+    echo "$!" >> "$S/pids"
+    echo "$1" > "$S/manager"
+}
+# stop_server — tmux.service's kill-server, returning once the server is gone (as the unit's stop
+# does): a server started at once would reach the dying one's socket
+stop_server() {
+    local pid socket
+    pid=$(tmux display -p '#{pid}') socket=$(tmux display -p '#{socket_path}')
+    tmux kill-server
+    while kill -0 "$pid" 2>/dev/null; do sleep 0.1; done
+    rm -f "$socket"
+}
+# restart_manager — sudo systemctl restart user@<uid>.service
+restart_manager() {
+    if [ "${UMR_FAKE_RESTART:-ok}" != ok ]; then log "restart failed"; exit 1; fi
+    if [ "${UMR_FAKE_RESTART_SECS:-}" ]; then log "restart waits ${UMR_FAKE_RESTART_SECS}s"; sleep "$UMR_FAKE_RESTART_SECS"; fi
+    if grep -qs 'tmux.service$' "$UMR_T/proc/$(tmux display -p '#{pid}' 2>/dev/null)/cgroup"; then
+        if [ "${UMR_FAKE_STOP_SAVE:-}" = 1 ]; then
+            pkill -f "$UMR_T/fake/claude" || true
+            sleep 0.3
+            "$UMR_T/resurrect/save.sh" quiet
+        fi
+        stop_server
+    fi
+    new_manager healthy
+    log "restarted"
+    if [ -L "$HOME/.config/systemd/user/default.target.wants/tmux.service" ]; then start_unit "by the new manager"; fi
+    if [ "${UMR_FAKE_RECONNECT:-}" = 1 ]; then
+        log "a terminal reconnected"
+        tmux new-session -d
+        server_cgroup "/user.slice/user-$uid.slice/session-9.scope"
+    fi
+}
+EOF
+
+    cat > "$T/fake/systemctl" <<'EOF'
+#!/bin/bash
+. "$UMR_T/fake/host-lib"
+log "systemctl $*"
+case "$*" in
+    "show -p MainPID --value user@"*) cat "$S/mgr.pid" ;;
+    "is-active user@"*) echo active ;;
+    "restart user@"*) restart_manager ;;
+    "--user start tmux.service") start_unit ;;
+    *) echo "fake systemctl: $*?" >&2; exit 1 ;;
+esac
+EOF
+    cat > "$T/fake/sudo" <<'EOF'
+#!/bin/bash
+if [ "$1" = -n ]; then shift; fi
+echo "sudo $*" >> "$UMR_T/calls.log"
+exec "$@"
+EOF
+    cat > "$T/fake/systemd-run" <<'EOF'
+#!/bin/bash
+echo "systemd-run $*" >> "$UMR_T/calls.log"
+[ "$(cat "$UMR_T/sys/manager")" = healthy ]
+EOF
+
+    # resurrect's save: windows and panes in its format, its last moved; then post-save-all's
+    # agent-freeze: each pane running claude (no snapshot while sys/no-freeze exists: it runs
+    # inside the server, where the tool's environment doesn't reach)
+    cat > "$T/resurrect/save.sh" <<'EOF'
+#!/bin/bash
+case "$HOME" in "$UMR_T"/*) ;; *) echo "fake save.sh: HOME is $HOME, not the sandbox's" >&2; exit 1 ;; esac
+tmux() { command tmux -S "$AGENT_UMR_TMUX_SOCKET" "$@"; }
+t=$'\t'
+d="$HOME/.local/share/tmux/resurrect"
+mkdir -p "$d"
+n=$(date +%Y%m%dT%H%M%S%N)
+f="tmux_resurrect_$n.txt"
+{
+    tmux list-panes -a -F "pane$t#{session_name}$t#{window_index}${t}1$t:*$t#{pane_index}${t}t$t:#{pane_current_path}${t}1${t}sh$t:"
+    tmux list-windows -a -F "window$t#{session_name}$t#{window_index}$t:#{window_name}${t}1$t:*$t#{window_layout}$t:"
+} > "$d/$f"
+ln -sfn "$f" "$d/last"
+echo "save $f${TMUX:+ (inside the server)}" >> "$UMR_T/calls.log"
+[ ! -e "$UMR_T/sys/no-freeze" ] || exit 0
+s="$HOME/.cache/agent-sessions/snapshots"
+mkdir -p "$s"
+tmux list-panes -a -F '#{session_name}|#{window_index}|#{pane_index}|#{window_name}|#{pane_pid}|#{@todo}|#{@notify_orchestrator}' |
+while IFS='|' read -r ses wi pi wn pid todo orch; do
+    [ "$(ps --ppid "$pid" -o comm= | head -1)" = claude ] || continue
+    jq -n --arg s "$ses" --argjson w "$wi" --argjson p "$pi" --arg n "$wn" --arg t "$todo" --arg o "$orch" \
+        '{session_id: "id-\($s)-\($w)-\($p)", runtime: "claude", tmux_session: $s, window_index: $w,
+          pane_index: $p, window_name: $n, todo: (if $t == "" then null else $t end),
+          notify_orchestrator: (if $o == "" then null else $o end)}'
+done | jq -s --arg r "$d/$f" '{frozen_at: "now", resurrect_file: $r, sessions: .}' > "$s/frozen_$n.json"
+echo "# frozen_$n" > "$s/frozen_$n.md"
+ln -sfn "frozen_$n.json" "$s/last"
+ln -sfn "frozen_$n.md" "$s/last.md"
+EOF
+    # resurrect's restore: each saved window with its name and panes, session 0 gone, the hook
+    cat > "$T/resurrect/restore.sh" <<'EOF'
+#!/bin/bash
+case "$HOME" in "$UMR_T"/*) ;; *) echo "fake restore.sh: HOME is $HOME, not the sandbox's" >&2; exit 1 ;; esac
+tmux() { command tmux -S "$AGENT_UMR_TMUX_SOCKET" "$@"; }
+d="$HOME/.local/share/tmux/resurrect"
+f="$d/$(readlink "$d/last")"
+echo "restore ${f##*/}${TMUX:+ (inside the server)}" >> "$UMR_T/calls.log"
+grep '^window' "$f" | while IFS=$'\t' read -r _ s i name _; do
+    name="${name#:}"
+    if tmux has-session -t "=$s" 2>/dev/null; then
+        tmux new-window -d -t "$s:$i" -n "$name"
+    else
+        tmux new-session -d -s "$s" -n "$name"
+        if [ "$i" != 0 ]; then tmux move-window -s "$s:0" -t "$s:$i"; fi
+    fi
+    panes=$(awk -F'\t' -v s="$s" -v i="$i" '$1 == "pane" && $2 == s && $3 == i' "$f" | wc -l)
+    for ((p = 1; p < panes; p++)); do tmux split-window -d -t "$s:$i"; done
+done
+tmux kill-session -t "=0" 2>/dev/null
+eval "$(tmux show -gqv @resurrect-hook-post-restore-all)"
+EOF
+    # agent-thaw --from <snapshot>: each session's agent started in its place, its card and mark
+    # set; UMR_FAKE_THAW=fail: the first one isn't, exit 2
+    cat > "$T/fake/agent-thaw" <<'EOF'
+#!/bin/bash
+tmux() { command tmux -S "$AGENT_UMR_TMUX_SOCKET" "$@"; }
+echo "agent-thaw $*" >> "$UMR_T/calls.log"
+[ "$1" = --from ] || exit 1
+if [ "${UMR_FAKE_THAW_SECS:-}" ]; then echo "agent-thaw waits" >> "$UMR_T/calls.log"; sleep "$UMR_FAKE_THAW_SECS"; fi
+first=1
+while IFS='|' read -r s w p todo orch; do
+    if [ "$first" = 1 ] && [ "${UMR_FAKE_THAW:-ok}" = fail ]; then
+        echo "agent-thaw:   ✗ $s:$w.$p not running"
+        first=0
+        continue
+    fi
+    first=0
+    tmux respawn-pane -k -t "$s:$w.$p" "bash -c '$UMR_T/fake/claude 1000; exec sh'"
+    if [ -n "$todo" ]; then tmux set -p -t "$s:$w.$p" @todo "$todo"; fi
+    if [ -n "$orch" ]; then tmux set -p -t "$s:$w.$p" @notify_orchestrator "$orch"; fi
+    # its ✓ once the agent runs, as the real one checks
+    for _ in $(seq 50); do
+        [ "$(ps --ppid "$(tmux display -p -t "$s:$w.$p" '#{pane_pid}')" -o comm= | head -1)" != claude ] || break
+        sleep 0.1
+    done
+    echo "agent-thaw:   ✓ $s:$w.$p running"
+done < <(jq -r '.sessions[] | [.tmux_session, .window_index, .pane_index, (.todo // ""), (.notify_orchestrator // "")] | map(tostring) | join("|")' \
+    "$HOME/.cache/agent-sessions/snapshots/$2")
+[ "${UMR_FAKE_THAW:-ok}" = ok ] || exit 2
+EOF
+    chmod +x "$T/fake/"* "$T/resurrect/"* "$T/decoy/tmux"
+}
+
+# start_host — the host before the restart: tmux in tmux.service (main:0 dash, an agent with a
+# card; main:1 notes, an agent marked orchestrator beside a shell; side:0 logs, a shell), its
+# wants-link, a wedged manager, this shell in a login session
+start_host() {
+    local agent="bash -c '$T/fake/claude 1000; exec sh'" unit="$T/home/.config/systemd/user/tmux.service"
+    export UMR_T="$T"
+    . "$T/fake/host-lib"
+    env HOME="$T/home" tmux -S "$AGENT_UMR_TMUX_SOCKET" new-session -d -s main -n dash "$agent"
+    tmux new-window -d -t main:1 -n notes "$agent"
+    tmux split-window -d -t main:1 sh
+    tmux new-session -d -s side -n logs sh
+    tmux set -p -t main:0.0 @todo "$T/card-dash.md"
+    tmux set -p -t main:1.0 @notify_orchestrator 1
+    configure_server
+    server_cgroup "/user.slice/user-$uid.slice/user@$uid.service/app.slice/tmux.service"
+    new_manager wedged
+    printf '[Service]\nType=forking\nExecStart=%s new-session -d\nExecStop=%s kill-server\n' "$REAL_TMUX" "$REAL_TMUX" > "$unit"
+    ln -s "$unit" "$T/home/.config/systemd/user/default.target.wants/tmux.service"
+    echo "0::/user.slice/user-$uid.slice/session-7.scope" > "$T/proc/self/cgroup"
+    wait_for '[ "$(ps --ppid "$(tmux display -p -t main:1.0 "#{pane_pid}")" -o comm=)" = claude ]'
+    : > "$T/calls.log"
+}
+
+fresh() {
+    suite_teardown
+    private_tmux_reset
+    T="$(mktemp -d)"
+    write_fakes
+    start_host
+    [ "$(tmux display -p '#{socket_path}')" = "$AGENT_UMR_TMUX_SOCKET" ] || { echo "the private server isn't at $AGENT_UMR_TMUX_SOCKET" >&2; exit 1; }
+}
+
+# umr [VAR=value...] [args...] — the tool in the sandbox, outside tmux, a decoy for a bare tmux
+# (its default socket in the sandbox too); its output in $T/out
+umr() {
+    local vars=()
+    while [ $# -gt 0 ] && [[ "$1" == *=* ]]; do vars+=("$1"); shift; done
+    env -u TMUX HOME="$T/home" UMR_T="$T" AGENT_UMR_PROC="$T/proc" AGENT_SITE_LIB=/nonexistent \
+        AGENT_UMR_ANSWER_WAIT=6 TMUX_TMPDIR="$T/tmuxtmp" PATH="$T/decoy:$T/fake:$PATH" ${vars[@]+"${vars[@]}"} \
+        agent-user-manager-restart "$@" < /dev/null > "$T/out" 2>&1
+}
+# umr_job [VAR=value...] [args...] — the same as a terminal's job: a process group of its own,
+# in the background; its pid (the group's id) in UMR_JOB
+umr_job() {
+    local vars=()
+    while [ $# -gt 0 ] && [[ "$1" == *=* ]]; do vars+=("$1"); shift; done
+    setsid env -u TMUX HOME="$T/home" UMR_T="$T" AGENT_UMR_PROC="$T/proc" AGENT_SITE_LIB=/nonexistent \
+        AGENT_UMR_ANSWER_WAIT=6 TMUX_TMPDIR="$T/tmuxtmp" PATH="$T/decoy:$T/fake:$PATH" ${vars[@]+"${vars[@]}"} \
+        agent-user-manager-restart "$@" < /dev/null > "$T/out" 2>&1 &
+    UMR_JOB=$!
+}
+
+said() { grep -qE -- "$1" "$T/out"; }
+called() { grep -qE -- "$1" "$T/calls.log"; }
+times_called() { grep -cE -- "$1" "$T/calls.log" || true; }
+wants_link() { readlink "$T/home/.config/systemd/user/default.target.wants/tmux.service"; }
+last_of() { readlink "$T/home/$1/last" || true; }
+the_run() { ls -d "$T/home/.cache/agent-sessions/user-manager-restart/"*/ | tail -1; }
+agent_in() { [ "$(ps --ppid "$(tmux display -p -t "$1" '#{pane_pid}')" -o comm= | head -1)" = claude ]; }
+
+scenario_it_should_refuse_to_run_under_the_user_manager() {
+    echo "Scenario: a shell under user@<uid>.service (a pane, an agent's Bash) is refused: the restart ends it"
+    fresh
+    local uid rc=0
+    uid=$(id -u)
+    # given this shell runs under the user manager
+    echo "0::/user.slice/user-$uid.slice/user@$uid.service/app.slice/tmux-spawn-1.scope" > "$T/proc/self/cgroup"
+
+    # when it runs
+    umr --yes || rc=$?
+
+    # then it stops at once, says why and how to get a login shell, and changes nothing
+    check "exit 1" '[ $rc = 1 ]'
+    check "the where step fails, naming user@<uid>.service" 'said "^0 where +FAIL .*user@$uid.service"'
+    check "it says how to get a login shell outside tmux" 'said "ssh -t "'
+    check "no save, no sudo, no systemctl restart" '! called "^save|^sudo systemctl|restart"'
+    check "the wants-link stays" '[ -n "$(wants_link)" ]'
+}
+
+scenario_it_should_refuse_to_run_as_root() {
+    echo "Scenario: run with sudo (uid 0): refused first, it runs sudo itself"
+    fresh
+    local rc=0
+    # given this shell is root's (an id that says uid 0)
+    mkdir -p "$T/root"
+    printf '#!/bin/sh\n[ "$1" = -u ] && echo 0 && exit 0\nexec /usr/bin/id "$@"\n' > "$T/root/id"
+    chmod +x "$T/root/id"
+
+    # when it runs
+    umr PATH="$T/root:$T/decoy:$T/fake:$PATH" --yes || rc=$?
+
+    # then the first check stops it, saying to run it as yourself
+    check "exit 1" '[ $rc = 1 ]'
+    check "the first line: the user check fails" '[ "$(head -1 "$T/out" | grep -cE "^0 user +FAIL .*not with sudo")" = 1 ]'
+    check "no other check, no save, no sudo" '! said "^0 (where|tools|tmux)" && ! called "^save|^sudo"'
+}
+
+scenario_it_should_refuse_to_run_inside_tmux() {
+    echo "Scenario: \$TMUX set (a pane of any server) is refused"
+    fresh
+    local rc=0
+
+    # when it runs with $TMUX set
+    umr TMUX=/tmp/elsewhere,1,0 --yes || rc=$?
+
+    # then it stops before any step
+    check "exit 1" '[ $rc = 1 ]'
+    check "the where step fails: inside tmux" 'said "^0 where +FAIL .*inside tmux"'
+    check "no save, no sudo" '! called "^save|^sudo systemctl"'
+}
+
+scenario_it_should_print_every_step_and_run_none_on_a_dry_run() {
+    echo "Scenario: --dry-run checks the host, then prints each step's command and runs none"
+    fresh
+    local rc=0 uid
+    uid=$(id -u)
+
+    # when it runs with --dry-run
+    umr --dry-run || rc=$?
+
+    # then each step says what it would run, and nothing ran
+    check "exit 0" '[ $rc = 0 ]'
+    check "the checks pass: where, tmux, version, manager" 'said "^0 where +ok" && said "^0 tmux +ok" && said "^0 version +ok" && said "^0 manager +info"'
+    check "1: resurrect's save" 'said "^1 snapshot +would .*resurrect/save.sh quiet"'
+    check "2: the question" 'said "^2 confirm +would"'
+    check "3: the link aside, the halt file" 'said "^3 aside +would .*tmux_no_auto_restore.*tmux.service.wants"'
+    check "4: sudo systemctl restart user@<uid>.service" 'said "^4 restart +would sudo -n systemctl restart user@$uid.service"'
+    check "5: both last" 'said "^5 last +would ln -sfn"'
+    check "6: the link back" 'said "^6 link back +would mv "'
+    check "7: tmux.service's start" 'said "^7 start +would systemctl --user start tmux.service"'
+    check "8: resurrect's restore" 'said "^8 windows +would .*resurrect/restore.sh"'
+    check "9: agent-thaw --from the snapshot" 'said "^9 thaw +would agent-thaw --from"'
+    check "10: the halt file removed" 'said "^10 after +would rm .*tmux_no_auto_restore"'
+    check "nothing ran: no save, sudo, start, restore, thaw, manager probe" '! called "^save|^sudo systemctl|tmux.service started|^restore|^agent-thaw|^systemd-run"'
+    check "the wants-link, the server: as they were" '[ -n "$(wants_link)" ] && agent_in main:0.0'
+    check "no run folder" '[ ! -d "$T/home/.cache/agent-sessions/user-manager-restart" ]'
+}
+
+scenario_it_should_restart_and_bring_back_every_window_and_agent() {
+    echo "Scenario: the whole run: snapshot, restart, windows and agents back, the unit as before"
+    fresh
+    local rc=0 run snap target
+    target=$(wants_link)
+
+    # when it runs (--yes: no question) from an ssh login, whose agent socket ends with it
+    umr SSH_AUTH_SOCK=/tmp/umr-test-agent.sock --yes || rc=$?
+    run=$(the_run)
+    snap=$(last_of .cache/agent-sessions/snapshots)
+
+    # then every step is done, in order, once
+    check "exit 0" '[ $rc = 0 ]'
+    check "steps 1 to 10 done" '( for s in "1 snapshot" "2 confirm" "3 aside" "4 restart" "5 last" "6 link back" "7 start" "8 windows" "9 thaw" "10 after"; do said "^$s +(done|ok)" || exit 1; done )'
+    check "it said which snapshot thaw would use, before the restart" '[ "$(grep -n "thaw will use: $snap" "$T/out" | cut -d: -f1)" -lt "$(grep -n "^4 restart" "$T/out" | cut -d: -f1)" ]'
+    check "one restart, through sudo" '[ "$(times_called "^sudo systemctl restart user@")" = 1 ]'
+    check "the new manager started no tmux (the link was aside)" '! called "tmux.service started by the new manager"'
+    check "tmux.service started once, continuum held (the halt file)" '[ "$(times_called "^tmux.service started")" = 1 ] && ! called "continuum restored"'
+    check "the save and the restore ran inside the server (as continuum's)" 'called "^save .*\(inside the server\)$" && called "^restore .*\(inside the server\)$"'
+    check "one restore, its hook held (no thaw from it)" '[ "$(times_called "^restore")" = 1 ] && [ ! -s "$T/hook.log" ]'
+    check "the hook back as it was" '[ "$(tmux show -gqv @resurrect-hook-post-restore-all)" = "echo hook ran >> $T/hook.log" ]'
+    check "agent-thaw --from the pinned snapshot" 'called "^agent-thaw --from $snap$"'
+    check "every window back (main:0 dash, main:1 notes, side:0 logs)" '[ "$(tmux list-windows -a -F "#S:#I #W" | sort | paste -sd,)" = "main:0 dash,main:1 notes,side:0 logs" ]'
+    check "every pane back (4)" '[ "$(tmux list-panes -a | wc -l)" = 4 ]'
+    check "the sessions don't carry the login's ssh agent (restored inside the server)" '! tmux show-environment -t main SSH_AUTH_SOCK | grep -q umr-test-agent'
+    check "both agents running in their places" 'agent_in main:0.0 && agent_in main:1.0'
+    check "the card and the orchestrator mark back" '[ "$(tmux show -pqv -t main:0.0 @todo)" = "$T/card-dash.md" ] && [ "$(tmux show -pqv -t main:1.0 @notify_orchestrator)" = 1 ]'
+    check "the server in tmux.service" 'grep -qs "tmux.service$" "$T/proc/$(tmux display -p "#{pid}")/cgroup"'
+    check "the wants-link back, same target" '[ "$(wants_link)" = "$target" ]'
+    check "the halt file gone" '[ ! -e "$T/home/tmux_no_auto_restore" ]'
+    check "the pinned pair in the run folder" '[ -f "$run/$snap" ] && [ -f "$run/$(last_of .local/share/tmux/resurrect)" ]'
+    check "the run's log holds the steps" 'grep -q "^10 after" "$run/run.log"'
+    check "the state says step 10" 'grep -qx "STEP_DONE=10" "$run/state"'
+}
+
+scenario_it_should_put_both_last_links_back_after_the_restart_s_own_save() {
+    echo "Scenario: tmux.service's stop saves while the agents die; both last go back to the pinned pair"
+    fresh
+    local rc=0 run
+    # given the stop's save runs (the agents killed first: a save with no agent)
+
+    # when it runs
+    umr UMR_FAKE_STOP_SAVE=1 --yes || rc=$?
+    run=$(the_run)
+
+    # then the restore and the thaw used the pinned pair, not the stop's
+    check "exit 0" '[ $rc = 0 ]'
+    check "the stop saved (2 saves in all)" '[ "$(times_called "^save")" = 2 ]'
+    check "step 5 says it moved them back" 'said "^5 last +done .*was"'
+    check "resurrect's last: the pinned save" '[ -f "$run/$(last_of .local/share/tmux/resurrect)" ]'
+    check "the snapshots' last: the pinned snapshot (2 sessions)" '[ -f "$run/$(last_of .cache/agent-sessions/snapshots)" ] && [ "$(jq ".sessions | length" "$T/home/.cache/agent-sessions/snapshots/last")" = 2 ]'
+    check "both agents back" 'agent_in main:0.0 && agent_in main:1.0'
+}
+
+scenario_it_should_stop_at_a_failed_restart_and_run_nothing_after() {
+    echo "Scenario: the restart fails: the run stops there, says how to go on, runs no later step"
+    fresh
+    local rc=0 run
+
+    # when the restart fails
+    umr UMR_FAKE_RESTART=fail --yes || rc=$?
+    run=$(the_run)
+
+    # then nothing after step 4 ran
+    check "exit 1" '[ $rc = 1 ]'
+    check "step 4 fails" 'said "^4 restart +FAIL"'
+    check "no step after it" '! said "^(5 last|6 link back|7 start|8 windows|9 thaw|10 after) "'
+    check "it says how to go on: --continue" 'said "agent-user-manager-restart --continue"'
+    check "no start, no restore, no thaw" '! called "tmux.service started|^restore|^agent-thaw"'
+    check "the link waits in the run folder" '[ -L "$run/tmux.service.wants" ] && [ -z "$(wants_link)" ]'
+    check "the state says step 3" 'grep -qx "STEP_DONE=3" "$run/state"'
+}
+
+scenario_it_should_stop_before_the_restart_when_the_snapshot_is_missing() {
+    echo "Scenario: agent-freeze made no snapshot: the run stops at step 1, before any change"
+    fresh
+    local rc=0
+
+    # when the save's hook makes no snapshot
+    touch "$T/sys/no-freeze"
+    umr --yes || rc=$?
+
+    # then step 1 fails and nothing else happens
+    check "exit 1" '[ $rc = 1 ]'
+    check "step 1 fails: no new snapshot" 'said "^1 snapshot +FAIL .*snapshot"'
+    check "it says to run it again, not --continue (no state yet)" 'said "nothing changed.*run it again" && ! said "\-\-continue"'
+    check "no sudo, no restart" '! called "^sudo systemctl|restart"'
+    check "the wants-link stays, no halt file" '[ -n "$(wants_link)" ] && [ ! -e "$T/home/tmux_no_auto_restore" ]'
+    check "the agents still run" 'agent_in main:0.0 && agent_in main:1.0'
+}
+
+scenario_it_should_go_on_from_the_failed_step_with_continue() {
+    echo "Scenario: thaw fails; once fixed, --continue goes on from step 9, no second restart"
+    fresh
+    local rc=0 rc2=0
+
+    # given a run that stopped at its thaw
+    umr UMR_FAKE_THAW=fail --yes || rc=$?
+    check "the first run: exit 1 at step 9" '[ $rc = 1 ] && said "^9 thaw +FAIL .*1/2"'
+    check "the hook was put back before the stop" '[ "$(tmux show -gqv @resurrect-hook-post-restore-all)" = "echo hook ran >> $T/hook.log" ]'
+
+    # when it goes on
+    umr --continue || rc2=$?
+
+    # then only steps 9 and 10 run
+    check "exit 0" '[ $rc2 = 0 ]'
+    check "it says where it goes on from" 'said "from step 9"'
+    check "steps 9 and 10 done, none before" 'said "^9 thaw +done" && said "^10 after +done" && ! said "^[1-8] [a-z]+ +(done|ok|would)"'
+    check "one restart, one restore in all" '[ "$(times_called "^sudo systemctl restart")" = 1 ] && [ "$(times_called "^restore")" = 1 ]'
+    check "both agents running" 'agent_in main:0.0 && agent_in main:1.0'
+    check "the halt file gone" '[ ! -e "$T/home/tmux_no_auto_restore" ]'
+}
+
+scenario_it_should_refuse_a_start_that_would_switch_tmux() {
+    echo "Scenario: tmux.service would start another tmux (an armed ~/opt/tmux.next, another binary): refused"
+    fresh
+    local rc=0 rc2=0
+    printf '#!/bin/sh\necho "tmux 9.9"\n' > "$T/fake/tmux-other"
+    chmod +x "$T/fake/tmux-other"
+
+    # given an armed switch, when it runs
+    mkdir -p "$T/home/opt"
+    ln -s /nowhere "$T/home/opt/tmux.next"
+    umr --yes || rc=$?
+    # then it refuses
+    check "tmux.next: exit 1" '[ $rc = 1 ]'
+    check "the version check fails, naming tmux.next" 'said "^0 version +FAIL .*tmux.next"'
+    check "no save, no sudo" '! called "^save|^sudo systemctl"'
+
+    # given the unit starts another binary, when it runs
+    rm "$T/home/opt/tmux.next"
+    sed -i "s|^ExecStart=.*|ExecStart=$T/fake/tmux-other new-session -d|" "$T/home/.config/systemd/user/tmux.service"
+    umr --yes || rc2=$?
+    # then it refuses
+    check "another binary: exit 1" '[ $rc2 = 1 ]'
+    check "the version check fails, naming tmux 9.9" 'said "^0 version +FAIL .*tmux 9.9"'
+}
+
+scenario_it_should_stop_when_another_server_started_after_the_restart() {
+    echo "Scenario: a terminal reconnects after the restart and starts a server: step 7 stops"
+    fresh
+    local rc=0
+
+    # when a server starts between the restart and step 7
+    umr UMR_FAKE_RECONNECT=1 --yes || rc=$?
+
+    # then step 7 stops: no restore into it, no thaw
+    check "exit 1" '[ $rc = 1 ]'
+    check "step 7 fails: a server already runs" 'said "^7 start +FAIL .*already runs"'
+    check "no tmux.service start, no restore, no thaw" '! called "tmux.service started|^restore|^agent-thaw"'
+    check "the wants-link is back (step 6)" '[ -n "$(wants_link)" ]'
+}
+
+scenario_it_should_name_only_the_agents_outside_the_panes() {
+    echo "Scenario: the checks name the agents that die for good (outside every pane), not a pane agent's own children, not zombies"
+    fresh
+    local uid outside nested zombie
+    uid=$(id -u)
+    # given a pane whose agent runs an agent child (claude's launcher and its session), an agent
+    # outside every pane and a zombie named claude (a wedged manager reaps none), all under user@
+    mkdir -p "$T/nest"
+    printf '#!/bin/bash\n"%s" 1000\n' "$T/fake/claude" > "$T/nest/claude"
+    chmod +x "$T/nest/claude"
+    tmux new-window -d -t main:2 -n nest "bash -c '$T/nest/claude; exec sh'"
+    wait_for 'pgrep -P "$(pgrep -f "^/bin/bash $T/nest/claude")" -x claude > /dev/null'
+    nested=$(pgrep -P "$(pgrep -f "^/bin/bash $T/nest/claude")" -x claude)
+    "$T/fake/claude" 1000 > /dev/null 2>&1 &
+    outside=$!
+    echo "$outside" >> "$T/sys/pids"
+    ( "$T/fake/claude" 0 & exec sleep 600 ) > /dev/null 2>&1 &
+    echo "$!" >> "$T/sys/pids"
+    wait_for '[ "$(ps --ppid "$!" -o stat= | head -c1)" = Z ]'
+    zombie=$(ps --ppid "$!" -o pid= | tr -d ' ')
+    for pid in "$outside" "$nested" "$zombie"; do
+        mkdir -p "$T/proc/$pid"
+        echo "0::/user.slice/user-$uid.slice/user@$uid.service/agents_sandbox.slice/run-1.scope" > "$T/proc/$pid/cgroup"
+    done
+
+    # when it runs its checks
+    umr --dry-run
+
+    # then only the outside agent is named
+    check "the outside agent is named" 'said "^0 others +info .* $outside \(claude\)"'
+    check "the nested agent isn't" '! said "^0 others .* $nested \("'
+    check "the zombie isn't" '! said "^0 others .* $zombie \("'
+}
+
+scenario_it_should_go_on_through_a_dropped_terminal() {
+    echo "Scenario: the terminal hangs up (SIGHUP to the run's process group) during the restart, then the thaw: the run goes on to the end"
+    fresh
+    local run
+
+    # given a run whose restart and thaw take 3 s each, in a process group of its own as a
+    # terminal's job
+    umr_job UMR_FAKE_RESTART_SECS=3 UMR_FAKE_THAW_SECS=3 --yes
+
+    # when the terminal hangs up during each
+    wait_for 'called "^restart waits"' 50 0.1 || true
+    kill -HUP -- "-$UMR_JOB" 2>/dev/null || true
+    wait_for 'called "^agent-thaw waits"' 100 0.1 || true
+    kill -HUP -- "-$UMR_JOB" 2>/dev/null || true
+
+    # then the run ends all the same, every step done
+    wait_for 'grep -qx "STEP_DONE=10" "$(the_run)state"' 100 0.2 || true
+    run=$(the_run)
+    check "the state says step 10" 'grep -qx "STEP_DONE=10" "$run/state"'
+    check "the restart done, then steps 5 to 10" 'grep -q "^4 restart *done" "$run/run.log" && grep -q "^10 after *done" "$run/run.log"'
+    check "both agents running" 'agent_in main:0.0 && agent_in main:1.0'
+    check "the wants-link back, the halt file gone" '[ -n "$(wants_link)" ] && [ ! -e "$T/home/tmux_no_auto_restore" ]'
+}
+
+scenario_it_should_not_go_on_without_a_yes() {
+    echo "Scenario: no --yes and no terminal to ask on: the run stops at step 2, nothing changed"
+    fresh
+    local rc=0
+
+    # when it runs with no terminal and no --yes
+    umr || rc=$?
+
+    # then it stops at the question
+    check "exit 1" '[ $rc = 1 ]'
+    check "step 1 done, step 2 fails" 'said "^1 snapshot +done" && said "^2 confirm +FAIL"'
+    check "no sudo, the link in place, no halt file" '! called "^sudo systemctl" && [ -n "$(wants_link)" ] && [ ! -e "$T/home/tmux_no_auto_restore" ]'
+}
+
+run_suite "agent-user-manager-restart tests" "$@"

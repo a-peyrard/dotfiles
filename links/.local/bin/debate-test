@@ -1,0 +1,471 @@
+#!/usr/bin/env bash
+# debate-test — scenario tests for the debate helpers (debate-verdicts)
+# Covers: debate-round debate-verdicts swarm-nudge swarm-respond
+#
+# Usage: debate-test              Run all scenarios
+#        debate-test <name>       Run a specific scenario
+#        debate-test --list       List available scenarios
+#
+# Each scenario is a function named scenario_<name>. Debates live under the suite's swarm root
+# ($SWARM_ROOT/debate-test-<pid>-<n>/, agent-test-lib's) and are removed afterwards. Reviewers are
+# fake agents on a private tmux server (`tmux -L`, via a PATH shim), never yours.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+export PATH="$BIN_DIR:$PATH"
+private_tmux debate-test
+DV="$BIN_DIR/debate-verdicts"
+DR="$BIN_DIR/debate-round"
+
+# new_debate — fresh debate id + dir in $DID / $D.
+N=0
+DID="" D=""
+new_debate() {
+    N=$((N + 1))
+    DID="debate-test-$$-$N"
+    D="$SWARM_ROOT/$DID"
+    rm -rf "$D"; mkdir -p "$D"
+}
+
+suite_teardown() { rm -rf "$SWARM_ROOT"/debate-test-$$-*; }
+
+# reviewer <persona> <mode> [COLOR] — a fake reviewer pane registered in the
+# debate's panes.txt; logs what it receives to $D/in-<persona>. Modes:
+#   answer      writes "VERDICT: COLOR" to the path on the swarm-respond line
+#   nudge-only  ignores the round prompt, answers the swarm-nudge reminder
+#   silent      never answers
+reviewer() {
+    local persona="$1" mode="$2" color="${3:-YELLOW}" pane
+    cat > "$D/reviewer-$persona.sh" <<EOF
+#!/bin/bash
+while IFS= read -r line; do
+    echo "\$line" >> "$D/in-$persona"
+    [[ "\$line" == *swarm-respond* ]] || continue
+    [[ "\$line" =~ ([^\ ]*/round-[^\ ]*\.md) ]] || continue
+    case "$mode" in
+        answer) ;;
+        nudge-only) [[ "\$line" == *Reminder:* ]] || continue ;;
+        *) continue ;;
+    esac
+    printf 'My review.\nVERDICT: %s\n' "$color" > "\${BASH_REMATCH[1]}"
+done
+EOF
+    chmod +x "$D/reviewer-$persona.sh"
+    tmux has-session -t t 2>/dev/null || tmux new-session -d -s t -x 150 -y 40
+    pane=$(tmux new-window -d -t t: -P -F '#{pane_id}' "$D/reviewer-$persona.sh")
+    record_worker "$D/panes.txt" "$DID" "$persona" local "$pane"
+}
+
+# far_reviewer <persona> <COLOR> — a reviewer on a second host, "far" (agent-test-lib's
+# fake_remote, started once), as swarm-spawn --server makes one: it answers in its own
+# folder of the swarm ($FAR_ROOT/swarm/$DID: far's swarm root), under the round file's name,
+# and hands the file to swarm-respond, round 1 at once (its prompt came with the spawn), a later
+# round when the prompt's swarm-respond line arrives. It logs what it receives to
+# $FAR_ROOT/swarm/$DID/in-<persona>.
+far_reviewer() {
+    local persona="$1" color="$2" pane script fd
+    [ -n "$FAR_ROOT" ] || fake_remote far
+    fd="$FAR_ROOT/swarm/$DID"
+    mkdir -p "$fd"
+    script="$FAR_ROOT/reviewer-$DID-$persona.sh"
+    cat > "$script" <<EOF
+#!/bin/bash
+answer() { printf 'Far review.\nVERDICT: %s\n' "$color" > "\$1" && swarm-respond --id $DID --name $persona "\$1"; }
+answer $fd/round-1-$persona.md
+while IFS= read -r line; do
+    echo "\$line" >> "$fd/in-$persona"
+    [[ "\$line" == *swarm-respond* ]] || continue
+    [[ "\$line" =~ /(round-[^\ /]*\.md) ]] && answer "$fd/\${BASH_REMATCH[1]}"
+done
+EOF
+    chmod +x "$script"
+    pane=$("$FAR_TMUX" new-window -d -t main: -P -F '#{pane_id}' "$script")
+    echo "${persona}:local:${pane}" >> "$FAR_ROOT/swarm/$DID/panes.txt"
+    record_worker "$D/panes.txt" "$DID" "$persona" far "$pane" "$FAR_TMUX"
+}
+
+# round_prompt <n> <persona> <text> — the orchestrator's per-reviewer prompt.
+round_prompt() { printf '%s\n' "$3" > "$D/prompt-round-$1-$2.txt"; }
+
+# review <round> <persona> <COLOR> — a reviewer's round file ending in a verdict.
+review() { printf 'Some critique.\n\nVERDICT: %s\n' "$3" > "$D/round-$1-$2.md"; }
+
+# ============================================================================
+# Scenarios
+# ============================================================================
+
+scenario_verdicts_bare_round() {
+    echo "Scenario: debate-verdicts <id> 1 prints one verdict per reviewer"
+
+    # given
+    new_debate
+    review 1 grumpy RED
+    review 1 ai-justin GREEN
+
+    # when
+    local out rc=0
+    out=$("$DV" "$DID" 1 2>&1) || rc=$?
+
+    # then
+    check "exits 0" '[ $rc -eq 0 ]'
+    check "grumpy RED" 'echo "$out" | grep -qx "grumpy RED"'
+    check "ai-justin GREEN" 'echo "$out" | grep -qx "ai-justin GREEN"'
+}
+
+scenario_verdicts_round_prefix() {
+    echo "Scenario: debate-verdicts <id> round-1 is the same as <id> 1"
+
+    # given
+    new_debate
+    review 1 grumpy YELLOW
+    review 2 grumpy GREEN
+
+    # when
+    local out rc=0
+    out=$("$DV" "$DID" round-1 2>&1) || rc=$?
+
+    # then
+    check "exits 0" '[ $rc -eq 0 ]'
+    check "grumpy YELLOW (round 1, not 2)" '[ "$out" = "grumpy YELLOW" ]'
+}
+
+scenario_verdicts_no_round_files_fails() {
+    echo "Scenario: no round files for that round → non-zero exit and a message"
+
+    # given
+    new_debate
+    review 1 grumpy RED
+
+    # when
+    local out rc=0
+    out=$("$DV" "$DID" 2 2>&1) || rc=$?
+
+    # then
+    check "exits non-zero" '[ $rc -ne 0 ]'
+    check "says no round-2 files" 'echo "$out" | grep -q "round-2"'
+}
+
+scenario_verdicts_unknown_debate_fails() {
+    echo "Scenario: an unknown debate id fails loudly, even with explicit personas"
+
+    # given
+    new_debate
+    rm -rf "$D"
+
+    # when
+    local out rc=0
+    out=$("$DV" "$DID" 1 grumpy 2>&1) || rc=$?
+
+    # then
+    check "exits non-zero" '[ $rc -ne 0 ]'
+    check "names the missing dir" 'echo "$out" | grep -q "$D"'
+}
+
+scenario_verdicts_bad_round_fails() {
+    echo "Scenario: a round that is neither N nor round-N is a usage error"
+
+    # given
+    new_debate
+    review 1 grumpy RED
+
+    # when
+    local out rc=0
+    out=$("$DV" "$DID" first 2>&1) || rc=$?
+
+    # then
+    check "exits non-zero" '[ $rc -ne 0 ]'
+    check "prints usage" 'echo "$out" | grep -q "Usage"'
+}
+
+scenario_verdicts_missing_args_fails() {
+    echo "Scenario: no arguments is a usage error, not an unbound-variable crash"
+
+    # when
+    local out rc=0
+    out=$("$DV" 2>&1) || rc=$?
+
+    # then
+    check "exits non-zero" '[ $rc -ne 0 ]'
+    check "prints usage" 'echo "$out" | grep -q "Usage"'
+}
+
+scenario_verdicts_explicit_personas_timeout() {
+    echo "Scenario: explicit personas without a file report TIMEOUT (exit 0)"
+
+    # given
+    new_debate
+    review 2 grumpy ORANGE
+
+    # when
+    local out rc=0
+    out=$("$DV" "$DID" 2 grumpy verifier 2>&1) || rc=$?
+
+    # then
+    check "exits 0" '[ $rc -eq 0 ]'
+    check "grumpy ORANGE" 'echo "$out" | grep -qx "grumpy ORANGE"'
+    check "verifier TIMEOUT" 'echo "$out" | grep -qx "verifier TIMEOUT"'
+}
+
+scenario_verdicts_no_verdict_line() {
+    echo "Scenario: a round file without a VERDICT line reports NONE"
+
+    # given
+    new_debate
+    echo "I ran out of time." > "$D/round-1-grumpy.md"
+
+    # when
+    local out
+    out=$("$DV" "$DID" 1 2>&1) || true
+
+    # then
+    check "grumpy NONE" '[ "$out" = "grumpy NONE" ]'
+}
+
+scenario_round_sends_to_non_green_and_tallies() {
+    echo "Scenario: debate-round sends round N to the reviewers not GREEN in N-1 and prints the table"
+
+    # given: grumpy was YELLOW in round 1, ai-justin GREEN
+    new_debate
+    review 1 grumpy YELLOW
+    review 1 ai-justin GREEN
+    reviewer grumpy answer ORANGE
+    reviewer ai-justin answer RED
+    round_prompt 2 grumpy "Round 2 for grumpy: did v2 fix your concerns?"
+    round_prompt 2 ai-justin "Round 2 for justin"
+
+    # when
+    local out rc=0
+    out=$("$DR" "$DID" 2 --timeout 20 2>&1) || rc=$?
+
+    # then
+    check "exits 0" '[ $rc -eq 0 ]'
+    check "grumpy got its round-2 prompt" 'grep -q "did v2 fix your concerns" "$D/in-grumpy"'
+    check "ai-justin (GREEN) was skipped" '[ ! -s "$D/in-ai-justin" ]'
+    check "table row: grumpy ORANGE" 'echo "$out" | grep -qx "grumpy ORANGE"'
+    check "no row for the skipped reviewer" '! echo "$out" | grep -q "^ai-justin "'
+}
+
+scenario_round_appends_the_footer() {
+    echo "Scenario: debate-round appends the verdict + save-path + swarm-respond footer"
+
+    # given
+    new_debate
+    review 1 grumpy RED
+    reviewer grumpy answer GREEN
+    round_prompt 2 grumpy "Round 2 body"
+
+    # when
+    local out
+    out=$("$DR" "$DID" 2 --timeout 20 2>&1) || true
+
+    # then
+    check "asks for a VERDICT line" 'grep -q "VERDICT:" "$D/in-grumpy"'
+    check "names the round file" 'grep -qx "$D/round-2-grumpy.md" "$D/in-grumpy"'
+    check "gives the full swarm-respond command" \
+        'grep -q "swarm-respond --id $DID --name grumpy $D/round-2-grumpy.md" "$D/in-grumpy"'
+    check "the footer alone was enough (no nudge)" '! echo "$out" | grep -q Nudging && echo "$out" | grep -qx "grumpy GREEN"'
+}
+
+scenario_round_names_the_round_file_from_the_home() {
+    echo "Scenario: under the home, the round prompt names the round file as ~/...: a reviewer on the laptop has another home (/Users/<user>), where the master's absolute path doesn't exist"
+
+    # given: the debate's folder under the home
+    new_debate
+    review 1 grumpy RED
+    reviewer grumpy silent
+    round_prompt 2 grumpy "Round 2 body"
+
+    # when
+    HOME="$TEST_SWARM_HOME" "$DR" "$DID" 2 --timeout 2 --grace 1 >/dev/null 2>&1 || true
+
+    # then
+    check "names ~/root/<id>/round-2-grumpy.md (got: $(grep round-2 "$D/in-grumpy" 2>/dev/null | head -2 | tr "\n" ";"))" \
+        'grep -qxF "~/root/$DID/round-2-grumpy.md" "$D/in-grumpy"'
+    check "in the swarm-respond command too" 'grep -qF "swarm-respond --id $DID --name grumpy ~/root/$DID/round-2-grumpy.md" "$D/in-grumpy"'
+}
+
+scenario_round_shared_template() {
+    echo "Scenario: without a per-reviewer prompt, prompt-round-N.txt is used with {persona} filled in"
+
+    # given
+    new_debate
+    review 1 grumpy RED
+    reviewer grumpy answer YELLOW
+    printf 'Hello {persona}, round 2.\n' > "$D/prompt-round-2.txt"
+
+    # when
+    local out
+    out=$("$DR" "$DID" 2 --timeout 20 2>&1) || true
+
+    # then
+    check "template sent with the persona filled in" 'grep -q "Hello grumpy, round 2." "$D/in-grumpy"'
+    check "table row" 'echo "$out" | grep -qx "grumpy YELLOW"'
+}
+
+scenario_round_nudges_after_timeout() {
+    echo "Scenario: a reviewer silent at the timeout gets one swarm-nudge, then a grace period"
+
+    # given: a reviewer that only answers the nudge's reminder
+    new_debate
+    review 1 grumpy RED
+    reviewer grumpy nudge-only GREEN
+    round_prompt 2 grumpy "Round 2 body"
+
+    # when
+    local out rc=0
+    out=$("$DR" "$DID" 2 --timeout 3 --grace 20 2>&1) || rc=$?
+
+    # then
+    check "exits 0" '[ $rc -eq 0 ]'
+    check "says it nudged grumpy" 'echo "$out" | grep -qi "nudg.*grumpy"'
+    check "table row: grumpy GREEN" 'echo "$out" | grep -qx "grumpy GREEN"'
+}
+
+scenario_round_reports_timeout_and_dead() {
+    echo "Scenario: a silent reviewer is TIMEOUT and a dead one DEAD with its reason; exit 2"
+
+    # given
+    new_debate
+    review 1 grumpy RED
+    review 1 verifier RED
+    reviewer grumpy silent
+    round_prompt 2 grumpy "Round 2 body"
+    round_prompt 2 verifier "Round 2 body"
+    echo "verifier:local:%99999" >> "$D/panes.txt"
+    echo "Worker verifier exited with code 1 before responding." > "$D/error-verifier.md"
+
+    # when
+    local out rc=0
+    out=$("$DR" "$DID" 2 --timeout 2 --grace 2 2>&1) || rc=$?
+
+    # then
+    check "exits 2" '[ $rc -eq 2 ]'
+    check "table row: grumpy TIMEOUT" 'echo "$out" | grep -qx "grumpy TIMEOUT"'
+    check "table row: verifier DEAD" 'echo "$out" | grep -qx "verifier DEAD"'
+    check "shows the death reason" 'echo "$out" | grep -q "exited with code 1"'
+}
+
+scenario_round_one_waits_only() {
+    echo "Scenario: round 1 sends nothing (the prompt went out at spawn): it waits and tallies"
+
+    # given: both reviewers already answered round 1
+    new_debate
+    reviewer grumpy silent
+    reviewer ai-justin silent
+    review 1 grumpy YELLOW
+    review 1 ai-justin GREEN
+
+    # when
+    local out rc=0
+    out=$("$DR" "$DID" 1 --timeout 5 2>&1) || rc=$?
+
+    # then
+    check "exits 0" '[ $rc -eq 0 ]'
+    check "nothing sent" '[ ! -s "$D/in-grumpy" ] && [ ! -s "$D/in-ai-justin" ]'
+    check "both rows" 'echo "$out" | grep -qx "grumpy YELLOW" && echo "$out" | grep -qx "ai-justin GREEN"'
+}
+
+scenario_round_checks_a_reviewer_named_by_this_host_s_alias_here() {
+    echo "Scenario: a reviewer panes.txt names by this host's alias is a local one: debate-round checks it in this host's tmux, sends it round 2 and tallies its answer here, no tmux-remote call taking the alias for another host's (12-15: the swarm tools read panes.txt through swarm_panes)"
+
+    # given: this host is this-host (tmux-remote's servers); a reviewer YELLOW in round 1, its
+    # line naming this host; every tmux-remote call logged, the real one run
+    new_debate
+    review 1 grumpy YELLOW
+    reviewer grumpy answer ORANGE
+    round_prompt 2 grumpy "Round 2 for grumpy"
+    sed -i 's/^grumpy:local:/grumpy:this-host:/' "$D/panes.txt"
+    local fake
+    fake=$(mktemp -d)
+    printf '#!/bin/bash\necho "$*" >> %q\nexec %q "$@"\n' "$fake/tr.log" "$BIN_DIR/tmux-remote" > "$fake/tmux-remote"
+    chmod +x "$fake/tmux-remote"
+
+    # when
+    local out rc=0
+    out=$(TMUX_REMOTE_SERVERS="this-host:$(hostname -f)" PATH="$fake:$PATH" "$DR" "$DID" 2 --timeout 20 2>&1) || rc=$?
+
+    # then
+    check "precondition: its line names this host (got: $(cat "$D/panes.txt"))" 'grep -q "^grumpy:this-host:%" "$D/panes.txt"'
+    check "exits 0 (got $rc: $(tr '\n' ';' <<< "$out"))" '[ $rc -eq 0 ]'
+    check "its round-2 answer's row" 'echo "$out" | grep -qx "grumpy ORANGE"'
+    check "no call taking this-host for another host's (got: $(grep -v "^resolve-pane " "$fake/tr.log" 2>/dev/null | grep -w this-host | head -2 | tr '\n' ';'))" \
+        '! grep -v "^resolve-pane " "$fake/tr.log" 2>/dev/null | grep -qw this-host'
+    rm -rf "$fake"
+}
+
+scenario_round_missing_prompt_fails() {
+    echo "Scenario: no prompt file for a targeted reviewer is a usage error, before sending anything"
+
+    # given
+    new_debate
+    review 1 grumpy RED
+    review 1 verifier RED
+    reviewer grumpy answer GREEN
+    reviewer verifier answer GREEN
+    round_prompt 2 grumpy "Round 2 body"
+
+    # when
+    local out rc=0
+    out=$("$DR" "$DID" 2 --timeout 5 2>&1) || rc=$?
+
+    # then
+    check "exits 1" '[ $rc -eq 1 ]'
+    check "names the missing prompt" 'echo "$out" | grep -q "prompt-round-2-verifier.txt"'
+    check "nothing sent" '[ ! -s "$D/in-grumpy" ]'
+}
+
+scenario_round_brings_back_the_answers_of_reviewers_on_another_host() {
+    echo "Scenario: reviewers on another host (swarm-spawn --server) answer round 1 there: debate-round brings their round files here and tallies them, nobody nudged (finding 27)"
+
+    # given: two reviewers on far that answered round 1 there, one here
+    new_debate
+    far_reviewer grumpy ORANGE
+    far_reviewer ai-justin GREEN
+    reviewer verifier silent
+    review 1 verifier YELLOW
+    wait_for "[ -s $FAR_ROOT/swarm/$DID/response-grumpy.md ] && [ -s $FAR_ROOT/swarm/$DID/response-ai-justin.md ]" 50 0.1 || true
+    local there=no
+    [ -s "$FAR_ROOT/swarm/$DID/round-1-grumpy.md" ] && [ ! -e "$D/round-1-grumpy.md" ] && there=yes
+
+    # when
+    local out rc=0 t0 elapsed
+    t0=$EPOCHREALTIME
+    out=$(PATH="$FAR_ROOT/bin:$PATH" "$DR" "$DID" 1 --timeout 8 --grace 2 2>&1) || rc=$?
+    elapsed=$(awk -v a="$t0" -v b="$EPOCHREALTIME" 'BEGIN { printf "%.1f", b - a }')
+
+    # then
+    check "precondition: they answered there, not here" '[ $there = yes ]'
+    check "exits 0 (got $rc)" '[ $rc -eq 0 ]'
+    check "at the first look, no sleep per reviewer (${elapsed}s)" 'awk -v e="$elapsed" "BEGIN { exit !(e < 3) }"'
+    check "rows: grumpy ORANGE, ai-justin GREEN, verifier YELLOW (got: $(echo "$out" | tr "\n" ";"))" \
+        'echo "$out" | grep -qx "grumpy ORANGE" && echo "$out" | grep -qx "ai-justin GREEN" && echo "$out" | grep -qx "verifier YELLOW"'
+    check "nobody was nudged" '! echo "$out" | grep -q Nudging'
+    check "their round files are here" 'cmp -s "$FAR_ROOT/swarm/$DID/round-1-grumpy.md" "$D/round-1-grumpy.md"'
+}
+
+scenario_round_two_reaches_a_reviewer_on_another_host_and_comes_back() {
+    echo "Scenario: round 2 goes to a reviewer on another host, its answer comes back; the round-1 answer still there doesn't count (finding 27)"
+
+    # given: grumpy on far, YELLOW in round 1
+    new_debate
+    far_reviewer grumpy GREEN
+    review 1 grumpy YELLOW
+    round_prompt 2 grumpy "Round 2 for grumpy: the revised plan, inline"
+    wait_for "[ -s $FAR_ROOT/swarm/$DID/response-grumpy.md ]" 50 0.1 || true
+
+    # when
+    local out rc=0
+    out=$(PATH="$FAR_ROOT/bin:$PATH" "$DR" "$DID" 2 --timeout 15 --grace 2 2>&1) || rc=$?
+
+    # then
+    check "grumpy got its round-2 prompt there" 'grep -q "Round 2 for grumpy" "$FAR_ROOT/swarm/$DID/in-grumpy"'
+    check "exits 0 (got $rc)" '[ $rc -eq 0 ]'
+    check "row: grumpy GREEN (got: $(echo "$out" | tr "\n" ";"))" 'echo "$out" | grep -qx "grumpy GREEN"'
+    check "nobody was nudged" '! echo "$out" | grep -q Nudging'
+    check "its round-2 file is here" 'cmp -s "$FAR_ROOT/swarm/$DID/round-2-grumpy.md" "$D/round-2-grumpy.md"'
+}
+
+run_suite "debate tests" "$@"

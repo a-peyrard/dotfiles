@@ -1,0 +1,134 @@
+#!/usr/bin/env bash
+# swarm-trust [--runtime claude|codex] <dir> [<dir>...]
+# Pre-mark directories as trusted so workers spawned there do NOT stop at the agent's
+# folder-trust dialog. Run this right before swarm-spawn for fully unattended (lunch-proof)
+# swarm fleets.
+#
+# claude keys the acceptance per real cwd (a symlink resolved: none of its keys goes through a
+# link, ~/workstreams is recorded as /data/users/$USER/workstreams) at
+#   ~/.claude.json -> projects[<real cwd>].hasTrustDialogAccepted = true
+# (verified against already-accepted entries). Seeding it ahead of time makes the
+# dialog never appear.
+# codex keys it per real path (a symlink resolved; codex 0.166.0, checked live) at
+#   $CODEX_HOME/config.toml -> [projects."<real path>"] trust_level = "trusted"
+# what its "Trust and continue" writes; the codex launcher here, which rewrites config.toml at
+# each start, keeps it. codex's -c projects."<dir>".trust_level=… is no way around it: codex
+# ignores that key on the command line (any -c does skip the dialog, as a side effect of
+# the embedded mode it forces).
+set -euo pipefail
+
+usage() {
+    cat <<'USAGE'
+Usage: swarm-trust [--runtime claude|codex] <dir> [<dir>...]
+
+Mark each dir trusted, making it if missing, so workers spawned there skip the agent's
+folder-trust dialog. Backs the config up first (<config>.swarm-trust.bak).
+
+  --runtime claude   the default: ~/.claude.json (projects[<real path>].hasTrustDialogAccepted),
+                     for "Is this a project you trust?"
+  --runtime codex    $CODEX_HOME/config.toml, default ~/.codex ([projects."<real path>"]
+                     trust_level = "trusted", codex's own record), for "Trust this folder?";
+                     a dir already trusted is left as is, the file's mode kept
+
+Exit: 0 trusted, 1 no config (or a config.toml codex couldn't read), 2 usage (no dir, an
+unknown runtime, or an option: a dir whose name starts with - is written ./-name).
+USAGE
+}
+
+# Options first, before anything is touched: `--help` used to be trusted as a dir.
+runtime=claude
+dirs=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --runtime)
+            case "${2:-}" in
+                claude|codex) runtime="$2"; shift 2 ;;
+                *) echo "swarm-trust: --runtime takes claude or codex (got '${2:-}')" >&2; usage >&2; exit 2 ;;
+            esac ;;
+        -*) echo "swarm-trust: unknown option: $1" >&2; usage >&2; exit 2 ;;
+        *) dirs+=("$1"); shift ;;
+    esac
+done
+[ "${#dirs[@]}" -ge 1 ] || { usage >&2; exit 2; }
+
+if [ "$runtime" = claude ]; then
+    cfg="$HOME/.claude.json"
+else
+    cfg="${CODEX_HOME:-$HOME/.codex}/config.toml"
+fi
+[ -f "$cfg" ] || { echo "swarm-trust: $cfg not found" >&2; exit 1; }
+
+# Back up before mutating the live config.
+cp -p "$cfg" "$cfg.swarm-trust.bak"
+
+if [ "$runtime" = claude ]; then
+    python3 - "${dirs[@]}" <<'PY'
+import json, os, sys
+cfg = os.path.expanduser("~/.claude.json")
+with open(cfg) as f:
+    d = json.load(f)
+projs = d.setdefault("projects", {})
+for p in sys.argv[1:]:
+    os.makedirs(p, exist_ok=True)
+    ap = os.path.realpath(p)   # what claude looks up: its keys never go through a link
+    entry = projs.setdefault(ap, {})
+    entry["hasTrustDialogAccepted"] = True
+    print("trusted:", ap)
+tmp = cfg + ".tmp"
+with open(tmp, "w") as f:
+    json.dump(d, f, indent=2)
+os.replace(tmp, cfg)   # atomic swap, won't leave a half-written config
+PY
+    exit 0
+fi
+
+# codex: config.toml is edited as text (no TOML writer in the stdlib): a new project table is
+# appended; an existing one gets its trust_level set in place (a second table with the same
+# name would make the file unreadable). Each edit is read back with tomllib, and nothing is
+# written unless every dir reads trusted.
+python3 - "$cfg" "${dirs[@]}" <<'PY'
+import os, re, shutil, sys, tomllib
+
+cfg, dirs = sys.argv[1], sys.argv[2:]
+text = open(cfg).read()
+try:
+    projects = tomllib.loads(text).get("projects", {})
+except tomllib.TOMLDecodeError as e:
+    sys.exit(f"swarm-trust: {cfg} isn't TOML codex can read ({e}): nothing written")
+
+changed = False
+for d in dirs:
+    os.makedirs(d, exist_ok=True)
+    path = os.path.realpath(d)
+    if projects.get(path, {}).get("trust_level") == "trusted":
+        print("trusted:", path, "(already)")
+        continue
+
+    header = '[projects."' + path.replace("\\", "\\\\").replace('"', '\\"') + '"]'
+    lines = text.split("\n")
+    if path not in projects:
+        text = text.rstrip("\n") + f'\n\n{header}\ntrust_level = "trusted"\n'
+    elif header in lines:
+        start = lines.index(header) + 1
+        end = next((i for i in range(start, len(lines)) if lines[i].lstrip().startswith("[")), len(lines))
+        level = next((i for i in range(start, end) if re.match(r"\s*trust_level\s*=", lines[i])), None)
+        if level is None:
+            lines.insert(start, 'trust_level = "trusted"')
+        else:
+            lines[level] = 'trust_level = "trusted"'
+        text = "\n".join(lines)
+
+    projects = tomllib.loads(text).get("projects", {})
+    if projects.get(path, {}).get("trust_level") != "trusted":
+        sys.exit(f"swarm-trust: {path} is in {cfg} in a form this tool doesn't edit: nothing written")
+    changed = True
+    print("trusted:", path)
+
+if changed:
+    tmp = cfg + ".tmp"
+    with open(tmp, "w") as f:
+        f.write(text)
+    shutil.copymode(cfg, tmp)   # codex keeps it 0600
+    os.replace(tmp, cfg)        # atomic swap, won't leave a half-written config
+PY

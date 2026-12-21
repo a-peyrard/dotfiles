@@ -1,0 +1,5 @@
+#autoload
+# the server registry's aliases (tmux-remote servers), described by their host
+local -a servers
+servers=(${(f)"$(tmux-remote servers 2>/dev/null | awk '!/^#/ && NF >= 2 { print $1 ":" $2 }')"})
+_describe -t servers 'server alias' servers

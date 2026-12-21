@@ -1,0 +1,330 @@
+#!/bin/bash
+# vq-test — tests for vq (quick Neovim questions answered from the cheatsheet)
+#
+# Usage: vq-test              Run all scenarios (seconds)
+#        vq-test <name>...    Run those scenarios, in order
+#        vq-test --list       List available scenarios
+#        vq-test --help       This help
+#
+# Exit code = failed checks. Built on agent-test-lib. `claude` is faked on PATH and HOME is a
+# sandbox holding a fake cheatsheet: scenarios never call a model. Each scenario is a function
+# named scenario_<name> (auto-discovered); fake claude with fake_claude, run vq with vq_in.
+# nvim's <leader>? (which calls vq) is tested by nvc-test (ask_* scenarios).
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+
+# Every run gets a fake-tools dir (first on vq's PATH) and a sandbox HOME with a cheatsheet
+suite_setup() {
+    RUN_DIR=$(mktemp -d /tmp/vq-test-run-XXXXXX)
+    mkdir -p "$RUN_DIR/bin" "$RUN_DIR/home/.config/nvim"
+    echo "fake cheatsheet" > "$RUN_DIR/home/.config/nvim/nvim-cheatsheet.md"
+    STATE="$RUN_DIR/home/.cache/vq"
+    # vq in the sandbox: its HOME, the fake tools first, the default state dir under that HOME
+    VQ=(env -u VQ_STATE_DIR HOME="$RUN_DIR/home" PATH="$RUN_DIR/bin:$PATH" "$BIN_DIR/vq")
+}
+
+# Runs on every exit, --list and --help too: only undo what suite_setup did
+suite_teardown() {
+    if [ -n "${RUN_DIR:-}" ]; then rm -rf "$RUN_DIR"; fi
+}
+
+# fake_claude <exit code> <answer> [session id] [stderr] — a `claude` that logs its arguments (one
+# per line) to $RUN_DIR/claude.args and its cwd to $RUN_DIR/claude.cwd, prints the banner on
+# stderr as the launcher does, and answers like --output-format json
+fake_claude() {
+    jq -n --arg r "$2" --arg s "${3:-sid-1}" '{type: "result", is_error: false, result: $r, session_id: $s}' \
+        > "$RUN_DIR/claude.out"
+    printf '%s\n' "${4:-Claude Code launcher banner}" > "$RUN_DIR/claude.err"
+    cat > "$RUN_DIR/bin/claude" <<EOF
+#!/bin/bash
+printf '%s\n' "\$@" > "$RUN_DIR/claude.args"
+pwd > "$RUN_DIR/claude.cwd"
+cat "$RUN_DIR/claude.err" >&2
+cat "$RUN_DIR/claude.out"
+exit $1
+EOF
+    chmod +x "$RUN_DIR/bin/claude"
+    rm -f "$RUN_DIR/claude.args"
+}
+
+vq_in() {
+    "${VQ[@]}" "$@"
+}
+
+# vq_on_tty [args] — vq_in on a terminal (tty_run): its stdin reaches vq as typed keys, and its
+# output (stdout and stderr, both the terminal's) comes back on stdout. The keys stay open 1 s
+# past their end: at stdin's EOF, macOS's script writes an EOF into the pty, and piped at once,
+# it reached vq's read before the typed line (read got EOF: the Mac's run, 2026-11-18)
+vq_on_tty() {
+    { cat; sleep 1; } | tty_run "${VQ[@]}" "$@"
+}
+
+# The value following a flag in the logged claude arguments
+claude_arg() {
+    grep -A1 -x -- "$1" "$RUN_DIR/claude.args" | sed -n 2p
+}
+
+# ============================================================================
+# Scenarios
+# ============================================================================
+
+scenario_answers_from_the_cheatsheet() {
+    echo "Scenario: vq asks a bare claude, with the cheatsheet as system prompt, and prints only the answer"
+
+    # given
+    fake_claude 0 'Press `Ctrl-o`.' sid-new
+    rm -rf "$STATE"
+
+    # when the question is given as several words
+    local out err rc=0
+    out=$(vq_in how do I go back after gd 2>"$RUN_DIR/vq.err") || rc=$?
+    err=$(cat "$RUN_DIR/vq.err")
+
+    # then the answer, without the launcher's banner
+    check "exit 0 (got $rc)" '[ "$rc" = 0 ]'
+    check "prints the answer (got: $out)" '[ "$out" = "Press \`Ctrl-o\`." ]'
+    check "hides claude's stderr on success (got: $err)" '[ -z "$err" ]'
+    # and claude ran bare, one-shot, on Sonnet, with the cheatsheet and the whole question
+    check "bare, one-shot" 'grep -qx -- --bare "$RUN_DIR/claude.args" && grep -qx -- -p "$RUN_DIR/claude.args"'
+    check "model sonnet" '[ "$(claude_arg --model)" = sonnet ]'
+    check "cheatsheet as system prompt" \
+        '[ "$(claude_arg --system-prompt-file)" = "$RUN_DIR/home/.config/nvim/nvim-cheatsheet.md" ]'
+    check "answering instructions appended" '[ -n "$(claude_arg --append-system-prompt)" ]'
+    check "question is the last argument, words joined" \
+        '[ "$(tail -1 "$RUN_DIR/claude.args")" = "how do I go back after gd" ]'
+    check "JSON output asked" '[ "$(claude_arg --output-format)" = json ]'
+    check "no tools (it can only answer)" 'grep -qx -- --tools "$RUN_DIR/claude.args" && [ -z "$(claude_arg --tools)" ]'
+    check "a new question resumes nothing" '! grep -qx -- --resume "$RUN_DIR/claude.args"'
+    # and the session is kept for follow-ups, filed under vq's own dir (not the caller's projects)
+    check "session id saved" '[ "$(cat "$STATE/last-session" 2>/dev/null)" = sid-new ]'
+    check "claude runs in vq's state dir (got: $(cat "$RUN_DIR/claude.cwd" 2>/dev/null))" \
+        '[ "$(cat "$RUN_DIR/claude.cwd" 2>/dev/null)" = "$STATE" ]'
+}
+
+scenario_follow_up_resumes_the_last_session() {
+    echo "Scenario: vq -c continues the last question's session"
+
+    # given a first question
+    fake_claude 0 'answer 1' sid-first
+    vq_in first question >/dev/null 2>&1
+
+    # when a follow-up is asked
+    fake_claude 0 'answer 2' sid-first
+    local out rc=0
+    out=$(vq_in -c and then 2>/dev/null) || rc=$?
+
+    # then claude resumed that session with the follow-up
+    check "exit 0 (got $rc)" '[ "$rc" = 0 ]'
+    check "prints the answer (got: $out)" '[ "$out" = "answer 2" ]'
+    check "resumes the last session" '[ "$(claude_arg --resume)" = sid-first ]'
+    check "the follow-up is the last argument" '[ "$(tail -1 "$RUN_DIR/claude.args")" = "and then" ]'
+    check "still the cheatsheet" '[ -n "$(claude_arg --system-prompt-file)" ]'
+}
+
+scenario_follow_up_needs_a_previous_question() {
+    echo "Scenario: vq -c without any previous question says so, and doesn't call claude"
+
+    # given no previous question
+    fake_claude 0 'unused'
+    rm -rf "$STATE"
+
+    # when
+    local rc=0
+    vq_in -c more >/dev/null 2>"$RUN_DIR/vq.err" || rc=$?
+
+    # then
+    check "fails (got $rc)" '[ "$rc" = 1 ]'
+    check "says there is nothing to continue" 'grep -q "no previous question" "$RUN_DIR/vq.err"'
+    check "claude not called" '[ ! -e "$RUN_DIR/claude.args" ]'
+}
+
+scenario_reports_an_api_error() {
+    echo "Scenario: when claude answers with an error result, vq fails with it and keeps the last session"
+
+    # given a previous question, then claude reporting an error in its JSON
+    fake_claude 0 'answer 1' sid-kept
+    vq_in first >/dev/null 2>&1
+    jq -n '{type: "result", is_error: true, result: "API Error: overloaded", session_id: "sid-error"}' \
+        > "$RUN_DIR/claude.out"
+
+    # when
+    local out rc=0
+    out=$(vq_in second 2>"$RUN_DIR/vq.err") || rc=$?
+
+    # then
+    check "fails (got $rc)" '[ "$rc" = 1 ]'
+    check "the error on stderr" 'grep -q "API Error: overloaded" "$RUN_DIR/vq.err"'
+    check "nothing on stdout (got: $out)" '[ -z "$out" ]'
+    check "last session kept" '[ "$(cat "$STATE/last-session")" = sid-kept ]'
+}
+
+scenario_reports_claude_failure() {
+    echo "Scenario: when claude fails, vq exits with its code and shows its stderr"
+
+    # given
+    fake_claude 3 '' sid-1 'gateway unreachable'
+
+    # when
+    local rc=0
+    vq_in "a question" >/dev/null 2>"$RUN_DIR/vq.err" || rc=$?
+
+    # then
+    check "claude's exit code (got $rc)" '[ "$rc" = 3 ]'
+    check "claude's stderr shown" 'grep -q "gateway unreachable" "$RUN_DIR/vq.err"'
+}
+
+scenario_needs_a_question() {
+    echo "Scenario: without a question and without a terminal (nvim's calls, scripts) vq prints its usage and fails; --help succeeds"
+
+    # given
+    fake_claude 0 'unused'
+
+    # when / then: no question
+    local rc=0
+    vq_in </dev/null >/dev/null 2>"$RUN_DIR/vq.err" || rc=$?
+    check "no question fails (got $rc)" '[ "$rc" = 1 ]'
+    check "usage on stderr" 'grep -q "Usage: vq" "$RUN_DIR/vq.err"'
+    check "claude not called" '[ ! -e "$RUN_DIR/claude.args" ]'
+
+    # when / then: -c without a question (even with a session to continue)
+    rc=0
+    mkdir -p "$STATE"; echo sid-x > "$STATE/last-session"
+    vq_in -c </dev/null >/dev/null 2>"$RUN_DIR/vq.err" || rc=$?
+    check "-c without a question fails (got $rc)" '[ "$rc" = 1 ]'
+    check "-c: claude not called" '[ ! -e "$RUN_DIR/claude.args" ]'
+
+    # when / then: --help
+    rc=0
+    local out; out=$(vq_in --help) || rc=$?
+    check "--help exits 0 (got $rc)" '[ "$rc" = 0 ]'
+    check "--help prints usage" 'grep -q "Usage: vq" <<< "$out"'
+}
+
+scenario_prompts_for_the_question_on_a_terminal() {
+    echo "Scenario: without a question, on a terminal, vq prompts 'vq> ' and asks what is typed there, so an apostrophe, ? or * need no quoting (zsh opened a quote at I'm and never ran vq); -c prompts for a follow-up; an empty line asks nothing"
+
+    # given
+    fake_claude 0 'Press `%`.' sid-p
+    rm -rf "$STATE"
+    local question="I'm on an open [ bracket? and * too" out
+
+    # when the question is typed at the prompt
+    out=$(printf '%s\n' "$question" | vq_on_tty 2>&1) || true
+
+    # then it reached claude as typed, and the answer is printed
+    check "prompt shown (got: $out)" '[[ "$out" == *"vq> "* ]]'
+    check "question as typed (got: $(tail -1 "$RUN_DIR/claude.args" 2>/dev/null))" \
+        '[ "$(tail -1 "$RUN_DIR/claude.args" 2>/dev/null)" = "$question" ]'
+    check "answer printed" '[[ "$out" == *"Press \`%\`."* ]]'
+
+    # and -c prompts for the follow-up, which resumes the session just saved
+    fake_claude 0 'ok' sid-q
+    printf '%s\n' "and the closing one?" | vq_on_tty -c >/dev/null 2>&1 || true
+    check "follow-up as typed" '[ "$(tail -1 "$RUN_DIR/claude.args" 2>/dev/null)" = "and the closing one?" ]'
+    check "follow-up resumes sid-p" '[ "$(claude_arg --resume)" = sid-p ]'
+
+    # and an empty line asks nothing, and fails
+    fake_claude 0 'unused'
+    local rc=0
+    printf '\n' | vq_on_tty >/dev/null 2>&1 || rc=$?
+    check "empty line: claude not called" '[ ! -e "$RUN_DIR/claude.args" ]'
+    check "empty line: exit 1 (got $rc)" '[ "$rc" = 1 ]'
+}
+
+scenario_fails_without_a_cheatsheet() {
+    echo "Scenario: without the cheatsheet vq says where it looked, and doesn't call claude"
+
+    # given
+    fake_claude 0 'unused'
+    mv "$RUN_DIR/home/.config/nvim/nvim-cheatsheet.md" "$RUN_DIR/cheatsheet.bak"
+
+    # when
+    local rc=0
+    vq_in "a question" >/dev/null 2>"$RUN_DIR/vq.err" || rc=$?
+    mv "$RUN_DIR/cheatsheet.bak" "$RUN_DIR/home/.config/nvim/nvim-cheatsheet.md"
+
+    # then
+    check "fails (got $rc)" '[ "$rc" = 1 ]'
+    check "names the missing file" 'grep -q "nvim-cheatsheet.md" "$RUN_DIR/vq.err"'
+    check "claude not called" '[ ! -e "$RUN_DIR/claude.args" ]'
+}
+
+scenario_edit_returns_claudes_structured_edit() {
+    echo "Scenario: vq --edit asks claude for an edit (JSON schema, edit instructions, no tools, no session) and prints it as JSON"
+
+    # given claude answering with a structured edit, and a last question to keep
+    fake_claude 0 'unused' sid-q
+    vq_in a question >/dev/null 2>&1
+    jq -n '{type: "result", is_error: false, result: "{}", session_id: "sid-edit",
+            structured_output: {command: ":%s/foo/bar/g", explanation: "Replaces foo with bar."}}' \
+        > "$RUN_DIR/claude.out"
+
+    # when
+    local out rc=0
+    out=$(vq_in --edit replace foo with bar 2>"$RUN_DIR/vq.err") || rc=$?
+
+    # then the edit, as JSON
+    check "exit 0 (got $rc: $(head -1 "$RUN_DIR/vq.err"))" '[ "$rc" = 0 ]'
+    check "prints the edit (got: $out)" '[ "$(jq -r .command <<< "$out" 2>/dev/null)" = ":%s/foo/bar/g" ]'
+    # and claude got the edit setup
+    check "JSON schema with command and replacement" \
+        'claude_arg --json-schema | jqe ".properties.command and .properties.replacement"'
+    check "edit instructions as system prompt" 'claude_arg --system-prompt | grep -q "Ex command"'
+    check "no cheatsheet" '! grep -qx -- --system-prompt-file "$RUN_DIR/claude.args"'
+    check "no tools" 'grep -qx -- --tools "$RUN_DIR/claude.args" && [ -z "$(claude_arg --tools)" ]'
+    check "no session kept" 'grep -qx -- --no-session-persistence "$RUN_DIR/claude.args"'
+    check "the request is the last argument" '[ "$(tail -1 "$RUN_DIR/claude.args")" = "replace foo with bar" ]'
+    check "vq -c still continues the question" '[ "$(cat "$STATE/last-session")" = sid-q ]'
+}
+
+scenario_edit_fails_without_an_edit() {
+    echo "Scenario: when claude's answer has no structured edit, vq --edit fails and says so"
+
+    # given
+    fake_claude 0 'I cannot do that' sid-1
+
+    # when
+    local out rc=0
+    out=$(vq_in --edit something 2>"$RUN_DIR/vq.err") || rc=$?
+
+    # then
+    check "fails (got $rc)" '[ "$rc" = 1 ]'
+    check "says there is no edit, with claude's text" 'grep -q "no edit.*I cannot do that" "$RUN_DIR/vq.err"'
+    check "nothing on stdout" '[ -z "$out" ]'
+}
+
+scenario_zsh_question_needs_no_quotes() {
+    echo "Scenario: in zsh, with ~/.env.d's alias, a question with ? or * needs no quotes (zsh would glob them)"
+
+    # given a zsh script that loads the alias, then asks without quotes
+    fake_claude 0 'ok'
+    printf 'source %s\nvq what is the key for gd? and for * too\n' "$HOME/.env.d/common/11_nvim.env" \
+        > "$RUN_DIR/ask.zsh"
+
+    # when
+    local rc=0
+    env -u VQ_STATE_DIR HOME="$RUN_DIR/home" PATH="$RUN_DIR/bin:$BIN_DIR:$PATH" \
+        zsh -f "$RUN_DIR/ask.zsh" >/dev/null 2>"$RUN_DIR/zsh.err" || rc=$?
+
+    # then the question reached claude as typed
+    check "zsh ran it (rc $rc: $(head -1 "$RUN_DIR/zsh.err"))" '[ "$rc" = 0 ]'
+    check "question as typed" \
+        '[ "$(tail -1 "$RUN_DIR/claude.args" 2>/dev/null)" = "what is the key for gd? and for * too" ]'
+}
+
+scenario_completion_matches_help() {
+    echo "Scenario: vq and vq-test ship a zsh completion, offering only flags their --help lists"
+    local tool comp flag
+    for tool in vq vq-test; do
+        comp="$HOME/.zsh_completions/_$tool"
+        check "_$tool exists, #compdef $tool" '[ "$(head -1 "$comp" 2>/dev/null)" = "#compdef $tool" ]'
+        for flag in $(grep -o -- "--[a-z-]*" "$comp" 2>/dev/null | sort -u); do
+            check "$tool --help lists $flag" 'HOME="$RUN_DIR/home" "$BIN_DIR/$tool" --help | grep -q -- "$flag"'
+        done
+    done
+}
+
+run_suite "vq tests" "$@"

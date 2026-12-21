@@ -1,0 +1,7 @@
+#compdef swarm-sessions
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '-v[pane, session id, status]' \
+    '--all[remote devservers too]' \
+    '--rows[this host'"'"'s agent panes as JSON lines (what --all asks other hosts)]'

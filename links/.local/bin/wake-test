@@ -122,30 +122,93 @@ scenario_signal_consumed_once() {
     check "second wait times out (signal consumed)" '[ $rc -eq 2 ]'
 }
 
-scenario_auto_discover_single_claude() {
-    echo "Scenario: auto-discover with mock claude pane"
+# Discovery against a fake tmux, first on PATH, so no scenario touches the live server (one used
+# to type into a new session of it): display-message prints the window ($FAKE/window; none: not
+# in tmux), list-panes prints $FAKE/panes ("<pane id> <command>" lines), every call is logged in
+# $FAKE/log.
+FAKE=""
+fake_tmux() {
+    FAKE="$(mktemp -d)"
+    mkdir -p "$FAKE/bin"
+    [ -n "$1" ] && echo "$1" > "$FAKE/window"
+    printf '%b' "$2" > "$FAKE/panes"
+    : > "$FAKE/log"
+    cat > "$FAKE/bin/tmux" <<'EOF'
+#!/bin/bash
+F="$(dirname "$0")/.."
+echo "$*" >> "$F/log"
+case "$1" in
+    display-message) [ -e "$F/window" ] || exit 1; cat "$F/window" ;;
+    list-panes) cat "$F/panes" ;;
+esac
+EOF
+    chmod +x "$FAKE/bin/tmux"
+}
+wake_fake() { PATH="$FAKE/bin:$PATH" wake "$@"; }
 
-    # Create a test tmux session with a pane running "claude" (faked)
-    local test_sess="wake-test-discover-$$"
-    tmux new-session -d -s "$test_sess" -x 80 -y 24
+scenario_auto_discover_signals_the_window_s_one_claude_pane() {
+    echo "Scenario: without an id, wake signals the one claude pane of its window"
 
-    # Get the pane ID of the shell in the test session
-    local shell_pane
-    shell_pane=$(tmux list-panes -t "$test_sess" -F '#{pane_id}')
+    # given: window 3 holds a shell, a claude and an nvim
+    fake_tmux 3 '%5 zsh\n%7 claude\n%9 nvim\n'
 
-    # We can't easily fake pane_current_command, so test the error case:
-    # from a window with no claude pane, wake should fail
-    local rc=0
-    tmux send-keys -t "$test_sess" "wake 2>/dev/null; echo \"EXIT:\$?\"" C-m
-    sleep 0.5
-    local out
-    out=$(tmux capture-pane -t "$test_sess" -p)
+    # when
+    local rc=0 out
+    out=$(wake_fake 2>&1) || rc=$?
 
-    # Should show exit 1 (no claude found) — unless there happens to be a
-    # claude pane in whatever window tmux considers "current" for this session
-    check "wake errors or finds claude pane" 'echo "$out" | grep -qE "EXIT:[01]"'
+    # then
+    check "exit 0, says which channel (got: $out)" '[ $rc -eq 0 ] && [ "$out" = "wake: signaled (wake-%7)" ]'
+    check "window 3's panes asked for" 'grep -q "^list-panes -t :3 " "$FAKE/log"'
+    check "signals the claude pane's channel" 'grep -qx "wait-for -S wake-%7" "$FAKE/log"'
+    rm -rf "$FAKE"
+}
 
-    tmux kill-session -t "$test_sess" 2>/dev/null || true
+scenario_auto_discover_fails_without_a_claude_pane() {
+    echo "Scenario: without an id, a window with no claude pane: exit 1, says so, signals nothing"
+
+    # given
+    fake_tmux 3 '%5 zsh\n%9 nvim\n'
+
+    # when
+    local rc=0 out
+    out=$(wake_fake 2>&1) || rc=$?
+
+    # then
+    check "exit 1, says so (got: $out)" '[ $rc -eq 1 ] && [ "$out" = "wake: no Claude session found in window 3" ]'
+    check "signals nothing" '! grep -q "^wait-for" "$FAKE/log"'
+    rm -rf "$FAKE"
+}
+
+scenario_auto_discover_fails_with_two_claude_panes() {
+    echo "Scenario: without an id, a window with two claude panes: exit 1, asks for an id, signals nothing"
+
+    # given
+    fake_tmux 3 '%5 claude\n%7 claude\n'
+
+    # when
+    local rc=0 out
+    out=$(wake_fake 2>&1) || rc=$?
+
+    # then
+    check "exit 1, asks for an id (got: $out)" '[ $rc -eq 1 ] && echo "$out" | grep -q "multiple Claude sessions in window 3 — specify an ID"'
+    check "signals nothing" '! grep -q "^wait-for" "$FAKE/log"'
+    rm -rf "$FAKE"
+}
+
+scenario_auto_discover_fails_outside_tmux() {
+    echo "Scenario: without an id, outside tmux: exit 1, says so, signals nothing"
+
+    # given: display-message fails
+    fake_tmux "" ''
+
+    # when
+    local rc=0 out
+    out=$(wake_fake 2>&1) || rc=$?
+
+    # then
+    check "exit 1, says so (got: $out)" '[ $rc -eq 1 ] && [ "$out" = "wake: not in a tmux session" ]'
+    check "signals nothing" '! grep -q "^wait-for" "$FAKE/log"'
+    rm -rf "$FAKE"
 }
 
 scenario_unknown_option() {

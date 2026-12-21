@@ -1,0 +1,221 @@
+#!/usr/bin/env python3
+"""swarm-tell — agent traffic for another session (acks, reports, FYIs), outside its composer.
+
+Usage: swarm-tell --id <id> --name <name> [--wait S] [--paste] [--prompt] <file|->
+       swarm-tell --pane [alias:]%N [--server <alias>] [--wait S] [--paste] [--prompt] <file|->
+       swarm-tell -h | --help
+
+swarm-send stays for prompts and asks (a response file, swarm-wait). swarm-tell is for the
+traffic between agents that needs no turn of its own when the receiver is busy and must never
+land in the composer where the user may be typing. It posts at once through the receiver's own
+inbox, picked by its runtime:
+  claude  its cross-session inbox (agent_peer: the socket SendMessage uses): a busy session
+          takes it inside its running turn, an idle one starts a turn; a dialog only delays it;
+  muse    muse session-message send --target <its session id>;
+  codex   codex queue --thread <its thread id> --message <text>;
+          both: an idle session starts a turn, a busy one takes it when its turn ends.
+The id is the one bound to that pane (claude: its session record; muse, codex: agent-state's
+file for the pane), never a name alone. The text goes out with a first line saying who sent it
+and the pane to answer: "📨 from <sender> (<host>:<pane>):".
+
+  --wait S   claude: how long to wait for the post in its transcript (default 10)
+  --paste    the paste lane instead (agent-inject --if-composer-empty), for a pane running
+             claude, muse or codex; a native post that fails never turns into a paste
+  --prompt   it's a prompt, not news: refused for muse (exit 2), which won't obey a post
+             (swarm-send --lane auto uses it, and pastes instead)
+  --server   the host of a bare --pane (alias:%N says it too); another host runs swarm-tell
+             there (tmux-remote exec, its timeout the wait + 20 s), once the tooling is synced
+             there; the laptop can't be reached (exit 3)
+
+Exit (one outcome set for every runtime, shared with agent-peer; none is agent-inject's 4 or 5):
+  0  observed (claude: in its transcript) or accepted (muse's, codex's ack)
+  1  usage (an empty message too), or no such swarm or name
+  2  no session: no agent we can name in that pane, no id bound to it, or a worker gone
+  3  unreachable: refused before anything went (no socket; codex "No active session found"):
+     safe to resend
+  6  held: a claude in bypassPermissions would hold it for approval; nothing sent (its
+     settings' crossSessionInbound: accept, or --paste)
+  7  uncertain: it may have gone, no evidence yet (claude busy or behind a dialog keeps it
+     queued; another host cut off): don't resend
+With --paste, agent-inject's exits read the same way: 0 submitted, 3 nothing pasted (a dialog,
+or his text in the composer: its 4, 5), 7 pasted but not submitted (its 3).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+BIN = Path(__file__).resolve().parent
+sys.path.insert(0, str(BIN))
+
+import agent_peer  # noqa: E402
+
+LIB = BIN / "agent-hooks-lib"
+EXIT_OF = agent_peer.EXIT_OF
+EXIT_USAGE = 1
+# agent-inject's exits (--paste), read into the outcome set: 4 (a dialog) and 5 (his text in the
+# composer) pasted nothing; 3 left the text pasted but not submitted: it may go, don't resend
+PASTE_OUTCOME = {0: agent_peer.ACCEPTED, 3: agent_peer.UNCERTAIN, 4: agent_peer.UNREACHABLE, 5: agent_peer.UNREACHABLE}
+# tmux-remote exec's own exits, around the remote swarm-tell's: 124, cut off by its timeout
+# (the post may have gone); 127, no swarm-tell on that host (nothing ran)
+REMOTE_CUT, REMOTE_NOT_FOUND = 124, 127
+REMOTE_SLACK = 20  # seconds tmux-remote waits beyond the remote swarm-tell's --wait
+
+
+class Parser(argparse.ArgumentParser):
+    """Usage errors exit 1: argparse's 2 is the outcome set's "no session"."""
+
+    def error(self, message: str) -> None:
+        self.exit(EXIT_USAGE, f"{self.prog}: {message}\n")
+
+
+def fail(message: str, outcome: str | None = None) -> SystemExit:
+    print(f"swarm-tell: {message}", file=sys.stderr)
+    return SystemExit(EXIT_OF[outcome] if outcome else EXIT_USAGE)
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    parser = Parser(prog="swarm-tell", add_help=False)
+    parser.add_argument("--id")
+    parser.add_argument("--name")
+    parser.add_argument("--pane")
+    parser.add_argument("--server")
+    parser.add_argument("--wait", type=float, default=10)
+    parser.add_argument("--paste", action="store_true")
+    parser.add_argument("--prompt", action="store_true")
+    parser.add_argument("--here", action="store_true")  # internal: run by another host
+    parser.add_argument("--from", dest="sender")  # internal: the sender, named there
+    parser.add_argument("file")
+    return parser.parse_args(argv)
+
+
+def lib(snippet: str, *args: str) -> subprocess.CompletedProcess:
+    """Run agent-hooks-lib's shell functions (one rule for swarm folders, worker tags, hosts)."""
+    return subprocess.run(
+        ["bash", "-c", f'. "$0" && {snippet}', str(LIB), *args], capture_output=True, text=True
+    )
+
+
+def this_host() -> str:
+    return lib("agent_servers --alias").stdout.strip() or "local"
+
+
+def sender_label() -> str:
+    name = os.environ.get("SWARM_NAME") or lib(
+        'tmux display-message -p -t "$1" "#W"', os.environ.get("TMUX_PANE", "")
+    ).stdout.strip()
+    return f"{name or 'a session'} ({this_host()}:{os.environ.get('TMUX_PANE', '?')})"
+
+
+def target(args: argparse.Namespace) -> tuple[str, str]:
+    """(server, pane): from the swarm's panes.txt (a live, tagged worker), or --pane/--server."""
+    if args.id and args.name:
+        found = lib(
+            'd=$(swarm_dir "$1") && line=$(swarm_panes "$d/panes.txt" | grep "^$2:" | head -1) && '
+            'IFS=: read -r _ s p <<< "$line" && [ -n "$p" ] && echo "$s $p" && '
+            'swarm_worker_alive "$s" "$p" "$1" "$2"',
+            args.id,
+            args.name,
+        )
+        server, _, pane = found.stdout.strip().partition(" ")
+        if not pane:
+            raise fail(f"no worker '{args.name}' in swarm '{args.id}'")
+        if server != laptop() and found.returncode != 0:
+            raise fail(f"worker '{args.name}' is gone ({server}:{pane}): nothing sent", agent_peer.NO_SESSION)
+        return server, pane
+    if not args.pane:
+        raise fail("--id <id> --name <name>, or --pane [alias:]%N")
+    server, _, pane = args.pane.rpartition(":")
+    if server and args.server and server != args.server:
+        raise fail(f"--pane '{args.pane}' and --server '{args.server}' disagree")
+
+    return server or args.server or "local", pane
+
+
+def laptop() -> str:
+    return lib("agent_servers --laptop").stdout.strip()
+
+
+def is_here(server: str) -> bool:
+    return server in ("local", this_host())
+
+
+def tell_remote(server: str, pane: str, args: argparse.Namespace, text: str) -> int:
+    """swarm-tell on that host, its outcome passed back; tmux-remote's own failures read too."""
+    if server == laptop():
+        raise fail(
+            f"{server} is the laptop: nothing reaches it from here (no swarm-tell lane for it "
+            "yet): nothing sent",
+            agent_peer.UNREACHABLE,
+        )
+    command = ["swarm-tell", "--here", "--pane", pane, "--wait", f"{args.wait:g}", "--from", sender_label()]
+    for flag in ("paste", "prompt"):
+        if getattr(args, flag):
+            command.append(f"--{flag}")
+    timeout = str(int(args.wait) + REMOTE_SLACK)
+    remote = ["tmux-remote", "--timeout", timeout, "exec", server, shlex.join(command + ["-"])]
+    rc = subprocess.run(remote, input=text, text=True).returncode
+    if rc == REMOTE_CUT:
+        raise fail(f"{server} didn't answer within {timeout}s: it may have gone; don't resend", agent_peer.UNCERTAIN)
+    if rc == REMOTE_NOT_FOUND:
+        raise fail(f"no swarm-tell on {server} (agent-sync {server} ships it): nothing sent", agent_peer.UNREACHABLE)
+    if rc not in EXIT_OF.values() and rc != EXIT_USAGE:
+        raise fail(f"tmux-remote exec {server} failed ({rc}): it may have gone; don't resend", agent_peer.UNCERTAIN)
+
+    return rc
+
+
+def paste(rx: agent_peer.Receiver, text: str) -> int:
+    if not rx.runtime:
+        raise fail(f"no claude, muse or codex session in {rx.pane}: nothing pasted", agent_peer.NO_SESSION)
+    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
+        f.write(text)
+    try:
+        rc = subprocess.run(["agent-inject", rx.pane, f.name, "--if-composer-empty"]).returncode
+    finally:
+        os.unlink(f.name)
+
+    return EXIT_OF[PASTE_OUTCOME[rc]] if rc in PASTE_OUTCOME else EXIT_USAGE
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 1
+    args = parse(argv)
+    try:
+        body = sys.stdin.read() if args.file == "-" else Path(args.file).read_text()
+    except OSError as e:
+        raise fail(f"can't read {args.file}: {e.strerror}") from e
+    if not body.strip():
+        raise fail("empty message: nothing sent")
+
+    server, pane = ("local", args.pane) if args.here else target(args)
+    if not is_here(server):
+        return tell_remote(server, pane, args, body)
+
+    text = f"📨 from {args.sender or sender_label()}:\n{body.rstrip()}"
+    rx = agent_peer.receiver(pane)
+    if args.paste:
+        return paste(rx, text)
+    if args.prompt and rx.runtime == "muse":
+        raise fail(
+            f"the muse in {pane} won't obey a post (it calls them unverified): nothing sent; "
+            "a prompt goes in by paste",
+            agent_peer.NO_SESSION,
+        )
+
+    outcome = agent_peer.deliver(rx, text, args.wait)
+    print(outcome.detail, file=sys.stdout if outcome.exit_code == 0 else sys.stderr)
+
+    return outcome.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

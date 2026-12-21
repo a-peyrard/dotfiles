@@ -1,11 +1,18 @@
-#!/bin/bash
-# swarm-wait-boot — Wait for a sub-session to finish booting
+#!/usr/bin/env bash
+# swarm-wait-boot — Wait for a sub-session to end its turn (after spawn: its boot turn)
 #
-# Usage: swarm-wait-boot --id <swarm-id> --name <name> [--timeout <seconds>]
+# Usage: swarm-wait-boot --id <swarm-id> --name <name> [--timeout <seconds>] [--started]
 #
-# Blocks until the sub-session's Stop hook fires the "ready" signal.
-# Use after swarm-spawn (without --wait-boot) when spawning multiple
-# sessions in parallel.
+# Blocks until the worker's pane shows a Stop in agent-state (waiting, no tool)
+# stamped after its turn began: the spawn, or the last swarm-send (both write
+# <swarm folder>/.turnstart-<name>). Any runtime that runs the agent-state hooks
+# qualifies: claude, muse, codex. It reads the pane's state rather than a signal
+# from a swarm hook, because muse hands its hooks a scrubbed env without $SWARM_ID.
+# A booting agent looks idle before its input box takes text, so "not working"
+# isn't enough: it has to be a Stop after the spawn.
+# Use after swarm-spawn (without --wait-boot) when spawning several sessions.
+# --started waits for the turn to begin instead (swarm-wait's check for a prompt never
+# submitted).
 #
 # Example (parallel spawn + sequential wait):
 #   swarm-spawn --id debate --name ai-justin --prompt-file ...
@@ -13,14 +20,18 @@
 #   swarm-wait-boot --id debate --name ai-justin
 #   swarm-wait-boot --id debate --name grumpy
 
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
 set -euo pipefail
 
 if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
     cat << 'HELP'
-Usage: swarm-wait-boot --id <swarm-id> --name <name> [--timeout <seconds>]
+Usage: swarm-wait-boot --id <swarm-id> --name <name> [--timeout <seconds>] [--started]
 
-Wait for a sub-session to finish booting (processing its initial prompt).
-Blocks on the Stop hook's "ready" signal via tmux wait-for.
+Wait for a sub-session to end its current turn: after swarm-spawn, the turn
+that processes its initial prompt (so spawn it with a prompt); after
+swarm-send, that round. Reads the worker pane's agent-state, so it works
+for every runtime whose hooks run agent-state (claude, muse, codex), and
+for remote workers (it runs on the worker's host).
 
 Use after swarm-spawn (without --wait-boot) when spawning multiple
 sessions in parallel:
@@ -33,7 +44,17 @@ sessions in parallel:
   swarm-wait-boot --id my-swarm --name worker2
 
 Options:
-  --timeout <seconds>  Max wait (default: 60)
+  --timeout <seconds>  Max wait (default: 60; 0 = check once)
+  --started            Wait for the turn to begin instead: a state stamped
+                       after it began that isn't a session start (idle):
+                       working, a tool, a dialog, or already its end.
+                       swarm-wait asks it whether a worker took its prompt
+
+Exit codes:
+  0 = the turn ended: the worker is ready for input (--started: it began)
+  1 = the worker died, or stopped at boot (a codex at its hooks-review or
+      folder-trust dialog), its error file or reason printed; or is unknown
+  2 = timed out
 HELP
     exit 0
 fi
@@ -41,25 +62,99 @@ fi
 id=""
 name=""
 boot_timeout=60
+started=false
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --id) id="$2"; shift 2 ;;
         --name) name="$2"; shift 2 ;;
         --timeout) boot_timeout="$2"; shift 2 ;;
+        --started) started=true; shift ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
 
 if [ -z "$id" ] || [ -z "$name" ]; then
-    echo "Usage: swarm-wait-boot --id <id> --name <name> [--timeout <seconds>]" >&2
+    echo "Usage: swarm-wait-boot --id <id> --name <name> [--timeout <seconds>] [--started]" >&2
     exit 1
 fi
 
-channel="swarm-${id}-${name}-ready"
-timeout "$boot_timeout" tmux wait-for "$channel" 2>/dev/null
-rc=$?
-if [ $rc -eq 124 ]; then
-    echo "WARNING: Timed out waiting for ${name} to be ready (${boot_timeout}s)" >&2
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # swarm_dir, swarm_panes
+swarm_dir="$(swarm_dir "$id")"
+error_file="${swarm_dir}/error-${name}.md"
+stamp_file="${swarm_dir}/.turnstart-${name}"
+
+pane_line=$(swarm_panes "${swarm_dir}/panes.txt" | grep "^${name}:" | head -1) || true
+IFS=: read -r _ server pane <<< "$pane_line"
+if [ -z "$pane" ]; then
+    echo "ERROR: no worker '${name}' in swarm '${id}'" >&2
     exit 1
 fi
+
+# A remote worker's state is on its host, as are its stamp and error file (the
+# remote swarm-spawn used the same swarm id): wait there. A line naming this host by its
+# alias (an ask from the laptop leaves answer:<this host>:%N) is a local worker (swarm_panes):
+# handed to tmux-remote exec <this host>, this ran itself again, 291,104 deep (12-14).
+if [ "$server" != "local" ]; then
+    flag=""; $started && flag=" --started"
+    exec tmux-remote --timeout $((boot_timeout + 15)) exec "$server" \
+        "swarm-wait-boot --id $(printf '%q' "$id") --name $(printf '%q' "$name") --timeout $boot_timeout$flag"
+fi
+
+start=$(cat "$stamp_file" 2>/dev/null) || true
+if [ -z "$start" ]; then
+    echo "ERROR: no turn-start stamp ${stamp_file} (spawned by an older swarm-spawn?)" >&2
+    exit 1
+fi
+
+# The pane's newest state file on this tmux server (pane ids are per server).
+state_dir="$HOME/.agent-sessions/state/$(tmux display-message -p '#{pid}' 2>/dev/null)"
+pane_state() {
+    local files
+    mapfile -t files < <(grep -lE "\"pane_id\"[[:space:]]*:[[:space:]]*\"${pane}\"" "$state_dir"/*.json 2>/dev/null)
+    [ ${#files[@]} -gt 0 ] || return 1
+    jq -s 'max_by(.status_since)' "${files[@]}" 2>/dev/null
+}
+
+# A Stop after the turn began: waiting with no tool (a dialog is waiting *with* one),
+# or the idle_prompt notification claude sends a while after a Stop.
+turn_ended() {
+    pane_state | jq -e --arg start "$start" \
+        '.status_since > $start and ((.status == "waiting" and .current_tool == null) or .current_tool == "idle_prompt")' \
+        >/dev/null 2>&1
+}
+
+# A turn begun since the stamp: any state after it but a session start's idle (a session
+# resumed after the stamp hasn't taken its prompt). A turn that began and ended counts too.
+turn_started() {
+    pane_state | jq -e --arg start "$start" '.status_since > $start and .status != "idle"' >/dev/null 2>&1
+}
+
+# The pane alone, not swarm_worker_alive's tag: this only reads its state, and the laptop's inbox
+# asks it about existing sessions too (untagged), which a tag check would call gone
+pane_alive() { swarm_pane_exists local "$pane"; }
+
+# Liveness is read first and acted on last: the launcher writes the error file
+# before the pane closes, so a pane found gone always has its reason read here.
+tries=$((boot_timeout * 2))
+while :; do
+    alive=true
+    pane_alive || alive=false
+    if [ -f "$error_file" ]; then
+        cat "$error_file" >&2
+        exit 1
+    fi
+    if $started; then turn_started && exit 0; else turn_ended && exit 0; fi
+    if ! $alive; then
+        echo "ERROR: ${name}'s pane ${pane} is gone" >&2
+        exit 1
+    fi
+    [ "$tries" -le 0 ] && break
+    tries=$((tries - 1))
+    sleep 0.5
+done
+
+last=$(pane_state | jq -r '"\(.status) (\(.current_tool // "no tool")) since \(.status_since)"' 2>/dev/null) || true
+what="to be ready"; $started && what="to start its turn"
+echo "WARNING: Timed out waiting for ${name} ${what} (${boot_timeout}s); its state: ${last:-none yet}" >&2
+exit 2

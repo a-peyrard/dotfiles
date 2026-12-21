@@ -1,0 +1,490 @@
+#!/usr/bin/env bash
+# agent-metrics-test — muse's and codex's context on a pane border line, and the TUI's metrics (F13)
+# Covers: agent-status-bar agent-sessions-tui
+#
+# Usage: agent-metrics-test              Run all scenarios
+#        agent-metrics-test <name>       Run a specific scenario
+#        agent-metrics-test --list       List available scenarios
+#
+# Muse's footer can't show its context, and codex's doesn't by default, so the status bar
+# computes it from the transcript the hooks name (agent_sessions_common.muse_usage,
+# codex_usage), puts it in the pane option @agent_ctx, and turns on a bottom border line
+# in the windows holding such a pane. Everything runs on a private tmux server; the agents
+# are sleeps named claude, muse or codex; HOME is a sandbox holding the state files, a
+# transcript and muse's model catalog.
+# The live scenarios (agent-sessions-test --live agent-metrics-test, or by name) run a
+# real, quiet muse or codex instead: our line against its /status after each prompt
+# (muse: two, codex: three); each read is saved as a fixture candidate under
+# ~/.cache/agent-sessions/fixture-candidates/<runtime>-<version>/ (pass or fail), ready to
+# become agent-metrics-fixtures/<runtime>-<version>/ (R3, README step 12).
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-metrics-test
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+fresh() {
+    suite_teardown
+    private_tmux_reset
+    T="$(mktemp -d)"
+    mkdir -p "$T/agents" "$T/home/.local/share/muse/model-catalog"
+    echo '{"rows": [{"model_id": "spark", "context_limit": 1007997}]}' \
+        > "$T/home/.local/share/muse/model-catalog/c.json"
+    tmux new-session -d -s m -x 200 -y 50
+}
+
+# agent_pane <comm> [<window target>] — PANE: a pane whose process parents a sleep named
+# <comm>, in a new window (or split into <window target>); waits for that child
+PANE=""
+agent_pane() {
+    local pane_pid
+    ln -sf "$(command -v sleep)" "$T/agents/$1"
+    if [ -n "${2:-}" ]; then
+        PANE=$(tmux split-window -d -t "$2" -P -F '#{pane_id}' "bash -c '\"$T/agents/$1\" 600; true'")
+    else
+        PANE=$(tmux new-window -d -t m: -P -F '#{pane_id}' "bash -c '\"$T/agents/$1\" 600; true'")
+    fi
+    pane_pid=$(tmux display-message -t "$PANE" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"$1\"' | grep -q ." 30 || true
+}
+
+# state <pane> <session> [muse] — a waiting state file for the pane (runtime muse with
+# "muse": muse 1.4.1 sends no transcript_path, the transcript is found by session id)
+state() {
+    local dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    jq -n --arg p "$1" --arg s "$2" --arg rt "${3:-}" \
+        '{session_id: $s, pane_id: $p, status: "waiting", status_since: "2026-09-30T10:00:00Z", current_tool: null}
+         + (if $rt == "" then {} else {runtime: $rt} end)' > "$dir/$2.json"
+}
+
+# transcript <session> — the path of the session's muse transcript, in muse's layout
+transcript() { mkdir -p "$T/home/.local/share/muse/sessions/2026/09/30/$1"; echo "$T/home/.local/share/muse/sessions/2026/09/30/$1/session.jsonl"; }
+
+# ev <transcript> <event json> — one muse transcript line; prompt <transcript> — a user
+# prompt, as muse 1.4.1 records it
+ev() { printf '{"payload": {"event": %s}}\n' "$2" >> "$1"; }
+prompt() { echo '{"payload_type": "runtime.user_intent.accepted", "payload": {"semantic_kind": {"kind": "chat"}}}' >> "$1"; }
+
+bar() { HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true; }
+win() { tmux display-message -t "$1" -p '#{window_id}'; }
+wopt() { tmux show-options -wqv -t "$1" "$2"; }                 # the window's own value only
+popt() { tmux show-options -pqv -t "$1" @agent_ctx; }
+
+scenario_the_status_bar_shows_muse_s_context_on_a_pane_border() {
+    echo "Scenario: the status bar puts a muse pane's context in @agent_ctx and turns on a bottom border line in its window only; it follows the transcript, and takes the line away when muse goes"
+
+    # given: window A: a muse pane (a transcript: two prompts, a call at 49987 tokens) and a
+    # claude pane; window B: claude alone; window C: a border the user set by hand
+    fresh
+    local tr; tr=$(transcript s-muse)
+    prompt "$tr"
+    ev "$tr" '{"kind": "model_completed", "model": "spark", "usage": {"input_tokens": 12000}}'
+    prompt "$tr"
+    ev "$tr" '{"kind": "model_completed", "model": "spark", "usage": {"input_tokens": 49987}}'
+    agent_pane muse; local muse="$PANE"; state "$muse" s-muse muse
+    agent_pane claude "$muse"; local claude_a="$PANE"; state "$claude_a" s-ca
+    agent_pane claude; local claude_b="$PANE"; state "$claude_b" s-cb
+    local user_win; user_win=$(tmux new-window -d -t m: -P -F '#{window_id}' "sleep 600")
+    tmux set-window-option -t "$user_win" pane-border-status top
+
+    # when
+    bar
+
+    # then
+    check "the muse pane's context, like /status (got: $(popt "$muse"))" \
+        '[ "$(popt "$muse")" = "context 5% used · 50.0K / 1008K · 2 turns" ]'
+    check "its window: a bottom border line" '[ "$(wopt "$muse" pane-border-status)" = bottom ]'
+    check "whose format shows it (style tags aside)" \
+        '[ "$(tmux display-message -t "$muse" -p "#{T:pane-border-format}" | sed "s/#\[[^]]*\]//g")" = " context 5% used · 50.0K / 1008K · 2 turns " ]'
+    check "the claude pane beside it: no context, a bare line (its number and title were noise: Augustin, 2026-11-10)" \
+        '[ -z "$(popt "$claude_a")" ] && [ -z "$(tmux display-message -t "$claude_a" -p "#{T:pane-border-format}")" ]'
+    check "claude's own window: untouched" '[ -z "$(wopt "$claude_b" pane-border-status)" ]'
+    check "the user's own border: untouched" '[ "$(wopt "$user_win" pane-border-status)" = top ]'
+
+    # when: a run with nothing changed, the line's format marked by hand to see a rewrite
+    tmux set-window-option -t "$muse" pane-border-format SENTINEL
+    bar
+
+    # then
+    check "a window already lined isn't written again (an option write redraws every client: the cursor blinked, 2026-12-02)" \
+        '[ "$(wopt "$muse" pane-border-format)" = SENTINEL ]'
+
+    # when: another prompt and model call
+    prompt "$tr"
+    ev "$tr" '{"kind": "model_completed", "model": "spark", "usage": {"input_tokens": 120000}}'
+    bar
+
+    # then
+    check "it follows the transcript (got: $(popt "$muse"))" \
+        '[ "$(popt "$muse")" = "context 12% used · 120K / 1008K · 3 turns" ]'
+    check "reading only what was appended: the offset it keeps is the transcript's size" \
+        '[ "$(jq --arg t "$tr" ".[\$t].offset" "$T/home/.cache/agent-sessions/transcript-usage.json")" = "$(stat -c %s "$tr")" ]'
+    jq -n --arg t "$tr" --argjson o "$(stat -c %s "$tr")" \
+        --argjson v "$(PYTHONPATH="$BIN_DIR" python3 -c 'import agent_sessions_common as c; print(c.MUSE_USAGE_RULES)')" \
+        '{($t): {v: $v, offset: $o, used: 30000, model: "spark", turns: 7}}' \
+        > "$T/home/.cache/agent-sessions/transcript-usage.json"
+    bar
+    check "and it goes on from what it kept (a planted 7 turns shows)" \
+        '[ "$(popt "$muse")" = "context 3% used · 30.0K / 1008K · 7 turns" ]'
+
+    # when: muse goes (its pane closes), claude stays
+    tmux kill-pane -t "$muse"
+    bar
+
+    # then
+    check "the line goes with it" '[ -z "$(wopt "$claude_a" pane-border-status)" ] && [ -z "$(wopt "$claude_a" pane-border-format)" ]'
+    check "the user's own border: still untouched" '[ "$(wopt "$user_win" pane-border-status)" = top ]'
+}
+
+scenario_a_muse_pane_that_exits_to_a_shell_loses_its_context() {
+    echo "Scenario: a muse pane that goes back to a shell drops @agent_ctx, and its window loses the line"
+
+    # given: a muse pane with a context, shown
+    fresh
+    local tr; tr=$(transcript s-muse)
+    ev "$tr" '{"kind": "model_completed", "model": "spark", "usage": {"input_tokens": 49987}}'
+    ln -sf "$(command -v sleep)" "$T/agents/muse"
+    local muse; muse=$(tmux new-window -d -t m: -P -F '#{pane_id}' "bash -c '\"$T/agents/muse\" 600; sleep 600'")
+    wait_for "ps -eo ppid=,comm= | awk -v p=$(tmux display-message -t "$muse" -p '#{pane_pid}') '\$1 == p && \$2 == \"muse\"' | grep -q ." 30 || true
+    state "$muse" s-muse muse
+    bar
+    check "shown first (got: $(popt "$muse"))" '[ -n "$(popt "$muse")" ]'
+
+    # when: muse exits, the pane's shell stays
+    pkill -P "$(tmux display-message -t "$muse" -p '#{pane_pid}')" -x muse || true
+    wait_for "! ps -eo ppid=,comm= | awk -v p=$(tmux display-message -t "$muse" -p '#{pane_pid}') '\$2 == \"muse\"' | grep -q ." 30 || true
+    bar
+
+    # then
+    check "the pane is still there, on its shell" 'tmux list-panes -a -F "#{pane_id}" | grep -qx "$muse"'
+    check "no context left on the pane" '[ -z "$(popt "$muse")" ]'
+    check "no line" '[ -z "$(wopt "$muse" pane-border-status)" ]'
+}
+
+# codex_state <pane> <session> [<rollout>] — a waiting codex state file for the pane, naming
+# its rollout as codex's hooks do (transcript_path), or none
+codex_state() {
+    local dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    jq -n --arg p "$1" --arg s "$2" --arg tp "${3:-}" \
+        '{session_id: $s, pane_id: $p, status: "waiting", status_since: "2026-11-09T10:00:00Z", current_tool: null, runtime: "codex"}
+         + (if $tp == "" then {} else {transcript_path: $tp} end)' > "$dir/$2.json"
+}
+
+# codex_prompt <rollout> — a user prompt; codex_count <rollout> <total tokens> — a model
+# call's token count, in a 258400 window
+codex_prompt() { echo '{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage"}}}' >> "$1"; }
+codex_count() {
+    printf '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":%s},"model_context_window":258400}}}\n' "$2" >> "$1"
+}
+
+scenario_the_status_bar_shows_codex_s_context_on_a_pane_border() {
+    echo "Scenario: the status bar puts a codex pane's context, read from the rollout its state names, in @agent_ctx and turns on its window's bottom border line, as for muse; it follows the rollout; a codex whose state names no rollout gets none (README step 13)"
+
+    # given: window A: a codex pane (two prompts, the last call at 16956 tokens); window B: a
+    # codex whose state names no rollout (no hooks' call yet)
+    fresh
+    local tr="$T/rollout.jsonl"
+    codex_prompt "$tr"; codex_count "$tr" 15616
+    codex_prompt "$tr"; codex_count "$tr" 16956
+    agent_pane codex; local codex="$PANE"; codex_state "$codex" s-codex "$tr"
+    agent_pane codex; local bare="$PANE"; codex_state "$bare" s-bare
+
+    # when
+    bar
+
+    # then
+    check "the codex pane's context, like /status's 98% left (got: $(popt "$codex"))" \
+        '[ "$(popt "$codex")" = "context 2% used · 17.0K / 258K · 2 turns" ]'
+    check "its window: a bottom border line showing it" \
+        '[ "$(wopt "$codex" pane-border-status)" = bottom ] && [ "$(tmux display-message -t "$codex" -p "#{T:pane-border-format}" | sed "s/#\[[^]]*\]//g")" = " context 2% used · 17.0K / 258K · 2 turns " ]'
+    check "no rollout named: no context, no line" '[ -z "$(popt "$bare")" ] && [ -z "$(wopt "$bare" pane-border-status)" ]'
+
+    # when: another prompt and call
+    codex_prompt "$tr"; codex_count "$tr" 40000
+    bar
+
+    # then
+    check "it follows the rollout (got: $(popt "$codex"))" '[ "$(popt "$codex")" = "context 11% used · 40.0K / 258K · 3 turns" ]'
+    check "reading only what was appended: the offset it keeps is the rollout's size" \
+        '[ "$(jq --arg t "$tr" ".[\$t].offset" "$T/home/.cache/agent-sessions/transcript-usage.json")" = "$(stat -c %s "$tr")" ]'
+}
+
+# tui <pane> — the TUI's metrics for a pane, "<ctx>|<cost>|<turns>", after two refreshes
+tui() {
+    uv run --quiet --with 'textual>=1.0' python3 -c "import importlib.util, importlib.machinery, os, sys
+os.environ['HOME'] = '$T/home'
+loader = importlib.machinery.SourceFileLoader('tui', '$BIN_DIR/agent-sessions-tui')
+spec = importlib.util.spec_from_loader('tui', loader)
+m = importlib.util.module_from_spec(spec); sys.modules['tui'] = m; loader.exec_module(m)
+prev = {s.target: s for s in m.discover_sessions('none')}
+for s in m.discover_sessions('none', prev):
+    if s.pane_id == '$1': print(f'{s.context_pct}|{s.cost}|{s.turns}')" 2>&1
+}
+
+scenario_the_tui_shows_muse_s_context_from_its_transcript() {
+    echo "Scenario: the TUI shows a muse pane's context % and turns from its transcript"
+
+    # given: a muse pane with a transcript
+    fresh
+    local tr; tr=$(transcript s-muse)
+    prompt "$tr"
+    ev "$tr" '{"kind": "model_completed", "model": "spark", "usage": {"input_tokens": 49987}}'
+    agent_pane muse; local muse="$PANE"; state "$muse" s-muse muse
+
+    # when/then
+    check "muse: 5% and 1 turn (got: $(tui "$muse"))" '[ "$(tui "$muse")" = "5%||1" ]'
+}
+
+scenario_the_tui_shows_codex_s_context_from_its_rollout() {
+    echo "Scenario: the TUI shows a codex pane's context % (as codex's /status counts it) and turns from the rollout its state names; none without a rollout (README step 13)"
+
+    # given: a codex pane two prompts in, and one whose state names no rollout
+    fresh
+    local tr="$T/rollout.jsonl"
+    codex_prompt "$tr"; codex_count "$tr" 15616
+    codex_prompt "$tr"; codex_count "$tr" 16956
+    agent_pane codex; local codex="$PANE"; codex_state "$codex" s-codex "$tr"
+    agent_pane codex; local bare="$PANE"; codex_state "$bare" s-bare
+
+    # when/then
+    check "codex: 2% and 2 turns (got: $(tui "$codex"))" '[ "$(tui "$codex")" = "2%||2" ]'
+    check "no rollout: no metrics (got: $(tui "$bare"))" '[ "$(tui "$bare")" = "||" ]'
+}
+
+# ── Live: our line against a real muse's /status (R3) ───────────────────────
+
+# Where a live run leaves each read, ready to become a fixture (agent-metrics-fixtures/muse-<version>/)
+CANDIDATES="${XDG_CACHE_HOME:-$HOME/.cache}/agent-sessions/fixture-candidates"
+
+# agent_send <pane> <text> — type text, then Enter
+agent_send() { tmux send-keys -t "$1" -l "$2"; sleep 0.5; tmux send-keys -t "$1" Enter; }
+
+# muse_records <transcript> <pattern> — how many lines match (0 without a transcript)
+muse_records() { if [ -f "$1" ]; then grep -c -- "$2" "$1" || true; else echo 0; fi; }
+
+# muse_transcript_of <since epoch> <workspace> — the newest muse transcript of that workspace
+muse_transcript_of() {
+    python3 - "$1" "$2" <<'PY'
+import glob, os, sys
+since, work = float(sys.argv[1]), sys.argv[2]
+for f in sorted(glob.glob(os.path.expanduser("~/.local/share/muse/sessions/*/*/*/*/session.jsonl")),
+                key=os.path.getmtime, reverse=True):
+    if os.path.getmtime(f) < since:
+        break
+    with open(f, errors="replace") as fh:
+        if f'"workspace_root":"{work}"' in fh.read(50000):
+            print(f)
+            break
+PY
+}
+
+# muse_read <pane> <transcript> <name> — /status, then: the transcript cut there, our line on
+# it, /status's rows; saved as candidates (trimmed + full) under $CANDIDATES/muse-<version>/.
+# Prints "<our line>|<status USAGE>|<status CONTEXT>".
+muse_read() {
+    local pane="$1" tr="$2" name="$3" n
+    n=$(muse_records "$tr" '"command":"/status"')
+    agent_send "$pane" /status
+    wait_for "[ \$(muse_records '$tr' '\"command\":\"/status\"') -gt $n ]" 40 0.5 || true
+    sleep 1.5
+    tmux capture-pane -p -t "$pane" -S -80 > "$T/$name.screen"
+    PYTHONPATH="$BIN_DIR" python3 - "$tr" "$T/$name.screen" "$CANDIDATES" "$name" <<'PY'
+import os, re, sys
+import agent_sessions_common as c
+tr, screen, candidates, name = sys.argv[1:]
+lines = open(tr, errors="replace").read().splitlines()
+last = max((i for i, l in enumerate(lines) if '"command":"/status"' in l), default=len(lines) - 1)
+cut = lines[:last + 1]
+st = open(screen).read()
+usage = (re.findall(r"USAGE\s+(.*?)\s*│", st) or ["?"])[-1]
+context = (re.findall(r"CONTEXT\s+(.*?)\s*│", st) or ["?"])[-1]
+d = os.path.join(candidates, "muse-" + (c.muse_usage(tr).get("version") or "unknown"))
+os.makedirs(d, exist_ok=True)
+open(os.path.join(d, name + ".full.jsonl"), "w").write("".join(l + "\n" for l in cut))
+open(os.path.join(d, name + ".jsonl"), "w").write("".join(l + "\n" for l in c.muse_trim(cut)))
+rows = [r for r in (open(os.path.join(d, "status.tsv")).read().splitlines() if os.path.exists(os.path.join(d, "status.tsv")) else ["# fixture\t/status USAGE\t/status CONTEXT (a live agent-metrics-test run)"]) if not r.startswith(name + "\t")]
+open(os.path.join(d, "status.tsv"), "w").write("\n".join(rows + [f"{name}\t{usage}\t{context}"]) + "\n")
+line = c.muse_context_text(c.muse_usage(os.path.join(d, name + ".full.jsonl")), c.muse_context_limits())
+print(f"{line}|{usage}|{context}")
+PY
+}
+
+# within_status <our line> <status CONTEXT> — ok when the used % and tokens match /status
+within_status() {
+    python3 - "$1" "$2" <<'PY'
+import re, sys
+out, status = sys.argv[1:]
+m = re.fullmatch(r"context (\d+)% used · ([\d.]+)K / \S+ · \d+ turns?", out)
+s = re.match(r"(\d+)% left · ([\d.]+)K used", status)
+print("ok" if m and s and int(m[1]) == 100 - int(s[1]) and abs(float(m[2]) - float(s[2])) <= 0.3 else "no")
+PY
+}
+
+scenario_live_muse_context_matches_status() {
+    echo "Scenario (live, a real muse turn per prompt): a quiet muse (private server, an empty XDG_CONFIG_HOME: no hooks, no pings), two prompts, /status after each: our line is within 0.3K of its CONTEXT; each read is saved as a fixture candidate either way, under \$CANDIDATES/muse-<version>/ (R3)"
+
+    # given: muse past its first-run dialogs (trust the workspace; plugin hooks: not trusted)
+    fresh
+    if ! command -v muse >/dev/null; then check "muse is installed" false; return; fi
+    mkdir -p "$T/xdg" "$T/work"
+    local since pane tr="" i screen
+    since=$(date +%s)
+    pane=$(tmux new-session -d -P -F '#{pane_id}' -s live -x 160 -y 45 -c "$T/work" "env XDG_CONFIG_HOME=$T/xdg muse")
+    for i in $(seq 1 90); do
+        screen=$(tmux capture-pane -p -t "$pane" 2>/dev/null || true)
+        if [[ "$screen" == *"Do you trust this workspace?"* ]]; then tmux send-keys -t "$pane" 1; sleep 0.5; tmux send-keys -t "$pane" Enter; sleep 2
+        elif [[ "$screen" == *"Review plugin hooks"* ]]; then tmux send-keys -t "$pane" Escape; sleep 2
+        elif [[ "$screen" == *"Muse Code "*"❯"* ]]; then break
+        fi
+        sleep 1
+    done
+    check "muse is at its composer" '[[ "$screen" == *"❯"* ]]'
+
+    # when: a first prompt, its turn done (muse's "terminal: completed"), /status
+    agent_send "$pane" "Reply with just the word ok."
+    wait_for "[ -n \"\$(muse_transcript_of $since $T/work)\" ]" 60 1 || true
+    tr=$(muse_transcript_of "$since" "$T/work")
+    wait_for "[ \$(muse_records '$tr' '\"terminal\":\"completed\"') -ge 1 ]" 120 1 || true
+    local first second
+    first=$(muse_read "$pane" "$tr" first-turn)
+
+    # when: a second prompt (muse 1.4.4 changed its rule there), /status
+    agent_send "$pane" "Now reply with just the word yes."
+    wait_for "[ \$(muse_records '$tr' '\"terminal\":\"completed\"') -ge 2 ]" 120 1 || true
+    second=$(muse_read "$pane" "$tr" second-turn)
+
+    # then
+    local v; v=$(PYTHONPATH="$BIN_DIR" python3 -c "import agent_sessions_common as c; print(c.muse_usage('$tr').get('version'))" 2>/dev/null || true)
+    echo "  muse $v; candidates: $CANDIDATES/muse-$v/"
+    check "the transcript ($tr)" '[ -f "$tr" ]'
+    check "first prompt: '${first%%|*}' (/status: ${first##*|})" '[ "$(within_status "${first%%|*}" "${first##*|}")" = ok ]'
+    check "second prompt: '${second%%|*}' (/status: ${second##*|})" '[ "$(within_status "${second%%|*}" "${second##*|}")" = ok ]'
+    local f fresh_files=0
+    for f in first-turn.jsonl first-turn.full.jsonl second-turn.jsonl second-turn.full.jsonl status.tsv; do
+        [ -s "$CANDIDATES/muse-$v/$f" ] && [ "$(stat -c %Y "$CANDIDATES/muse-$v/$f")" -ge "$since" ] && fresh_files=$((fresh_files + 1))
+    done
+    check "both reads saved by this run as candidates, trimmed and full, with /status's rows ($fresh_files/5 files)" \
+        '[ $fresh_files -eq 5 ] && grep -q "^second-turn	" "$CANDIDATES/muse-$v/status.tsv"'
+}
+
+# ── Live: our line against a real codex's /status (README step 12) ──────────
+
+# codex_records <rollout> <pattern> — how many lines match (0 without a rollout)
+codex_records() { if [ -f "$1" ]; then grep -c -- "$2" "$1" || true; else echo 0; fi; }
+
+# codex_read <pane> <rollout> <name> — /status, then: the rollout as it is (/status writes
+# nothing there), our line on it, /status's rows; saved as candidates (trimmed + full) under
+# $CANDIDATES/codex-<version>/. Prints "<our line>|<status Token usage>|<status Context window>".
+# codex 0.175's /status is a panel over the composer (tabs, "esc close"; its Context window drawn
+# as "[███░] 97% left (…)"): Esc closes it, or the next prompt goes into it; the bar is dropped.
+codex_read() {
+    local pane="$1" tr="$2" name="$3" n
+    n=$(tmux capture-pane -p -t "$pane" -S -3000 | grep -c "Context window:" || true)
+    agent_send "$pane" /status
+    wait_for "[ \$(tmux capture-pane -p -t '$pane' -S -3000 | grep -c 'Context window:') -gt $n ]" 20 0.5 || true
+    tmux capture-pane -p -t "$pane" -S -200 > "$T/$name.screen"
+    tmux send-keys -t "$pane" Escape
+    PYTHONPATH="$BIN_DIR" python3 - "$tr" "$T/$name.screen" "$CANDIDATES" "$name" <<'PY'
+import os, re, sys
+import agent_sessions_common as c
+tr, screen, candidates, name = sys.argv[1:]
+lines = open(tr, errors="replace").read().splitlines()
+st = open(screen).read()
+usage = (re.findall(r"Token usage:\s+(.*?)\s*(?:│|$)", st, re.M) or ["?"])[-1]
+context = (re.findall(r"Context window:\s+(?:\[[^\]]*\]\s*)?(.*?)\s*(?:│|$)", st, re.M) or ["?"])[-1]
+d = os.path.join(candidates, "codex-" + (c.codex_usage(tr).get("version") or "unknown"))
+os.makedirs(d, exist_ok=True)
+open(os.path.join(d, name + ".full.jsonl"), "w").write("".join(l + "\n" for l in lines))
+open(os.path.join(d, name + ".jsonl"), "w").write("".join(l + "\n" for l in c.codex_trim(lines)))
+rows = [r for r in (open(os.path.join(d, "status.tsv")).read().splitlines() if os.path.exists(os.path.join(d, "status.tsv")) else ["# fixture\t/status Token usage\t/status Context window (a live agent-metrics-test run)"]) if not r.startswith(name + "\t")]
+open(os.path.join(d, "status.tsv"), "w").write("\n".join(rows + [f"{name}\t{usage}\t{context}"]) + "\n")
+line = c.codex_context_text(c.codex_usage(os.path.join(d, name + ".jsonl")))
+print(f"{line}|{usage}|{context}")
+PY
+}
+
+# codex_matches_status <our line> <status Context window> — ok when the used % is 100 - its %
+# left and the tokens and window are its own, to their last digit
+codex_matches_status() {
+    python3 - "$1" "$2" <<'PY'
+import re, sys
+out, status = sys.argv[1:]
+m = re.fullmatch(r"context (\d+)% used · ([\d.]+)K / ([\d.]+)K · \d+ turns?", out)
+s = re.fullmatch(r"(\d+)% left \(([\d.]+)K used / ([\d.]+)K\)", status)
+print("ok" if m and s and int(m[1]) == 100 - int(s[1]) and abs(float(m[2]) - float(s[2])) < 0.05
+      and float(m[3]) == float(s[3]) else "no")
+PY
+}
+
+scenario_live_codex_context_matches_status() {
+    echo "Scenario (live, a real codex turn per prompt): a quiet codex (private server, a throwaway CODEX_HOME: no hooks of ours, no pings), three prompts (a short reply; a long output, so the total isn't the input; a reasoning question, so reasoning counts), /status after each: our line is its Context window to the last digit; each read is saved as a fixture candidate either way, under \$CANDIDATES/codex-<version>/ (README step 12)"
+
+    # given: codex past its folder-trust dialog
+    fresh
+    if ! command -v codex >/dev/null; then check "codex is installed" false; return; fi
+    mkdir -p "$T/codex-home" "$T/work"
+    local since pane tr="" i screen
+    since=$(date +%s)
+    pane=$(tmux new-session -d -P -F '#{pane_id}' -s live -x 160 -y 45 -c "$T/work" "env CODEX_HOME=$T/codex-home SWARM_QUIET=1 codex")
+    for i in $(seq 1 90); do
+        screen=$(tmux capture-pane -p -t "$pane" 2>/dev/null || true)
+        if [[ "$screen" == *"Trust this folder?"* ]]; then tmux send-keys -t "$pane" Enter; sleep 2
+        elif [[ "$screen" == *"OpenAI Codex"*$'\n› '* ]]; then break
+        fi
+        sleep 1
+    done
+    check "codex is at its composer" '[[ "$screen" == *$'"'"'\n› '"'"'* ]]'
+
+    # when: each prompt, its turn done (a task_complete in the rollout), /status
+    local name prompt n=0 reads=()
+    for name in short-reply long-output reasoning; do
+        case "$name" in
+            short-reply) prompt="Reply with just the word ok." ;;
+            long-output) prompt="Write the whole numbers from 1 to 400, separated by single spaces, on one line, and nothing else. Don't use any tool." ;;
+            reasoning) prompt="Without using any tool, work it out step by step in your head: how many prime numbers are there between 1000 and 1200? Reply with just the number." ;;
+        esac
+        n=$((n + 1))
+        agent_send "$pane" "$prompt"
+        wait_for "ls $T/codex-home/sessions/*/*/*/rollout-*.jsonl >/dev/null 2>&1" 60 1 || true
+        # no rollout (seen once, 2026-11-13: the first prompt left none within 60 s): the checks
+        # below fail and say so, rather than ls's exit 2 ending the whole run (pipefail)
+        tr=$(ls "$T"/codex-home/sessions/*/*/*/rollout-*.jsonl 2>/dev/null | head -1 || true)
+        wait_for "[ \$(codex_records '$tr' '\"type\":\"task_complete\"') -ge $n ]" 120 1 || true
+        reads+=("$name|$(codex_read "$pane" "$tr" "$name")")
+    done
+
+    # then
+    local v read line context output
+    v=$(PYTHONPATH="$BIN_DIR" python3 -c "import agent_sessions_common as c; print(c.codex_usage('$tr').get('version'))" 2>/dev/null || true)
+    echo "  codex $v; candidates: $CANDIDATES/codex-$v/"
+    check "the rollout ($tr)" '[ -f "$tr" ]'
+    for read in "${reads[@]}"; do
+        name="${read%%|*}"; line=$(cut -d'|' -f2 <<< "$read"); context="${read##*|}"
+        check "$name: '$line' (/status: $context)" '[ "$(codex_matches_status "$line" "$context")" = ok ]'
+    done
+    output=$(jq -s '[.[] | select(.payload.type == "token_count" and .payload.info != null)] | last | .payload.info.last_token_usage.output_tokens' \
+        "$CANDIDATES/codex-$v/long-output.jsonl" 2>/dev/null || echo 0)
+    check "the long output's call wrote 300 tokens at least, so its total isn't its input (got $output)" '[ "${output:-0}" -ge 300 ]'
+    local reasoned
+    reasoned=$(jq -s '[.[] | select(.payload.type == "token_count" and .payload.info != null)] | last | .payload.info.last_token_usage.reasoning_output_tokens' \
+        "$CANDIDATES/codex-$v/reasoning.jsonl" 2>/dev/null || echo 0)
+    check "the reasoning question's call reasoned, so its match counts reasoning tokens (got $reasoned)" '[ "${reasoned:-0}" -gt 0 ]'
+    local f saved=0
+    for f in short-reply long-output reasoning; do
+        [ -s "$CANDIDATES/codex-$v/$f.jsonl" ] && [ "$(stat -c %Y "$CANDIDATES/codex-$v/$f.jsonl")" -ge "$since" ] \
+            && [ -s "$CANDIDATES/codex-$v/$f.full.jsonl" ] && saved=$((saved + 1))
+    done
+    check "the three reads saved by this run as candidates, trimmed and full, with /status's rows ($saved/3)" \
+        '[ $saved -eq 3 ] && grep -q "^reasoning	" "$CANDIDATES/codex-$v/status.tsv"'
+
+    # cleanup: codex quits before the server goes
+    agent_send "$pane" /quit
+    wait_for "! ps -eo ppid=,comm= | awk -v p=$(tmux display-message -t "$pane" -p '#{pane_pid}' 2>/dev/null || echo 0) '\$1 == p && \$2 == \"codex\"' | grep -q ." 15 || true
+}
+
+run_suite "agent-metrics tests" "$@"

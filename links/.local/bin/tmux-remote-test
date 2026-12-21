@@ -1,0 +1,1014 @@
+#!/usr/bin/env bash
+# tmux-remote-test — scenario tests for tmux-remote's connection self-heal (F16) and
+# Covers: tmux-remote agent-status-bar
+# its server registry (F20)
+#
+# Usage: tmux-remote-test              Run all scenarios
+#        tmux-remote-test <name>       Run a specific scenario
+#        tmux-remote-test --list       List available scenarios
+#
+# Each scenario is a function named scenario_<name>. Nothing here opens a real
+# SSH connection or touches your tmux server: `ssh`, `ssh-add` and (for the
+# status-bar scenarios) `tmux-remote` are PATH shims, agent sockets are fake
+# unix sockets in a temp dir, and servers are *.invalid hosts.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+TR="$BIN_DIR/tmux-remote"
+SB="$BIN_DIR/agent-status-bar"
+
+# Per-scenario sandbox: $T/bin (shims, first on PATH), $T/state (shim state),
+# $T/log (every shim call), $T/home (HOME for the status bar's cache).
+T=""
+new_sandbox() {
+    T="$(mktemp -d)"
+    mkdir -p "$T/bin" "$T/state" "$T/home"
+    : > "$T/log"
+
+    # Fake ssh: logs "SOCK=<agent> <args>". `-O check <host>` (after any -o
+    # options) succeeds iff a master marker exists. `-fN <host>` opens the master
+    # iff the agent socket is the live one; hosts listed in state/unreachable
+    # time out instead.
+    cat > "$T/bin/ssh" <<'EOF'
+#!/bin/bash
+S="$(dirname "$0")/../state"
+echo "SOCK=${SSH_AUTH_SOCK:-} $*" >> "$(dirname "$0")/../log"
+host="${!#}"
+# through a tunnel the destination is localhost: the connection's name says which server
+for a in "$@"; do case "$a" in ControlPath=*@*) host="${a##*@}" ;; esac; done
+case " $* " in *" -O check "*) [ -e "$S/master-$host" ]; exit $? ;; esac
+case " $* " in
+    *" -fN "*)
+        if grep -qx "$host" "$S/unreachable" 2>/dev/null; then
+            echo "ssh: connect to host $host port 22: Connection timed out" >&2; exit 255
+        fi
+        if [ -n "${SSH_AUTH_SOCK:-}" ] && [ "$SSH_AUTH_SOCK" = "$(cat "$S/live" 2>/dev/null)" ]; then
+            touch "$S/master-$host"; exit 0
+        fi
+        echo "$host: Permission denied (publickey)." >&2; exit 255 ;;
+esac
+# A command over the master: run it against the host's fake HOME, if it has one, by its login
+# shell, state/shell-<host> (bash if none; a devserver's is zsh).
+h="$host"
+sh=bash; [ -e "$S/shell-$h" ] && read -r -a sh < "$S/shell-$h"
+[ -e "$S/home-$h" ] && { HOME="$(cat "$S/home-$h")" "${sh[@]}" -c "${!#}"; exit $?; }
+exit 0
+EOF
+    # Fake ssh-add: the agent answers (exit 0) only on the live socket.
+    cat > "$T/bin/ssh-add" <<'EOF'
+#!/bin/bash
+S="$(dirname "$0")/../state"
+[ -n "${SSH_AUTH_SOCK:-}" ] && [ "$SSH_AUTH_SOCK" = "$(cat "$S/live" 2>/dev/null)" ] && exit 0
+exit 2
+EOF
+    # Runs its args as a child, so "fakeagent" sits in the process ancestry the
+    # way claude/muse do for a real agent session.
+    printf '#!/bin/bash\n"$@"\n' > "$T/bin/fakeagent"
+    chmod +x "$T/bin/"*
+}
+
+cleanup_sandbox() { [ -n "$T" ] && rm -rf "$T"; T=""; }
+suite_teardown() { cleanup_sandbox; }
+
+# A real (listening-free) unix socket file, so `[ -S ]` holds.
+make_sock() {
+    mkdir -p "$(dirname "$1")"
+    python3 -c 'import socket,sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$1"
+}
+
+# tmux-remote inside the sandbox. We ARE an agent session (tests run under
+# claude), so the ancestry guard is pointed at a comm that isn't in our chain.
+tr_run() {
+    PATH="$T/bin:$PATH" \
+        TMUX_REMOTE_SERVERS="${SERVERS_OVERRIDE:-fake1:fake1.invalid fake2:fake2.invalid}" \
+        TMUX_REMOTE_AGENT_GLOBS="$T/sock/*/sock" \
+        TMUX_REMOTE_AGENT_COMMS="${AGENT_COMMS_OVERRIDE:-no-such-agent}" \
+        SSH_AUTH_SOCK="${SOCK_OVERRIDE:-}" \
+        "$@"
+}
+
+connect_attempts() { grep -c -- ' -fN ' "$T/log" || true; }
+
+# ============================================================================
+# tmux-remote connect
+# ============================================================================
+
+scenario_connect_uses_newest_live_agent() {
+    echo "Scenario: connect opens the down master with the live agent socket, in BatchMode"
+
+    # given: fake2's master is down; two forwarded sockets, only the older one live
+    new_sandbox
+    make_sock "$T/sock/a/sock"; sleep 0.05; make_sock "$T/sock/b/sock"
+    echo "$T/sock/a/sock" > "$T/state/live"
+    touch "$T/state/master-fake1.invalid"
+
+    # when
+    local out rc=0
+    out="$(tr_run "$TR" connect --batch --all 2>&1)" || rc=$?
+
+    # then
+    check "exit 0 once every master is up" '[ "$rc" -eq 0 ]'
+    check "connected with the live socket, not the newest dead one" \
+        'grep -q "^SOCK=$T/sock/a/sock .*-o BatchMode=yes.* -fN fake2.invalid$" "$T/log"'
+    check "didn't reconnect the live master" '! grep -q -- "-fN fake1.invalid" "$T/log"'
+    check "reports fake2 connected" 'echo "$out" | grep -q "\[fake2\] connected"'
+    check "fake2 master now up" '[ -e "$T/state/master-fake2.invalid" ]'
+    cleanup_sandbox
+}
+
+scenario_connect_prefers_live_ssh_auth_sock() {
+    echo "Scenario: connect uses \$SSH_AUTH_SOCK when it still answers"
+
+    # given: $SSH_AUTH_SOCK and a newer globbed socket both answer
+    new_sandbox
+    make_sock "$T/own/agent.sock"; sleep 0.05; make_sock "$T/sock/x/sock"
+    echo "$T/own/agent.sock" > "$T/state/live"
+    printf '#!/bin/bash\nexit 0\n' > "$T/bin/ssh-add"
+
+    # when
+    SOCK_OVERRIDE="$T/own/agent.sock" tr_run "$TR" connect --batch fake2 >/dev/null 2>&1 || true
+
+    # then
+    check "used \$SSH_AUTH_SOCK" 'grep -q "^SOCK=$T/own/agent.sock .* -fN fake2.invalid$" "$T/log"'
+    cleanup_sandbox
+}
+
+scenario_connect_no_live_agent_batch() {
+    echo "Scenario: connect --batch with no live agent exits 3 (auth needed) without dialing"
+
+    # given: a dead socket only
+    new_sandbox
+    make_sock "$T/sock/a/sock"
+
+    # when
+    local out rc=0
+    out="$(tr_run "$TR" connect --batch fake2 2>&1)" || rc=$?
+
+    # then
+    check "exit 3" '[ "$rc" -eq 3 ]'
+    check "no connect attempted" '[ "$(connect_attempts)" -eq 0 ]'
+    check "says auth needed and how to fix it" 'echo "$out" | grep -q "auth needed.*prefix C"'
+    cleanup_sandbox
+}
+
+scenario_connect_key_rejected_is_auth() {
+    echo "Scenario: a rejected key is 'auth needed' (3), not 'unreachable'"
+
+    # given: a live agent whose key the remote rejects (the shim rejects any non-live socket,
+    # so point the live marker elsewhere after find_live_agent has picked this one)
+    new_sandbox
+    make_sock "$T/sock/a/sock"
+    echo "$T/sock/a/sock" > "$T/state/live"
+    cat > "$T/bin/ssh-add" <<'EOF'
+#!/bin/bash
+exit 0
+EOF
+    chmod +x "$T/bin/ssh-add"
+    echo "somewhere-else" > "$T/state/live"
+
+    # when
+    local rc=0
+    tr_run "$TR" connect --batch fake2 >/dev/null 2>&1 || rc=$?
+
+    # then
+    check "exit 3" '[ "$rc" -eq 3 ]'
+    cleanup_sandbox
+}
+
+scenario_connect_unreachable() {
+    echo "Scenario: connect to an unreachable host exits 1 and says so"
+
+    # given: a live agent, but fake2 times out
+    new_sandbox
+    make_sock "$T/sock/a/sock"
+    echo "$T/sock/a/sock" > "$T/state/live"
+    echo "fake2.invalid" > "$T/state/unreachable"
+
+    # when
+    local out rc=0
+    out="$(tr_run "$TR" connect --batch fake2 2>&1)" || rc=$?
+
+    # then
+    check "exit 1" '[ "$rc" -eq 1 ]'
+    check "says unreachable" 'echo "$out" | grep -q "\[fake2\] unreachable"'
+    cleanup_sandbox
+}
+
+scenario_connect_refused_inside_agent() {
+    echo "Scenario: connect refuses to open connections from inside an agent session"
+
+    # given: a live agent and a down master, but the caller descends from an agent process
+    new_sandbox
+    make_sock "$T/sock/a/sock"
+    echo "$T/sock/a/sock" > "$T/state/live"
+
+    # when
+    local out rc=0
+    out="$(AGENT_COMMS_OVERRIDE="fakeagent" tr_run "$T/bin/fakeagent" "$TR" connect --batch fake2 2>&1)" || rc=$?
+
+    # then
+    check "exit 2" '[ "$rc" -eq 2 ]'
+    check "no connect attempted" '[ "$(connect_attempts)" -eq 0 ]'
+    check "points at prefix C" 'echo "$out" | grep -q "prefix C"'
+    cleanup_sandbox
+}
+
+scenario_connect_refused_inside_agent_where_ps_prints_paths() {
+    echo "Scenario: the agent guard also fires where ps prints full paths (macOS: /usr/local/bin/claude_code/native/claude), not only bare names"
+
+    # given: a ps that prints each process's name as a full path, as macOS's does
+    new_sandbox
+    make_sock "$T/sock/a/sock"
+    echo "$T/sock/a/sock" > "$T/state/live"
+    local real_ps; real_ps="$(command -v ps)"
+    cat > "$T/bin/ps" <<EOF
+#!/bin/bash
+"$real_ps" "\$@" | awk '{ p = \$1; \$1 = ""; sub(/^ /, ""); print p, "/opt/fake/bin/" \$0 }'
+EOF
+    chmod +x "$T/bin/ps"
+    local own; own="$("$T/bin/ps" -o ppid=,comm= -p $$)"
+    check "the fake ps prints paths (got: $own)" '[[ "$own" == *" /opt/fake/bin/"* ]]'
+
+    # when: connect, from under an agent process
+    local out rc=0
+    out="$(AGENT_COMMS_OVERRIDE="fakeagent" tr_run "$T/bin/fakeagent" "$TR" connect --batch fake2 2>&1)" || rc=$?
+
+    # then
+    check "exit 2 (got $rc)" '[ "$rc" -eq 2 ]'
+    check "no connect attempted" '[ "$(connect_attempts)" -eq 0 ]'
+    cleanup_sandbox
+}
+
+scenario_connect_skips_while_locked() {
+    echo "Scenario: a connect already in flight for a host isn't duplicated"
+
+    # given: another connect holds fake2's lock
+    new_sandbox
+    make_sock "$T/sock/a/sock"
+    echo "$T/sock/a/sock" > "$T/state/live"
+    local lock="/tmp/ssh-ctrl-${USER}@fake2.invalid.connect-lock"
+    exec 8>"$lock"; flock 8
+
+    # when
+    local out rc=0
+    out="$(tr_run "$TR" connect --batch fake2 2>&1)" || rc=$?
+    exec 8>&-; rm -f "$lock"
+
+    # then
+    check "no second connect" '[ "$(connect_attempts)" -eq 0 ]'
+    check "says in progress" 'echo "$out" | grep -q "in progress"'
+    cleanup_sandbox
+}
+
+scenario_exec_stays_reuse_only() {
+    echo "Scenario: exec against a down master fails fast and never dials (agents' path)"
+
+    # given: a live agent is available, fake2's master is down
+    new_sandbox
+    make_sock "$T/sock/a/sock"
+    echo "$T/sock/a/sock" > "$T/state/live"
+
+    # when
+    local rc=0
+    tr_run "$TR" exec fake2 "true" >/dev/null 2>&1 || rc=$?
+
+    # then
+    check "exec fails" '[ "$rc" -ne 0 ]'
+    check "no connect attempted" '[ "$(connect_attempts)" -eq 0 ]'
+    cleanup_sandbox
+}
+
+scenario_every_ssh_call_names_its_connection() {
+    echo "Scenario: every ssh call names the kept-open connection itself, after its server, so no ssh config is needed (the Mac has none): opening one adds ControlMaster=yes, ControlPersist and keepalives; the others ride it with ControlMaster=no and BatchMode (never a prompt)"
+
+    # given: fake1's master up, fake2's down, a live agent to open it with
+    new_sandbox
+    make_sock "$T/sock/a/sock"
+    echo "$T/sock/a/sock" > "$T/state/live"
+    touch "$T/state/master-fake1.invalid"
+
+    # when: a command, a health check, a connect from the status bar (--batch), then
+    # one from prefix C (interactive)
+    tr_run "$TR" exec fake1 "true" >/dev/null 2>&1 || true
+    tr_run "$TR" health fake1 >/dev/null 2>&1 || true
+    tr_run "$TR" connect --batch fake2 >/dev/null 2>&1 || true
+    rm -f "$T/state/master-fake2.invalid"
+    tr_run "$TR" connect fake2 >/dev/null 2>&1 || true
+
+    # then
+    local calls unnamed opens rides open_missing="" o ride_no_master ride_prompts
+    calls="$(grep -c . "$T/log" || true)"
+    unnamed="$(grep -vE -- "-o ControlPath=/tmp/ssh-ctrl-${USER}@fake[12]\.invalid " "$T/log" || true)"
+    opens="$(grep -c -- " -fN fake2\.invalid$" "$T/log" || true)"
+    for o in ControlMaster=yes ControlPersist=8h ServerAliveInterval=15 ServerAliveCountMax=3; do
+        [ "$(grep -- " -fN fake2\.invalid$" "$T/log" | grep -cF -- "-o $o " || true)" -eq 2 ] || open_missing+="$o "
+    done
+    rides="$(grep -vE -- " -O check | -fN " "$T/log" || true)"
+    ride_no_master="$(echo "$rides" | grep -vF -- "-o ControlMaster=no " || true)"
+    ride_prompts="$(echo "$rides" | grep -vF -- "-o BatchMode=yes " || true)"
+    check "ssh was called: checks, commands, two connects (got $calls calls)" '[ "$calls" -ge 7 ]'
+    check "each call names the connection (unnamed: $unnamed)" '[ -z "$unnamed" ]'
+    check "both connects ran (got $opens)" '[ "$opens" -eq 2 ]'
+    check "each connect keeps it, with keepalives (missing: $open_missing)" '[ -z "$open_missing" ]'
+    check "commands ride it: ControlMaster=no (not: $ride_no_master)" '[ -n "$rides" ] && [ -z "$ride_no_master" ]'
+    check "commands never prompt: BatchMode (not: $ride_prompts)" '[ -n "$rides" ] && [ -z "$ride_prompts" ]'
+    cleanup_sandbox
+}
+
+# laptop_setup <laptop's host> — servers.toml: main (tunnel 2222), plain (none) and the
+# laptop entry on <laptop's host>, whose key agent is the live socket
+laptop_setup() {
+    mkdir -p "$T/home/.config/agent-sessions"
+    cat > "$T/home/.config/agent-sessions/servers.toml" <<EOF
+default = "main"
+[servers.main]
+host = "fake1.invalid"
+ssh_tunnel = 2222
+[servers.plain]
+host = "fake2.invalid"
+[servers.lap]
+host = "$1"
+laptop = true
+ssh_agent = "~/agent.sock"
+EOF
+    make_sock "$T/home/agent.sock"
+    echo "$T/home/agent.sock" > "$T/state/live"
+}
+on_host() { TMUX_REMOTE_AGENT_GLOBS="$T/nosock/*" tr_registry "$TR" "$@" >/dev/null 2>&1; }
+
+scenario_on_the_laptop_calls_go_through_the_tunnels() {
+    echo "Scenario: on the laptop (servers.toml's laptop entry is this host), a server with ssh_tunnel is reached at localhost:<port>, its host key checked as the server's, with the laptop's key agent, over a connection named after the server; a server without one, and every server from a devserver, directly (Mac swarm step 2)"
+
+    # given: this host is the laptop; main's connection is down; SSH_AUTH_SOCK is empty
+    new_sandbox; laptop_setup "$(hostname -f)"
+
+    # when: a connect from the status bar (--batch), one from prefix C once it dropped
+    # again, a command, a health check
+    local rc=0
+    on_host connect --batch main || rc=$?
+    rm -f "$T/state/master-fake1.invalid"; on_host connect main || true
+    on_host exec main "true" || true
+    on_host health main || true
+
+    # then
+    local via="-p 2222 -o HostKeyAlias=fake1.invalid -o IdentityAgent=$T/home/agent.sock " not_via
+    not_via="$(grep -vF -- "$via" "$T/log" || true; grep -vE -- "( -O check| -fN)? localhost( |$)" "$T/log" || true)"
+    check "connect --batch opens it with the laptop's key agent (exit $rc)" \
+        '[ $rc -eq 0 ] && grep -- " -fN localhost$" "$T/log" | grep -F -- "$via" | grep -qF "SOCK=$T/home/agent.sock "'
+    check "each call goes to localhost, through the tunnel (not: $(echo "$not_via" | head -1))" \
+        '[ "$(grep -c -- " -fN localhost$" "$T/log")" -eq 2 ] && [ "$(grep -c . "$T/log")" -ge 6 ] && [ -z "$not_via" ]'
+    check "each call names main's connection" '! grep -vqF -- "-o ControlPath=/tmp/ssh-ctrl-${USER}@fake1.invalid " "$T/log"'
+
+    # when: a server without a tunnel
+    : > "$T/log"; touch "$T/state/master-fake2.invalid"
+    on_host exec plain "true" || true
+
+    # then
+    check "goes directly (got: $(cat "$T/log"))" \
+        'grep -q " fake2\.invalid .*true *$" "$T/log" && ! grep -qE "localhost|HostKeyAlias|-p 2222" "$T/log"'
+    cleanup_sandbox
+
+    # given: a devserver (the laptop entry is another host); main's connection up
+    new_sandbox; laptop_setup laptop.invalid; touch "$T/state/master-fake1.invalid"
+
+    # when
+    on_host exec main "true" || true
+
+    # then
+    check "main goes directly from there (got: $(cat "$T/log"))" \
+        'grep -q " fake1\.invalid .*true *$" "$T/log" && ! grep -qE "localhost|HostKeyAlias|-p 2222" "$T/log"'
+    cleanup_sandbox
+}
+
+scenario_each_subcommand_answers_help() {
+    echo "Scenario: -h/--help after any subcommand prints the usage and exits 0, touching nothing (finding 3: exec --help said 'exec needs <server> <command>')"
+
+    # given
+    new_sandbox
+
+    # when/then
+    local sub flag out rc
+    for sub in exec resolve-pane health connect servers; do
+        for flag in --help -h; do
+            rc=0; out="$(tr_run "$TR" "$sub" "$flag" 2>&1)" || rc=$?
+            check "$sub $flag: exit 0, the usage (got: $(echo "$out" | head -1))" \
+                '[ $rc -eq 0 ] && echo "$out" | grep -q "^Usage:" && echo "$out" | grep -q "tmux-remote exec dev2"'
+        done
+    done
+    check "no ssh call" '! grep -q . "$T/log"'
+    cleanup_sandbox
+}
+
+scenario_exec_says_when_it_times_out() {
+    echo "Scenario: a command that outlives --timeout exits 124 and says so: the host, the limit, and that it may still have run there (finding 3)"
+
+    # given: fake2 up, its command slower than the 1 s limit
+    new_sandbox
+    touch "$T/state/master-fake2.invalid"
+    mkdir -p "$T/r2"; echo "$T/r2" > "$T/state/home-fake2.invalid"
+
+    # when
+    local rc=0 err
+    err="$(tr_run "$TR" --timeout 1 exec fake2 "sleep 5" 2>&1 >/dev/null)" || rc=$?
+
+    # then
+    check "exit 124" '[ $rc -eq 124 ]'
+    check "says so (got: $err)" 'echo "$err" | grep -q "fake2.invalid.*no answer within 1 s" && echo "$err" | grep -q "may still have run" && echo "$err" | grep -q -- "--timeout"'
+
+    # when: a quick command
+    rc=0; err="$(tr_run "$TR" --timeout 5 exec fake2 "true" 2>&1 >/dev/null)" || rc=$?
+
+    # then
+    check "a quick one: exit 0, nothing said" '[ $rc -eq 0 ] && [ -z "$err" ]'
+    cleanup_sandbox
+}
+
+scenario_exec_nested_on_this_host_stops_at_three_levels() {
+    echo "Scenario: tmux-remote exec on this host, nested in itself, stops at 3 levels (exit 125, saying why), so a command that runs itself again here can't grow without end (12-14: swarm-wait-boot read a panes.txt line naming its own host as a remote, ran itself through tmux-remote 291,104 deep on a dev server, its RAM and swap full); 3 levels pass"
+
+    # given: a script that counts its runs, then runs itself again here through tmux-remote exec;
+    # it stops by itself at 10 (exit 99), so a missing limit can't run away
+    new_sandbox
+    printf '#!/bin/bash\necho run >> %q\n[ "$(grep -c . %q)" -lt 10 ] || exit 99\nexec %q exec local "bash %q"\n' \
+        "$T/runs" "$T/runs" "$TR" "$T/loop.sh" > "$T/loop.sh"
+
+    # when
+    local rc=0 err
+    err="$(tr_run env -u TMUX_REMOTE_DEPTH timeout 30 "$TR" exec local "bash $T/loop.sh" 2>&1 >/dev/null)" || rc=$?
+
+    # then
+    check "exit 125 (got $rc; 99: no limit)" '[ $rc -eq 125 ]'
+    check "after 3 runs (got $(grep -c . "$T/runs" 2>/dev/null))" '[ "$(grep -c . "$T/runs")" -eq 3 ]'
+    check "says why (got: $err)" 'grep -q "nested 3 deep on this host" <<< "$err"'
+    cleanup_sandbox
+}
+
+scenario_server_args_reach_a_zsh_login_shell_intact() {
+    echo "Scenario: --server's args reach the remote tmux word for word when the remote login shell is zsh: a leading = isn't zsh's EQUALS (=cmd: the command's path), nor ~ a home, nor * a glob (2026-11-18: rename-session -t '=2' main failed with 'zsh:1: 2 not found')"
+
+    # given: fake2 up, its login shell zsh (no rc files), a tmux there that logs its args
+    new_sandbox
+    touch "$T/state/master-fake2.invalid"
+    mkdir -p "$T/r2/.local/bin"; echo "$T/r2" > "$T/state/home-fake2.invalid"
+    echo "zsh -f" > "$T/state/shell-fake2.invalid"
+    printf '#!/bin/bash\nprintf "[%%s]" "$@" > "$HOME/tmux-args"\n' > "$T/r2/.local/bin/tmux"
+    chmod +x "$T/r2/.local/bin/tmux"
+
+    # when
+    local rc=0 err
+    err="$(tr_run "$TR" --server fake2 rename-session -t '=2' '~main' 'a*' 2>&1)" || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $err)" '[ "$rc" -eq 0 ]'
+    check "tmux got the words as sent (got: $(cat "$T/r2/tmux-args" 2>/dev/null))" \
+        '[ "$(cat "$T/r2/tmux-args")" = "[rename-session][-t][=2][~main][a*]" ]'
+    cleanup_sandbox
+}
+
+scenario_health_hint_points_to_connect() {
+    echo "Scenario: health's DOWN hint names 'tmux-remote connect', not raw ssh"
+
+    # given: fake2 down
+    new_sandbox
+
+    # when
+    local out
+    out="$(tr_run "$TR" health fake2 2>&1)" || true
+
+    # then
+    check "hint is tmux-remote connect fake2" 'echo "$out" | grep -q "DOWN.*tmux-remote connect fake2"'
+    check "no raw ssh -fN hint" '! echo "$out" | grep -q "ssh -fN"'
+    cleanup_sandbox
+}
+
+scenario_health_on_the_laptop_says_a_closed_tab_needs_devs() {
+    echo "Scenario: on the laptop, a server whose tunnel doesn't answer (its devs tunnel is down) is DOWN with 'run devs tunnel <alias>' (devs v1 starts the tunnel with devs tunnel; plain devs <alias> only opens a tab through it: the Mac's dotfiles session, 2026-11-30): connect and prefix C can't reach it (Mac swarm step 6, follow-up 2, check e); its tunnel up, or no tunnel, or from a devserver: the connect hint as before"
+
+    # given: main's tunnel answers (its tab open), far's doesn't (closed), plain has none; every
+    # connection is down; this host is the laptop
+    new_sandbox
+    python3 -c 'import socket, time
+a = socket.socket(); a.bind(("127.0.0.1", 0)); a.listen()
+b = socket.socket(); b.bind(("127.0.0.1", 0))
+print(a.getsockname()[1], b.getsockname()[1], flush=True)
+time.sleep(300)' > "$T/ports" &
+    local holder=$! open closed out
+    wait_for '[ -s "$T/ports" ]' 10 || true
+    read -r open closed < "$T/ports"
+    mkdir -p "$T/home/.config/agent-sessions"
+    toml() {
+        printf 'default = "main"\n[servers.main]\nhost = "fake1.invalid"\nssh_tunnel = %s\n[servers.far]\nhost = "fake3.invalid"\nssh_tunnel = %s\n[servers.plain]\nhost = "fake2.invalid"\n[servers.lap]\nhost = "%s"\nlaptop = true\n' \
+            "$open" "$closed" "$1" > "$T/home/.config/agent-sessions/servers.toml"
+    }
+    toml "$(hostname -f)"
+
+    # when
+    out="$(tr_registry "$TR" health 2>&1)" || true
+
+    # then
+    check "far, its tunnel down: DOWN, run devs tunnel far (got: $(echo "$out" | grep far))" \
+        'echo "$out" | grep -qx "\[far\] DOWN (fake3.invalid) — its devs tunnel is down: run devs tunnel far"'
+    check "main, its tab open: the connect hint" 'echo "$out" | grep -q "^\[main\] DOWN .*tmux-remote connect main (or prefix C in tmux)$"'
+    check "plain, no tunnel: the connect hint" 'echo "$out" | grep -q "^\[plain\] DOWN .*tmux-remote connect plain (or prefix C in tmux)$"'
+
+    # when: a devserver (the laptop entry is another host)
+    toml laptop.invalid
+    out="$(tr_registry "$TR" health far 2>&1)" || true
+
+    # then
+    check "far from a devserver: the connect hint (got: $out)" 'echo "$out" | grep -q "^\[far\] DOWN .*tmux-remote connect far (or prefix C in tmux)$"'
+    kill "$holder" 2>/dev/null || true
+    cleanup_sandbox
+}
+
+scenario_health_reports_tooling_stamp() {
+    echo "Scenario: health shows each host's agent-sync tooling stamp"
+
+    # given: this host and fake2 stamped, fake1 up but never synced
+    new_sandbox
+    touch "$T/state/master-fake1.invalid" "$T/state/master-fake2.invalid"
+    local vf=".local/share/agent-sessions/VERSION"
+    mkdir -p "$T/home/$(dirname "$vf")" "$T/r2/$(dirname "$vf")" "$T/r1"
+    echo "aaa1111 2026-09-23T15:50:12-07:00 shared@5 from me" > "$T/home/$vf"
+    echo "bbb2222+dirty 2026-09-22T09:05:00-07:00 shared@4 from me" > "$T/r2/$vf"
+    echo "$T/r1" > "$T/state/home-fake1.invalid"
+    echo "$T/r2" > "$T/state/home-fake2.invalid"
+
+    # when
+    local out
+    out="$(HOME="$T/home" SERVERS_OVERRIDE="me:$(hostname -f) fake1:fake1.invalid fake2:fake2.invalid" \
+        tr_run "$TR" health 2>&1)" || true
+
+    # then
+    check "local stamp" 'echo "$out" | grep -q "^\[me\] ok (local) · tooling aaa1111 (2026-09-23 15:50)$"'
+    check "remote stamp" 'echo "$out" | grep -q "^\[fake2\] ok (fake2.invalid) · tooling bbb2222+dirty (2026-09-22 09:05)$"'
+    check "never synced" 'echo "$out" | grep -q "^\[fake1\] ok (fake1.invalid) · tooling unstamped$"'
+    cleanup_sandbox
+}
+
+# ============================================================================
+# tmux-remote servers: the registry (F20)
+# ============================================================================
+
+# tmux-remote with no $TMUX_REMOTE_SERVERS: the registry comes from $T/home
+tr_registry() {
+    env -u TMUX_REMOTE_SERVERS HOME="$T/home" PATH="$T/bin:$PATH" \
+        TMUX_REMOTE_AGENT_COMMS=no-such-agent SSH_AUTH_SOCK= "$@"
+}
+REG_FILE=".config/agent-sessions/servers"
+REG_CACHE=".cache/agent-sessions/servers.json"
+
+# registry_setup — what the old servers file (fake1 pinned, fake4 dropped) and discovery (fake1,
+# fake3, fake4 and this host, nicknamed) left behind: ignored since Mac swarm step 9
+registry_setup() {
+    mkdir -p "$T/home/.config/agent-sessions" "$T/home/.cache/agent-sessions"
+    printf '# pins\npinned fake1.invalid\n-fake4.invalid\n' > "$T/home/$REG_FILE"
+    printf '[{"hostname":"fake1.invalid","nickname":""},{"hostname":"fake3.invalid","nickname":""},{"hostname":"fake4.invalid","nickname":""},{"hostname":"%s","nickname":"home"}]\n' \
+        "$(hostname -f)" > "$T/home/$REG_CACHE"
+}
+
+scenario_servers_lists_the_registry_with_sources() {
+    echo "Scenario: servers prints servers.toml's entries (source file) and marks this host; what the old servers file and discovery left is ignored (Mac swarm step 9); routing uses the same registry; the env replaces it, the footer says where it is set; no servers.toml: says so; --refresh is gone (F20)"
+
+    # given: servers.toml names fake1 and this host; the old file and a discovered list left behind
+    new_sandbox; registry_setup
+    printf 'default = "pinned"\n[servers.pinned]\nhost = "fake1.invalid"\n[servers.home]\nhost = "%s"\n' "$(hostname -f)" \
+        > "$T/home/.config/agent-sessions/servers.toml"
+
+    # when
+    local out rc
+    out="$(tr_registry "$TR" servers 2>&1)" || true
+
+    # then
+    check "the pinned alias, from the file" 'echo "$out" | grep -qE "^pinned +fake1\.invalid +file$"'
+    check "this host, marked" 'echo "$out" | grep -qE "^home +$(hostname -f) +file \(this host\)$"'
+    check "nothing from the old file or discovery (got: $(echo "$out" | tr '\n' ';'))" '! echo "$out" | grep -qE "fake3|fake4|discovered"'
+
+    # when/then: routing
+    out="$(tr_registry "$TR" resolve-pane pinned:%5 2>&1)" || true
+    check "an entry resolves" '[ "$out" = "pinned	fake1.invalid	%5" ]'
+    touch "$T/state/master-fake1.invalid"
+    tr_registry "$TR" --server pinned list-panes >/dev/null 2>&1 || true
+    check "and routes over ssh" 'grep -q " fake1\.invalid .*tmux list-panes" "$T/log"'
+    rc=0; out="$(tr_registry "$TR" resolve-pane fake3:%5 2>&1)" || rc=$?
+    check "a once-discovered host doesn't (got $rc: $out)" '[ $rc -ne 0 ] && [[ "$out" == *"unknown server"* ]]'
+    out="$(tr_registry "$TR" resolve-pane home:%7 2>&1)" || true
+    check "this host's alias is local" '[ "$out" = "local	$(hostname -f)	%7" ]'
+
+    # when/then: the env set
+    out="$(TMUX_REMOTE_SERVERS="e1:e1.invalid" HOME="$T/home" "$TR" servers 2>&1)" || true
+    check "the env: only its entries, source env" \
+        '[ "$(echo "$out" | grep -v "^#")" = "$(printf "%-12s %-40s %s" e1 e1.invalid env)" ]'
+    check "the footer: what is used, where it is set, what it hides, how to change it (got: $(echo "$out" | grep "^#" | tr '\n' ' '))" \
+        'echo "$out" | grep -q "^# Using \$TMUX_REMOTE_SERVERS (set in your environment)" \
+         && echo "$out" | grep -qx "# ~/.config/agent-sessions/servers.toml is ignored; unset it to use it."'
+
+    # when/then: the env set by an ~/.env.d file
+    mkdir -p "$T/home/.env.d/common"; echo 'export TMUX_REMOTE_SERVERS="e1:e1.invalid"' > "$T/home/.env.d/common/45_x.env"
+    out="$(TMUX_REMOTE_SERVERS="e1:e1.invalid" HOME="$T/home" "$TR" servers 2>&1)" || true
+    check "names the file that sets it (got: $(echo "$out" | grep "^# Using"))" \
+        'echo "$out" | grep -qF "# Using \$TMUX_REMOTE_SERVERS (set in ~/.env.d/common/45_x.env)"'
+
+    # when/then: no servers.toml
+    rm "$T/home/.config/agent-sessions/servers.toml"
+    out="$(tr_registry "$TR" servers 2>&1)" || true
+    check "says so (got: $out)" '[ "$out" = "# no ~/.config/agent-sessions/servers.toml: no servers" ]'
+
+    # when/then: --refresh
+    rc=0; out="$(tr_registry "$TR" servers --refresh 2>&1)" || rc=$?
+    check "gone: exit 2 (got $rc: $out)" '[ $rc -eq 2 ] && [[ "$out" == *"unknown flag --refresh"* ]]'
+    cleanup_sandbox
+}
+
+scenario_servers_lists_the_toml_entries_with_their_attributes() {
+    echo "Scenario: with servers.toml, servers prints its entries with their attributes and this host marked, a laptop entry as a comment (never reached by ssh), the file and its default; a bad file: the error, the last good list, exit 1 (Mac swarm step 1)"
+
+    # given: the old file and discovered list of registry_setup, and a servers.toml naming
+    # this host, a far server and a laptop
+    new_sandbox; registry_setup
+    cat > "$T/home/.config/agent-sessions/servers.toml" <<EOF
+default = "main"
+
+[servers.main]
+host = "$(hostname -f)"
+theme = "green"
+ssh_tunnel = 2222
+forward = ["19999:19999", "8000:8000"]
+
+[servers.far]
+host = "fake6.invalid"
+ssh_tunnel = 2223
+
+[servers.lap]
+host = "laptop.invalid"
+laptop = true
+ssh_agent = "~/a.sock"
+EOF
+
+    # when
+    local out rc=0
+    out="$(tr_registry "$TR" servers 2>&1)" || rc=$?
+
+    # then
+    check "exit 0" '[ $rc -eq 0 ]'
+    check "this host's entry, its attributes, marked" \
+        'echo "$out" | grep -qE "^main +$(hostname -f) +file theme=green ssh_tunnel=2222 forward=19999:19999,8000:8000 \(this host\)$"'
+    check "the far entry" 'echo "$out" | grep -qE "^far +fake6\.invalid +file ssh_tunnel=2223$"'
+    check "the laptop on a comment line, never reached by ssh" \
+        'echo "$out" | grep -qE "^# lap +laptop\.invalid +laptop: never reached by ssh \(it reaches the servers through its tunnels\)$"'
+    check "the old file is ignored" '! echo "$out" | grep -q pinned'
+    check "a once-discovered host it doesn't name isn't listed (Mac swarm step 9)" '! echo "$out" | grep -q fake3'
+    check "this host isn't listed twice" '[ "$(echo "$out" | grep -c "$(hostname -f)")" -eq 1 ]'
+    check "the file and its default" \
+        'echo "$out" | grep -qx "# from ~/.config/agent-sessions/servers.toml (default main)"'
+
+    # when/then: routing
+    out="$(tr_registry "$TR" resolve-pane far:%5 2>&1)" || true
+    check "an entry resolves" '[ "$out" = "far	fake6.invalid	%5" ]'
+    rc=0; out="$(tr_registry "$TR" resolve-pane lap:%1 2>&1)" || rc=$?
+    check "the laptop doesn't (got: $out)" '[ $rc -ne 0 ] && [[ "$out" == *"unknown server '"'"'lap'"'"'"* ]]'
+
+    # when: the file turns bad
+    echo 'oops =' >> "$T/home/.config/agent-sessions/servers.toml"
+    local err="$T/err"; rc=0
+    out="$(tr_registry "$TR" servers 2>"$err")" || rc=$?
+
+    # then
+    check "exit 1" '[ $rc -eq 1 ]'
+    check "the error on stderr: the file, the problem, the fallback (got: $(cat "$err"))" \
+        'grep -q "^tmux-remote: ~/.config/agent-sessions/servers.toml: not valid TOML.*; using the last good copy (" "$err"'
+    check "the last good list on stdout" 'echo "$out" | grep -qE "^far +fake6\.invalid +file ssh_tunnel=2223$"'
+    cleanup_sandbox
+}
+
+
+# ============================================================================
+# agent-status-bar --refresh-remote self-heal + rendering
+# ============================================================================
+
+# Fake tmux-remote for the refresher: `exec` prints counts iff state/up exists;
+# `connect` brings it up (or exits with state/connect-rc if present).
+make_fake_tmux_remote() {
+    cat > "$T/bin/tmux-remote" <<'EOF'
+#!/bin/bash
+S="$(dirname "$0")/../state"
+echo "tmux-remote $*" >> "$(dirname "$0")/../log"
+[ "$1" = "--timeout" ] && shift 2
+case "$1" in
+    exec) [ -e "$S/exec-out" ] && { cat "$S/exec-out"; exit 0; }
+          [ -e "$S/up" ] && { echo "1 2 3 4 0"; exit 0; }; exit 1 ;;
+    connect)
+        rc="$(cat "$S/connect-rc" 2>/dev/null || echo 0)"
+        [ "$rc" -eq 0 ] && touch "$S/up"
+        exit "$rc" ;;
+esac
+EOF
+    chmod +x "$T/bin/tmux-remote"
+}
+
+sb_refresh() { PATH="$T/bin:$PATH" HOME="$T/home" "$SB" --refresh-remote fake2; }
+sb_cache() { cat "$T/home/.cache/agent-sessions/remote-state-fake2.json"; }
+sb_field() { python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get(sys.argv[2]))' \
+    "$T/home/.cache/agent-sessions/remote-state-fake2.json" "$1"; }
+# ago <seconds> — the epoch that many seconds ago, with its fraction (a cache's ts)
+ago() { awk -v n="$EPOCHREALTIME" -v s="$1" 'BEGIN { printf "%.3f", n - s }'; }
+sb_seed() { mkdir -p "$T/home/.cache/agent-sessions"; echo "$1" > "$T/home/.cache/agent-sessions/remote-state-fake2.json"; }
+sb_summary() {
+    PATH="$T/bin:$PATH" HOME="$T/home" python3 -c '
+import importlib.machinery, sys
+m = importlib.machinery.SourceFileLoader("sb", sys.argv[1]).load_module()
+print(m.remote_summary("fake2"))' "$SB"
+}
+connect_calls() { grep -c '^tmux-remote connect' "$T/log" || true; }
+
+# sb_build — the status bar's remote boxes (build_server_summary), in the sandbox
+sb_build() {
+    PATH="$T/bin:$PATH" HOME="$T/home" python3 -c '
+import importlib.machinery, sys
+m = importlib.machinery.SourceFileLoader("sb", sys.argv[1]).load_module()
+print(m.build_server_summary())' "$SB"
+}
+
+scenario_statusbar_on_the_laptop_shows_a_server_while_its_tunnel_answers() {
+    echo "Scenario: on the laptop, the bar shows a server with a tunnel only while its tunnel port answers (its devs tunnel is up), never one without a tunnel; a devserver shows every server (Mac swarm step 3)"
+
+    # given: main's tunnel port has a listener, far's is taken but doesn't listen, plain has
+    # no tunnel; fresh counts for all three; this host is the laptop
+    new_sandbox; make_fake_tmux_remote
+    python3 -c 'import socket, time
+a = socket.socket(); a.bind(("127.0.0.1", 0)); a.listen()
+b = socket.socket(); b.bind(("127.0.0.1", 0))
+print(a.getsockname()[1], b.getsockname()[1], flush=True)
+time.sleep(300)' > "$T/ports" &
+    local holder=$! open closed alias out
+    wait_for '[ -s "$T/ports" ]' 10 || true
+    read -r open closed < "$T/ports"
+    mkdir -p "$T/home/.config/agent-sessions" "$T/home/.cache/agent-sessions"
+    toml() {
+        printf 'default = "main"\n[servers.main]\nhost = "fake1.invalid"\nssh_tunnel = %s\n[servers.far]\nhost = "fake3.invalid"\nssh_tunnel = %s\n[servers.plain]\nhost = "fake2.invalid"\n[servers.lap]\nhost = "%s"\nlaptop = true\n' \
+            "$open" "$closed" "$1" > "$T/home/.config/agent-sessions/servers.toml"
+    }
+    toml "$(hostname -f)"
+    for alias in main far plain; do
+        echo "{\"ts\": $(date +%s), \"ok\": true, \"w\": 1}" > "$T/home/.cache/agent-sessions/remote-state-$alias.json"
+    done
+
+    # when
+    out="$(sb_build 2>&1)" || true
+
+    # then
+    check "main, its tunnel answering: shown (got: $out)" '[[ "$out" == *main* ]]'
+    check "far, its tunnel closed: hidden" '[[ -n "$out" && "$out" != *far* ]]'
+    check "plain, no tunnel: hidden" '[[ -n "$out" && "$out" != *plain* ]]'
+
+    # when: a devserver (the laptop entry is another host)
+    toml laptop.invalid
+    out="$(sb_build 2>&1)" || true
+
+    # then
+    check "every server shown there (got: $out)" '[[ "$out" == *main* && "$out" == *far* && "$out" == *plain* ]]'
+    kill "$holder" 2>/dev/null || true
+    cleanup_sandbox
+}
+
+scenario_statusbar_never_runs_discovery() {
+    echo "Scenario: the status bar never rediscovers your devservers (no tmux-remote servers --refresh), even with no discovered list at all (Mac swarm step 9: servers.toml is the registry)"
+
+    # given: no tmux here (the status bar stops right after), a tmux-remote that logs
+    new_sandbox; make_fake_tmux_remote
+    printf '#!/bin/bash\nexit 1\n' > "$T/bin/tmux"
+    chmod +x "$T/bin/tmux"
+
+    # when: two polls (without the suites' AGENT_SERVERS_REFRESH_HOURS=0, which kept discovery off)
+    env -u AGENT_SERVERS_REFRESH_HOURS PATH="$T/bin:$PATH" HOME="$T/home" TMUX_REMOTE_SERVERS="" "$SB" >/dev/null 2>&1 || true
+    env -u AGENT_SERVERS_REFRESH_HOURS PATH="$T/bin:$PATH" HOME="$T/home" TMUX_REMOTE_SERVERS="" "$SB" >/dev/null 2>&1 || true
+
+    # then
+    check "no refresh (got: $(cat "$T/log"))" '! wait_for "grep -q \"servers --refresh\" \"$T/log\"" 5 0.1'
+    cleanup_sandbox
+}
+
+scenario_statusbar_refresh_finds_tmux_remote_under_systemds_path() {
+    echo "Scenario: under systemd's PATH (tmux.service's server, no ~/.local/bin) the remote refresh finds tmux-remote next to the status bar and writes the counts (R4: frozen since the 2026-10-07 reboot)"
+
+    # given: the status bar and its modules copied next to a fake tmux-remote, the remote up
+    new_sandbox; make_fake_tmux_remote
+    mkdir -p "$T/sb"
+    cp "$SB" "$BIN_DIR/agent_detect.py" "$BIN_DIR/agent_sessions_common.py" "$BIN_DIR/agent_switch.py" "$T/bin/tmux-remote" "$T/sb/"
+    touch "$T/state/up"
+
+    # when
+    env -i HOME="$T/home" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin \
+        "$T/sb/agent-status-bar" --refresh-remote fake2 >/dev/null 2>&1 || true
+
+    # then
+    check "it probed with the tmux-remote next to it" 'grep -q "^tmux-remote --timeout 2 exec fake2" "$T/log"'
+    check "the counts are cached" '[ "$(sb_field ok)" = True ] && [ "$(sb_field w)" = 2 ] && [ "$(sb_field i)" = 4 ]'
+    cleanup_sandbox
+}
+
+scenario_statusbar_refresh_heals_via_connect() {
+    echo "Scenario: a failed probe triggers connect --batch, then a re-probe"
+
+    # given: master down, connect will succeed
+    new_sandbox; make_fake_tmux_remote
+
+    # when
+    sb_refresh
+
+    # then
+    check "connect --batch was tried" 'grep -q "^tmux-remote connect --batch fake2$" "$T/log"'
+    check "cache is ok after the re-probe" '[ "$(sb_field ok)" = "True" ]'
+    check "counts recorded" '[ "$(sb_field w)" = "2" ]'
+    check "last_ok_ts recorded" '[ "$(sb_field last_ok_ts)" != "None" ]'
+    cleanup_sandbox
+}
+
+scenario_statusbar_refresh_auth_reason_and_backoff() {
+    echo "Scenario: auth-needed failure is recorded and the next connect backs off"
+
+    # given: connect can't authenticate
+    new_sandbox; make_fake_tmux_remote
+    echo 3 > "$T/state/connect-rc"
+
+    # when: two refreshes back to back
+    sb_refresh
+    sb_refresh
+
+    # then
+    check "reason is auth" '[ "$(sb_field reason)" = "auth" ]'
+    check "ok is false" '[ "$(sb_field ok)" = "False" ]'
+    check "second refresh didn't reconnect (backoff)" '[ "$(connect_calls)" -eq 1 ]'
+    check "next attempt scheduled in the future" \
+        'python3 -c "import sys,time; sys.exit(0 if float(sys.argv[1]) > time.time() else 1)" "$(sb_field next_connect_ts)"'
+    cleanup_sandbox
+}
+
+scenario_statusbar_refresh_unreachable_reason() {
+    echo "Scenario: an unreachable host is recorded as such"
+
+    # given
+    new_sandbox; make_fake_tmux_remote
+    echo 1 > "$T/state/connect-rc"
+
+    # when
+    sb_refresh
+
+    # then
+    check "reason is unreachable" '[ "$(sb_field reason)" = "unreachable" ]'
+    cleanup_sandbox
+}
+
+scenario_statusbar_refresh_keeps_last_counts() {
+    echo "Scenario: going down keeps the last known counts and last_ok_ts"
+
+    # given: a previous good probe
+    new_sandbox; make_fake_tmux_remote
+    echo 3 > "$T/state/connect-rc"
+    sb_seed '{"ts": 1, "ok": true, "ni": 1, "w": 5, "u": 0, "i": 2, "last_ok_ts": 1}'
+
+    # when
+    sb_refresh
+
+    # then
+    check "ok is false" '[ "$(sb_field ok)" = "False" ]'
+    check "last counts kept" '[ "$(sb_field w)" = "5" ] && [ "$(sb_field ni)" = "1" ]'
+    check "last_ok_ts kept" '[ "$(sb_field last_ok_ts)" = "1" ]'
+    cleanup_sandbox
+}
+
+scenario_statusbar_a_remote_tmux_that_fails_is_not_zero_agents() {
+    echo "Scenario: a remote whose tmux list-panes fails (refusing clients, or no server) reads as '<alias> !', not as reachable with no agents; ssh is fine, so no reconnect (finding 2)"
+
+    # given/when: the count script, run where tmux refuses clients
+    new_sandbox
+    printf '#!/bin/bash\necho "server exited unexpectedly" >&2\nexit 1\n' > "$T/bin/tmux"; chmod +x "$T/bin/tmux"
+    local script out
+    script=$(python3 -c 'import importlib.machinery, sys
+print(importlib.machinery.SourceFileLoader("sb", sys.argv[1]).load_module().REMOTE_COUNT_SCRIPT)' "$SB")
+    out=$(PATH="$T/bin:$(dirname "$SB"):$PATH" HOME="$T/home" bash -c "$script" 2>/dev/null | tail -1)
+
+    # then
+    check "it says tmux failed, with tmux's words (got: $out)" '[ "$out" = "tmux server exited unexpectedly" ]'
+
+    # given/when: a tmux that answers with no pane (the shared code on PATH, as ~/.local/bin is)
+    printf '#!/bin/bash\nexit 0\n' > "$T/bin/tmux"
+    out=$(PATH="$T/bin:$(dirname "$SB"):$PATH" HOME="$T/home" bash -c "$script" 2>/dev/null | tail -1)
+
+    # then
+    check "a tmux with no agent: zeros, and no request waiting (no laptop asked) (got: $out)" '[ "$out" = "0 0 0 0 0" ]'
+
+    # given/when: the refresh gets that tmux failure from the remote
+    make_fake_tmux_remote; touch "$T/state/up"
+    echo "tmux no server running on /tmp/tmux-1/default" > "$T/state/exec-out"
+    sb_refresh
+
+    # then
+    check "cached as not ok, reason tmux (got: $(sb_cache))" \
+        '[ "$(sb_field ok)" = False ] && [ "$(sb_field reason)" = tmux ] && [ "$(sb_field detail)" = "no server running on /tmp/tmux-1/default" ]'
+    check "no reconnect: ssh works" '[ "$(connect_calls)" -eq 0 ]'
+    out=$(sb_summary)
+    check "the box: 'fake2 !' in gold (got: $out)" '[[ "$out" == "#[fg=#d4a060]fake2 !#[default]"* ]]'
+
+    # given/when: the refresh hears the host can't run the shared code (older tooling)
+    echo "tooling no status_rows here (ImportError): agent-sync this host" > "$T/state/exec-out"
+    sb_refresh
+
+    # then
+    check "cached as not ok, reason tooling (got: $(sb_cache))" \
+        '[ "$(sb_field ok)" = False ] && [ "$(sb_field reason)" = tooling ] && [ "$(sb_field detail)" = "no status_rows here (ImportError): agent-sync this host" ]'
+    check "no reconnect for that either" '[ "$(connect_calls)" -eq 0 ]'
+    out=$(sb_summary)
+    check "the same gold box: 'fake2 !' (got: $out)" '[[ "$out" == "#[fg=#d4a060]fake2 !#[default]"* ]]'
+    cleanup_sandbox
+}
+
+scenario_statusbar_refresh_caches_the_remote_rows() {
+    echo "Scenario: the count call's rows (its first line) are cached as remote-rows-<alias>.json for the switcher, the counts as before; a host that sends only counts (older tooling) leaves no rows"
+
+    # given: a remote that answers its rows, then its counts
+    new_sandbox; make_fake_tmux_remote; touch "$T/state/up"
+    printf '%s\n%s\n' '{"rows": [{"pane": "%7", "window_name": "nic-lead", "status": "needs_input", "since": 5.0, "now": "waiting"}]}' \
+        '1 2 3 4 0' > "$T/state/exec-out"
+    local rows_file="$T/home/.cache/agent-sessions/remote-rows-fake2.json"
+
+    # when
+    sb_refresh
+
+    # then
+    check "the counts cached (got: $(sb_cache))" '[ "$(sb_field ok)" = True ] && [ "$(sb_field w)" = 2 ] && [ "$(sb_field i)" = 4 ]'
+    check "the rows cached (got: $(cat "$rows_file" 2>/dev/null))" \
+        'jqe ".rows == [{\"pane\": \"%7\", \"window_name\": \"nic-lead\", \"status\": \"needs_input\", \"since\": 5.0, \"now\": \"waiting\"}]" "$rows_file"'
+    check "with when they came" 'jqe ".ts > (now - 30)" "$rows_file"'
+
+    # given/when: a host with older tooling: counts only
+    rm -f "$rows_file"; echo '1 2 3 4 0' > "$T/state/exec-out"
+    sb_refresh
+
+    # then
+    check "counts cached, no rows file" '[ "$(sb_field ok)" = True ] && [ ! -e "$rows_file" ]'
+    cleanup_sandbox
+}
+
+scenario_statusbar_summary_auth_vs_unreachable() {
+    echo "Scenario: the bar says '?' for auth-needed, '✗' for unreachable, with dim last counts"
+
+    # given / when / then: auth needed, fresh cache (no refresh spawned)
+    new_sandbox; make_fake_tmux_remote
+    sb_seed "{\"ts\": $(date +%s), \"ok\": false, \"reason\": \"auth\", \"w\": 5}"
+    local out; out="$(sb_summary)"
+    check "auth → '?'" 'echo "$out" | grep -q "fake2 ?"'
+    check "last count shown dimmed" 'echo "$out" | grep -q ",dim\]5"'
+
+    # given / when / then: unreachable
+    sb_seed "{\"ts\": $(date +%s), \"ok\": false, \"reason\": \"unreachable\"}"
+    out="$(sb_summary)"
+    check "unreachable → '✗'" 'echo "$out" | grep -q "fake2 ✗"'
+
+    # given / when / then: legacy cache without a reason still reads as '?'
+    sb_seed "{\"ts\": $(date +%s), \"ok\": false}"
+    out="$(sb_summary)"
+    check "legacy → '?'" 'echo "$out" | grep -q "fake2 ?"'
+    cleanup_sandbox
+}
+
+scenario_statusbar_down_server_reprobed_sooner() {
+    echo "Scenario: a down server is re-probed after the 8 s debounce; an up one after the 10 s TTL (finding 20: was 30 s)"
+
+    # given: a down cache 9 s old (past the 8 s debounce, inside the 10 s TTL)
+    new_sandbox; make_fake_tmux_remote
+    sb_seed "{\"ts\": $(ago 9), \"ok\": false, \"reason\": \"auth\"}"
+
+    # when
+    sb_summary >/dev/null
+
+    # then: a refresh was launched (its debounce lock is written at launch)
+    check "down, 9 s old: refresh launched" '[ -e "$T/home/.cache/agent-sessions/remote-refresh-fake2.lock" ]'
+
+    # given: that refresher has finished (it reopens the lock to flock it), and a cache
+    # 5 s old says the server is up
+    wait_for '[ "$(sb_field ok)" = "True" ]' 30 0.2 || true
+    rm -f "$T/home/.cache/agent-sessions/remote-refresh-fake2.lock"
+    sb_seed "{\"ts\": $(ago 5), \"ok\": true, \"w\": 1}"
+
+    # when
+    sb_summary >/dev/null
+
+    # then: an up server waits for the TTL
+    check "up, 5 s old: no refresh" '[ ! -e "$T/home/.cache/agent-sessions/remote-refresh-fake2.lock" ]'
+
+    # given: an up cache 12 s old, past the TTL
+    sb_seed "{\"ts\": $(ago 12), \"ok\": true, \"w\": 1}"
+
+    # when
+    sb_summary >/dev/null
+
+    # then
+    check "up, 12 s old: refresh launched (the TTL is 10 s)" '[ -e "$T/home/.cache/agent-sessions/remote-refresh-fake2.lock" ]'
+    cleanup_sandbox
+}
+
+run_suite "tmux-remote tests" "$@"

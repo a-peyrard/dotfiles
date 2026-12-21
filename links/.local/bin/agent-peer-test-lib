@@ -1,0 +1,50 @@
+# agent-peer-test-lib — fakes of a claude session's inbox, for agent-peer-test and swarm-tell-test.
+# Sourced after agent-test-lib, inside a sandbox $T with CLAUDE_CONFIG_DIR="$T/claude":
+#   fake_claude_session <pid> <name> [status] [mode] [pane]   the session's record (its socket
+#       $T/<pid>.sock, its tmux pane), its key (peerToken tok-<pid>) and its transcript
+#       ($T/claude/projects/-work/sid-<pid>.jsonl, last permissionMode [mode], default auto);
+#       sets SOCK and TRANSCRIPT
+#   fake_inbox <pid> [observe]   a fake inbox on that session's socket, in the background: each
+#       connection whose first line is {"type":"auth","token":"tok-<pid>"} gets its other lines
+#       logged to $T/inbox.log (else "unauthed"); with observe, each message's uuid is also
+#       appended to the transcript, as claude does once it takes the post; sets INBOX_PID
+#   inbox_msg <field>   a field (jq path) of the first message logged
+
+fake_claude_session() {
+    local pid="$1" name="$2" status="${3:-idle}" mode="${4:-auto}" pane="${5:-${PANE:-%0}}"
+    mkdir -p "$T/claude/sessions" "$T/claude/projects/-work"
+    SOCK="$T/$pid.sock"
+    printf '{"pid":%s,"sessionId":"sid-%s","cwd":"/work","name":"%s","status":"%s","tmux":"peer:@0.%s","messagingSocketPath":"%s","peerProtocol":1,"procStart":"1"}\n' \
+        "$pid" "$pid" "$name" "$status" "$pane" "$SOCK" > "$T/claude/sessions/$pid.json"
+    printf '{"peerToken":"tok-%s","procStart":"1","pidDomain":"x"}\n' "$pid" > "$T/claude/sessions/$pid.abc123.key"
+    TRANSCRIPT="$T/claude/projects/-work/sid-$pid.jsonl"
+    printf '{"type":"user","uuid":"u0","permissionMode":"%s"}\n' "$mode" > "$TRANSCRIPT"
+}
+
+fake_inbox() {
+    local pid="$1" observe="${2:-}"
+    python3 - "$T/$pid.sock" "tok-$pid" "$T/inbox.log" "$T/claude/projects/-work/sid-$pid.jsonl" "$observe" <<'EOF' &
+import json, socket, sys
+path, token, log, transcript, observe = sys.argv[1:]
+srv = socket.socket(socket.AF_UNIX)
+srv.bind(path)
+srv.listen(8)
+while True:
+    conn, _ = srv.accept()
+    lines = conn.makefile().read().splitlines()
+    with open(log, "a") as f:
+        if not lines or json.loads(lines[0]) != {"type": "auth", "token": token}:
+            f.write("unauthed\n")
+        else:
+            for line in lines[1:]:
+                f.write(line + "\n")
+                if observe:
+                    with open(transcript, "a") as t:
+                        t.write(json.dumps({"type": "user", "uuid": json.loads(line)["uuid"]}, separators=(",", ":")) + "\n")
+    conn.close()
+EOF
+    INBOX_PID=$!
+    wait_for '[ -S "$T/$pid.sock" ]'
+}
+
+inbox_msg() { head -1 "$T/inbox.log" | jq -r ".$1"; }

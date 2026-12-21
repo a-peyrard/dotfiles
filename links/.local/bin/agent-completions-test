@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# agent-completions-test — the zsh completions in completions/ load and complete (finding 22)
+#
+# Usage: agent-completions-test              Run all scenarios
+#        agent-completions-test <name>       Run a specific scenario
+#        agent-completions-test --list       List available scenarios
+#
+# completions/_<tool> is each shipped tool's zsh completion, derived from its --help
+# (agent-sessions-test --coverage fails on a tool without one, or on a flag its --help
+# doesn't show). Here a real zsh (zsh -f -i under zpty, compinit on completions/) types a
+# command line and a Tab; the line it then shows is read back. Needs zsh's zsh/zpty.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+
+COMP_DIR="${AGENT_COMPLETIONS_DIR:-$BIN_DIR/completions}"
+
+suite_check_host() {
+    if zsh -fc 'zmodload zsh/zpty' 2>/dev/null; then echo ready; return 0; fi
+    echo "no zsh with the zsh/zpty module" >&2
+    return 1
+}
+
+T=""
+suite_setup() { T="$(mktemp -d)"; }
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+
+# tab <command line> <expected> — type <command line> and a Tab in an interactive zsh whose
+# fpath starts with the completions; true once its screen shows <expected> (10 s at most).
+# Expectations end with the space zsh adds after a completed word: "--json " is not "--jsonx ".
+# para-status's projects come from $T/projects unless PARA_STATUS_ROOT is set: never from your
+# ~/gdrive, a FUSE mount whose cold read outlasts the 10 s (zsh lists them for a flag too).
+# TAB_SCREEN: what it showed, escapes stripped.
+TAB_SCREEN=""
+tab() {
+    TAB_SCREEN=$(PATH="$BIN_DIR:$PATH" PARA_STATUS_ROOT="${PARA_STATUS_ROOT:-$T/projects}" zsh -f -c '
+        zmodload zsh/zpty
+        zpty z zsh -f -i
+        setup=${TAB_SETUP:-"fpath=(${(q)1} \$fpath); autoload -Uz compinit; compinit -u -d ${(q)4}/zcompdump"}
+        zpty -w z "PS1=\"%% \"; $setup; zstyle \":completion:*\" list-prompt \"\"; print READY"
+        zpty -r -m z out "*READY*"
+        zpty -w -n z "$2"$'"'"'\t'"'"'
+        out="" chunk=""
+        for i in {1..50}; do
+            sleep 0.2
+            while zpty -r -t z chunk; do out+=$chunk; done
+            [[ $out == *$3* ]] && break
+        done
+        print -r -- "$out"
+        zpty -d z
+    ' tab "$COMP_DIR" "$1" "$2" "$T" 2>/dev/null | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g' | tr '\r' '\n' | grep -v '^[[:space:]]*$' || true)
+    [[ "$TAB_SCREEN" == *"$2"* ]]
+}
+
+scenario_a_unique_flag_completes() {
+    echo "Scenario: a flag's start and a Tab give the flag (the report: agent-doctor --j<Tab> gave nothing)"
+
+    # when/then
+    check "agent-doctor --j → --json" 'tab "agent-doctor --j" "agent-doctor --json "'
+    check "swarm-spawn --run → --runtime" 'tab "swarm-spawn --run" "swarm-spawn --runtime "'
+    check "swarm-close --cle → --cleanup" 'tab "swarm-close --cle" "swarm-close --cleanup "'
+    check "agent-sessions-test --cov → --coverage" 'tab "agent-sessions-test --cov" "agent-sessions-test --coverage "'
+    check "devs --dr → --dry-run" 'tab "devs --dr" "devs --dry-run "'
+    check "devs --wo → --workspace" 'tab "devs --wo" "devs --workspace "'
+    check "devs tunnel main --op → --open-tabs" 'tab "devs tunnel main --op" "devs tunnel main --open-tabs "'
+    check "agent-detect --st → --status" 'tab "agent-detect --st" "agent-detect --status "'
+    check "swarm-sessions --ro → --rows" 'tab "swarm-sessions --ro" "swarm-sessions --rows "'
+    check "agent-doctor --pi → --ping" 'tab "agent-doctor --pi" "agent-doctor --ping "'
+    # watch-diff is a devserver's: the laptop has no completion for it
+    if [ -f "$COMP_DIR/_watch-diff" ]; then
+        check "watch-diff --no → --no-notify" 'tab "watch-diff --no" "watch-diff --no-notify "'
+        check "watch-diff --stat → --state" 'tab "watch-diff --stat" "watch-diff --state "'
+    fi
+    check "agent-doctor --feature kn → the feature" 'tab "agent-doctor --feature kn" "agent-doctor --feature knowledge\\ budgets "'
+}
+
+scenario_help_completes_for_a_tool_and_a_suite() {
+    echo "Scenario: --help completes (Augustin, 2026-11-15: agent-notify --he<Tab> gave nothing); --coverage checks that every completion offers -h and --help, here a tool's and the suites'"
+
+    # when/then
+    check "agent-notify --he → --help" 'tab "agent-notify --he" "agent-notify --help "'
+    check "agent-sessions-test --he → --help" 'tab "agent-sessions-test --he" "agent-sessions-test --help "'
+    check "agent-thaw-test --he → --help" 'tab "agent-thaw-test --he" "agent-thaw-test --help "'
+}
+
+scenario_values_and_subcommands_complete() {
+    echo "Scenario: a flag's values, a positional's choices and a subcommand complete"
+
+    # when/then
+    check "agent-events --src no → notify" 'tab "agent-events --src no" "agent-events --src notify "'
+    check "swarm-spawn --runtime mu → muse" 'tab "swarm-spawn --runtime mu" "swarm-spawn --runtime muse "'
+    check "agent-state session-e → session-end" 'tab "agent-state session-e" "agent-state session-end "'
+    check "tmux-remote conn → connect" 'tab "tmux-remote conn" "tmux-remote connect "'
+    check "tmux-remote connect --ba → --batch" 'tab "tmux-remote connect --ba" "tmux-remote connect --batch "'
+    check "devs tun → tunnel" 'tab "devs tun" "devs tunnel "'
+    check "devs fo → focus" 'tab "devs fo" "devs focus "'
+    # devs's workspaces: what devs --list-workspaces prints (a fake devs: the real one reaches the servers)
+    mkdir -p "$T/fakebin"
+    printf '#!/bin/bash\n[ "$1" = --list-workspaces ] || exit 1\necho "$*" >> %q/devs-calls\nprintf "oncall\\nwren\\n"\n' "$T" > "$T/fakebin/devs"
+    chmod +x "$T/fakebin/devs"
+    local with_devs="path=(${T}/fakebin \$path); fpath=(${COMP_DIR} \$fpath); autoload -Uz compinit; compinit -u -d ${T}/zcompdump"
+    check "devs dev_a --workspace wr → wren, dev_a's" \
+        'TAB_SETUP="$with_devs" tab "devs dev_a --workspace wr" "devs dev_a --workspace wren " && grep -qx -- "--list-workspaces dev_a" "$T/devs-calls"'
+    check "devs --workspace onc → oncall, the default server's" \
+        'TAB_SETUP="$with_devs" tab "devs --workspace onc" "devs --workspace oncall " && grep -qx -- "--list-workspaces" "$T/devs-calls"'
+    check "devs focus dev_b --workspace wr → wren, dev_b's (the alias after focus)" \
+        'TAB_SETUP="$with_devs" tab "devs focus dev_b --workspace wr" "devs focus dev_b --workspace wren " && grep -qx -- "--list-workspaces dev_b" "$T/devs-calls"'
+    check "agent-inbox se → send" 'tab "agent-inbox se" "agent-inbox send "'
+    check "agent-notify mode na → native" 'tab "agent-notify mode na" "agent-notify mode native "'
+    check "agent-notify orch → orchestrator" 'tab "agent-notify orch" "agent-notify orchestrator "'
+    check "agent-notify orchestrator of → off" 'tab "agent-notify orchestrator of" "agent-notify orchestrator off "'
+    check "tmux-status-lines un → uninstall" 'tab "tmux-status-lines un" "tmux-status-lines uninstall "'
+    # erepo is a devserver's: the laptop has no completion for it
+    if [ -f "$COMP_DIR/_erepo" ]; then
+        check "erepo l → list" 'tab "erepo l" "erepo list "'
+        check "erepo list --w → --workstream (Augustin, 2026-11-11: it offered nothing)" \
+            'tab "erepo list --w" "erepo list --workstream "'
+        check "erepo diff D1 --k → --keep" 'tab "erepo diff D1 --k" "erepo diff D1 --keep "'
+        # a workstream with an erepo clone (.erepo_meta) and a folder that isn't one
+        mkdir -p "$T/ws/myproj/clone" "$T/ws/myproj/notes"; touch "$T/ws/myproj/clone/.erepo_meta"
+        check "erepo rm myp → the workstream clone, as erepo list names it (not the other folder)" \
+            'EREPO_WORKSTREAM_DIR="$T/ws" tab "erepo rm myp" "erepo rm myproj/clone "'
+    fi
+    check "agent-doctor --feature agents → agents layout, from the doctor's own list" \
+        'tab "agent-doctor --feature agents" "agent-doctor --feature agents\\ layout "'
+}
+
+scenario_codex_completes_wherever_a_runtime_is_a_value() {
+    echo "Scenario: codex completes as the value of every flag that names a runtime or an engine (codex-21): the swarm tools', the hooks' and the screen tools'"
+
+    # when/then
+    local cmd
+    for cmd in "swarm-spawn --runtime" "swarm-name --runtime" "swarm-trust --runtime" "agent-state --runtime" \
+               "agent-notify --runtime" "agent-detect --engine" "agent-capture --engine"; do
+        check "$cmd co → codex" "tab \"$cmd co\" \"$cmd codex \""
+    done
+    check "swarm-hook-stop --runtime → codex, its one value" 'tab "swarm-hook-stop --runtime " "swarm-hook-stop --runtime codex "'
+    check "swarm-hook-session-end --runtime → codex" 'tab "swarm-hook-session-end --runtime " "swarm-hook-session-end --runtime codex "'
+}
+
+scenario_a_suite_completes_its_scenarios() {
+    echo "Scenario: a suite completes its own scenario names"
+
+    # when/then
+    check "agent-thaw-test thaw_skips_a_sh → the scenario" \
+        'tab "agent-thaw-test thaw_skips_a_sh" "agent-thaw-test thaw_skips_a_shell_that_runs_an_agent "'
+}
+
+scenario_para_status_completes_project_names() {
+    echo "Scenario: para-status completes the project folders of ~/gdrive/01_projects (here PARA_STATUS_ROOT, a sandbox) after its flags too; para-status-test its scenarios"
+
+    # given: the sandbox's projects; a stand-in ~/gdrive with another one
+    mkdir -p "$T/projects/linnet" "$T/projects/nightjar" "$T/projects/plover" \
+        "$T/projects/zz-sandbox" "$T/home/gdrive/01_projects/zz-real"
+
+    # when/then: the sandbox even with no PARA_STATUS_ROOT: the real ~/gdrive is a FUSE mount whose
+    # cold read outlasts tab's 10 s ("para-status --st → --stale" failed so, 3 times by 2026-10-29)
+    check "para-status zz → the sandbox's zz-sandbox, never ~/gdrive's" \
+        'HOME="$T/home" tab "para-status zz" "para-status zz-sandbox "'
+    check "para-status nig → nightjar" 'PARA_STATUS_ROOT="$T/projects" tab "para-status nig" "para-status nightjar "'
+    check "para-status --full li → linnet" \
+        'PARA_STATUS_ROOT="$T/projects" tab "para-status --full li" "para-status --full linnet "'
+    check "para-status --st → --stale" 'tab "para-status --st" "para-status --stale "'
+    check "para-status-test it_nev → the scenario" 'tab "para-status-test it_nev" "para-status-test it_never_writes "'
+}
+
+scenario_para_rename_completes_its_modes_and_run_dirs() {
+    echo "Scenario: para-rename completes its flags, and after --rollback the run dirs of PARA_RENAME_BACKUP_DIR (here a sandbox); para-rename-test its scenarios"
+
+    # given: one run dir in the sandbox
+    mkdir -p "$T/runs/para-rename-20261109-170000"
+
+    # when/then
+    check "para-rename --ap → --apply" 'tab "para-rename --ap" "para-rename --apply "'
+    check "para-rename --rollback → the sandbox's run dir" \
+        'PARA_RENAME_BACKUP_DIR="$T/runs" tab "para-rename --rollback " "$T/runs/para-rename-20261109-170000"'
+    check "para-rename-test rollback_n → the scenario" 'tab "para-rename-test rollback_n" "para-rename-test rollback_needs_a_run_dir "'
+}
+
+scenario_they_load_after_the_system_rc_s_compinit() {
+    echo "Scenario: a devserver's real startup: the system rc (sourced on ~/.zshrc line 1) runs compinit -i on the system fpath first, writing ~/.zcompdump; then our env file (as ~/.env.d/common/03_agent_completions.env); then 89_completions_init's compinit -C trusts that dump. Our completions still complete"
+
+    # given: a sandbox HOME with the shipped completions and the env file where agent-sync puts it
+    local h="$T/real-order"
+    mkdir -p "$h/.local/bin/completions" "$h/.env.d/common"
+    cp "$COMP_DIR"/_* "$h/.local/bin/completions/"
+    cp "$COMP_DIR/agent-completions.env" "$h/.env.d/common/03_agent_completions.env"
+    local order="export HOME=${h}; autoload -Uz compinit; compinit -i; source ~/.env.d/common/03_agent_completions.env; compinit -C"
+
+    # when/then: from a clean state (no dump yet)
+    check "clean state: agent-doctor --j → --json" 'TAB_SETUP="$order" tab "agent-doctor --j" "agent-doctor --json "'
+
+    # when/then: a dump left by the system rc's compinit, newer than every completion file
+    touch -d "1 hour ago" "$h/.local/bin/completions/"*
+    check "a dump without them: swarm-spawn --run → --runtime" \
+        'TAB_SETUP="$order" tab "swarm-spawn --run" "swarm-spawn --runtime "'
+}
+
+scenario_this_host_s_own_completions_load_too() {
+    echo "Scenario: this host's zsh setup (~/.env.d/common 00, 01, 89) also loads the user's ~/.zsh_completions and ~/.zsh_completions.private after the system rc's compinit -i (the same replay); skipped where there is no ~/.env.d"
+
+    local envd="${AGENT_ENVD:-$HOME/.env.d/common}" h="$T/user-comps"
+    local f
+    for f in 00_completions_fpath 01_zsh_options 89_completions_init; do
+        [ -f "$envd/$f.env" ] || { echo "  (no $envd/$f.env here: nothing to check)"; return 0; }
+    done
+
+    # given: a sandbox HOME with this host's 00, 01 (extended_glob: 89's dump test needs it) and
+    # 89, our 03, a completion in each user dir
+    mkdir -p "$h/.env.d/common" "$h/.zsh_completions" "$h/.zsh_completions.private" "$h/.local/bin/completions"
+    cp "$envd/00_completions_fpath.env" "$envd/01_zsh_options.env" "$envd/89_completions_init.env" "$h/.env.d/common/"
+    cp "$COMP_DIR/agent-completions.env" "$h/.env.d/common/03_agent_completions.env"
+    cp "$COMP_DIR"/_* "$h/.local/bin/completions/"
+    printf '#compdef worktool\n_arguments "--zebra[z]"\n' > "$h/.zsh_completions/_worktool"
+    printf '#compdef workpriv\n_arguments "--yak[y]"\n' > "$h/.zsh_completions.private/_workpriv"
+    local order="export HOME=${h}; autoload -Uz compinit; compinit -i"
+    order+="; for f in ~/.env.d/common/{00_completions_fpath,01_zsh_options,03_agent_completions,89_completions_init}.env; do source \$f; done"
+
+    # when/then
+    check "~/.zsh_completions: worktool --ze → --zebra" 'TAB_SETUP="$order" tab "worktool --ze" "worktool --zebra "'
+    check "~/.zsh_completions.private: workpriv --y → --yak" 'TAB_SETUP="$order" tab "workpriv --y" "workpriv --yak "'
+    check "ours still: agent-doctor --j → --json" 'TAB_SETUP="$order" tab "agent-doctor --j" "agent-doctor --json "'
+}
+
+scenario_the_register_skips_a_completion_the_dump_already_has() {
+    echo "Scenario: at the first prompt the register skips a completion whose function the dump already autoloaded (the Mac's: every one, ~63 file opens a shell; zsh's patch 0008) and keeps that function; the others it reads and registers as before"
+
+    # given: _alpha already a function (as the dump left it), its file unreadable (an open would
+    # say so); _beta not loaded yet
+    local h="$T/dumped" out
+    mkdir -p "$h/.local/bin/completions"
+    cp "$COMP_DIR/agent-completions.env" "$h/.local/bin/completions/"
+    printf '#compdef alpha\n_arguments "--ant[a]"\n' > "$h/.local/bin/completions/_alpha"
+    printf '#compdef beta\n_arguments "--bee[b]"\n' > "$h/.local/bin/completions/_beta"
+    chmod 000 "$h/.local/bin/completions/_alpha"
+
+    # when: the register, as at the first prompt
+    out=$(HOME="$h" zsh -f -c 'autoload -Uz compinit; compinit -D
+_alpha() { print from-the-dump }
+source ~/.local/bin/completions/agent-completions.env
+_agent_completions_register
+print -r -- "alpha: ${functions[_alpha]}"
+print -r -- "beta: ${_comps[beta]}"' 2>&1) || true
+    chmod 644 "$h/.local/bin/completions/_alpha"
+
+    # then
+    check "_alpha's file not opened (got: $out)" '! grep -qi "permission denied" <<< "$out"'
+    check "_alpha the dump's function still" 'grep -q "^alpha: .*from-the-dump" <<< "$out"'
+    check "_beta registered for beta" 'grep -q "^beta: _beta$" <<< "$out"'
+}
+
+scenario_every_completion_parses() {
+    echo "Scenario: every file in completions/ parses (zsh -n) and starts with #compdef or #autoload"
+
+    # given/when
+    local f bad=""
+    for f in "$COMP_DIR"/_*; do
+        zsh -n "$f" 2>/dev/null || bad+=" ${f##*/}(syntax)"
+        head -1 "$f" | grep -qE '^#(compdef .+|autoload)$' || bad+=" ${f##*/}(header)"
+    done
+
+    # then
+    check "all of them (bad:${bad:- none})" '[ -z "$bad" ]'
+    check "and there are some (> 30)" '[ "$(ls "$COMP_DIR" | wc -l)" -gt 30 ]'
+}
+
+scenario_the_env_file_puts_them_first_on_fpath() {
+    echo "Scenario: completions/agent-completions.env (agent-sync installs it in ~/.env.d/common) puts ~/.local/bin/completions first on fpath, and leaves ~/.zcompdump alone (it registers them at the first prompt instead)"
+
+    # given: a HOME with the completions and a dump older than them
+    local h="$T/home" first
+    mkdir -p "$h/.local/bin/completions"
+    cp "$COMP_DIR/agent-completions.env" "$h/.local/bin/completions/"
+    touch -d "1 hour ago" "$h/.zcompdump"; touch "$h/.local/bin/completions/_new"
+
+    # when
+    first=$(HOME="$h" zsh -f -c 'fpath=(/elsewhere); source ~/.local/bin/completions/agent-completions.env; print -r -- $fpath[1]' 2>&1) || true
+
+    # then
+    check "first on fpath (got: $first)" '[ "$first" = "$h/.local/bin/completions" ]'
+    check "the dump is left alone" '[ -e "$h/.zcompdump" ]'
+}
+
+run_suite "agent-completions tests" "$@"

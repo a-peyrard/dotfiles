@@ -1,0 +1,1110 @@
+#!/usr/bin/env bash
+# agent-inbox-test — the inbox: a devserver asks a session on the laptop (Mac swarm step 7)
+# Covers: agent-inbox agent-status-bar swarm-sessions swarm-nudge debate-round
+#
+# Usage: agent-inbox-test              Run all scenarios
+#        agent-inbox-test <name>...    Run those scenarios
+#        agent-inbox-test --list       List available scenarios
+#
+# Nothing can reach the laptop, so a devserver's send to a laptop pane leaves a request in a
+# queue on its own host (~/.cache/agent-sessions/requests/); the laptop's status bar picks it
+# up. Sandbox HOME with a servers.toml (devserver "main", the laptop "lap"); `hostname` is a
+# fake that says which host this is; `ssh` is a fake that logs, so a test sees any attempt to
+# reach the laptop.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+
+# fresh [this host] — a sandbox: servers.toml naming main (main.invalid) and the laptop lap
+# (lap.invalid); hostname answers [this host] (main.invalid); ssh logs and fails
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+    mkdir -p "$T/home/.config/agent-sessions" "$T/fake"
+    cat > "$T/home/.config/agent-sessions/servers.toml" <<'EOF'
+default = "main"
+
+[servers.main]
+host = "main.invalid"
+ssh_tunnel = 2222
+
+[servers.lap]
+host = "lap.invalid"
+laptop = true
+EOF
+    printf '#!/bin/bash\necho %q\n' "${1:-main.invalid}" > "$T/fake/hostname"
+    printf '#!/bin/bash\necho "$*" >> %q/ssh-calls\nexit 255\n' "$T" > "$T/fake/ssh"
+    chmod +x "$T/fake/"*
+    printf 'Please check the deploy.\nLine two, with `backticks` and $dollars.\n' > "$T/prompt.md"
+}
+
+# on_host <cmd...> — run a tool in the sandbox (no $TMUX_REMOTE_SERVERS: the file is the registry;
+# no $TMUX_PANE: the pane the suite runs from is real, nothing here may wake it or watch it)
+on_host() { env -u TMUX_REMOTE_SERVERS -u TMUX_PANE HOME="$T/home" PATH="$T/fake:$BIN_DIR:$PATH" "$@"; }
+
+queue() { echo "$T/home/.cache/agent-sessions/requests"; }
+requests() { { find "$(queue)" -maxdepth 1 -name '*.json' 2>/dev/null || true; } | sort; }
+# field <request file> <key> — one value of a request, as JSON
+field() { python3 -c 'import json, sys; print(json.dumps(json.load(open(sys.argv[1])).get(sys.argv[2])))' "$1" "$2"; }
+
+scenario_a_send_to_a_laptop_pane_is_queued() {
+    echo "Scenario: on a devserver, agent-inject to a pane on the laptop leaves a request in its queue (only the user can read it) and says so, exit 0; nothing tries to reach the laptop (Mac swarm step 7)"
+
+    # given
+    fresh
+
+    # when
+    local out rc=0 f
+    out="$(on_host agent-inject lap:%3 "$T/prompt.md" --id swarm-1 --name answer 2>&1)" || rc=$?
+    f="$(requests | head -1)"
+
+    # then
+    check "exit 0, queued, with when it is picked up (got $rc: $out)" \
+        '[ $rc -eq 0 ] && [ "$out" = "queued for lap (picked up within ~10 s while the laptop is connected)" ]'
+    check "one request in the queue" '[ "$(requests | wc -l)" -eq 1 ]'
+    check "the queue is the user's alone (0700)" '[ "$(stat -c %a "$(queue)")" = 700 ]'
+    check "an inject for lap's pane %3" \
+        '[ "$(field "$f" kind)" = "\"inject\"" ] && [ "$(field "$f" to)" = "\"lap\"" ] && [ "$(field "$f" pane)" = "\"%3\"" ]'
+    check "the prompt, byte for byte" \
+        'python3 -c "import json, sys; sys.exit(json.load(open(sys.argv[1]))[\"prompt\"] != open(sys.argv[2]).read())" "$f" "$T/prompt.md"'
+    check "the swarm id and name, and where it came from" \
+        '[ "$(field "$f" id)" = "\"swarm-1\"" ] && [ "$(field "$f" name)" = "\"answer\"" ] && [ "$(field "$f" from)" = "\"main\"" ]'
+    check "it expires 10 minutes after it was made" \
+        'python3 -c "import json, sys, time; r = json.load(open(sys.argv[1])); sys.exit(not (r[\"expires\"] - r[\"created\"] == 600 and abs(r[\"created\"] - time.time()) < 60))" "$f"'
+    check "no temp file left" '[ "$(ls -A "$(queue)" | wc -l)" -eq 1 ]'
+    check "no ssh to the laptop" '[ ! -e "$T/ssh-calls" ]'
+}
+
+scenario_swarm_send_queues_with_its_swarm_id_and_name() {
+    echo "Scenario: swarm-send --id/--name to a worker on the laptop queues the request with them (a failed paste comes back to that swarm), and resets the round here only: no call to the laptop (Mac swarm step 7)"
+
+    # given: a swarm whose worker answer is on the laptop, an answer from the last round
+    fresh
+    mkdir -p $SWARM_ROOT/"agent-inbox-test-$$"
+    local id="agent-inbox-test-$$" out rc=0 f
+    echo "answer:lap:%3" > "$SWARM_ROOT/$id/panes.txt"
+    echo old > "$SWARM_ROOT/$id/response-answer.md"
+
+    # when
+    out="$(on_host swarm-send "$T/prompt.md" --id "$id" --name answer 2>&1)" || rc=$?
+    f="$(requests | head -1)"
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ $rc -eq 0 ]'
+    check "queued with the swarm's id and the worker's name" \
+        '[ "$(field "$f" id)" = "\"$id\"" ] && [ "$(field "$f" name)" = "\"answer\"" ]'
+    check "the round reset here (the last answer gone, a turn-start stamp)" \
+        '[ ! -e "$SWARM_ROOT/$id/response-answer.md" ] && [ -s "$SWARM_ROOT/$id/.turnstart-answer" ]'
+    check "no ssh to the laptop, no warning about it (got: $out)" '[ ! -e "$T/ssh-calls" ] && [[ "$out" != *WARNING* ]]'
+    rm -rf "$SWARM_ROOT/$id"
+}
+
+scenario_other_unknown_servers_still_fail() {
+    echo "Scenario: a pane on a server the registry doesn't know is still an error, not queued; on the laptop itself, its own alias is local, not queued (Mac swarm step 7)"
+
+    # given
+    fresh
+
+    # when/then: an unknown server
+    local out rc=0
+    out="$(on_host agent-inject nope:%3 "$T/prompt.md" 2>&1)" || rc=$?
+    check "exit 1 with the reason (got $rc: $out)" '[ $rc -eq 1 ] && [[ "$out" == *"unknown server"* ]]'
+    check "nothing queued" '[ -z "$(requests)" ]'
+
+    # when/then: on the laptop, lap:%3 is a local pane (here: one that doesn't exist)
+    fresh lap.invalid
+    rc=0; out="$(on_host agent-inject lap:%999999 "$T/prompt.md" 2>&1)" || rc=$?
+    check "a local pane there: no such pane, exit 1 (got $rc: $out)" '[ $rc -eq 1 ] && [[ "$out" == *"does not exist"* ]]'
+    check "nothing queued there either" '[ -z "$(requests)" ]'
+}
+
+# ── The pickup, on the laptop ───────────────────────────────────────────────
+
+# two_hosts — the laptop is this host (HOME $T/lap, hostname lap.invalid, the suite's swarm root);
+# the devserver main is a fake tmux-remote away: its commands run with HOME $T/dev, so its swarm
+# root is its home's, $DEV_SWARM, and their own /tmp/swarm ($T/dev-legacy, a mount namespace).
+# On the laptop, agent-inject is a fake: it logs the pane and the prompt (inject-<n>), and exits
+# $T/inject-rc (0).
+two_hosts() {
+    fresh
+    DEV_SWARM="$T/dev/.cache/agent-sessions/swarm"
+    mkdir -p "$T/dev/.config/agent-sessions" "$T/lap/.config/agent-sessions" "$T/dev-legacy" "$T/fake-dev" "$T/fake-lap"
+    cp "$T/home/.config/agent-sessions/servers.toml" "$T/dev/.config/agent-sessions/"
+    cp "$T/home/.config/agent-sessions/servers.toml" "$T/lap/.config/agent-sessions/"
+    printf '#!/bin/bash\necho main.invalid\n' > "$T/fake-dev/hostname"
+    printf '#!/bin/bash\necho lap.invalid\n' > "$T/fake-lap/hostname"
+    # as-main <cmd…>: main's /tmp/swarm is $T/dev-legacy (a mount namespace; the macOS laptop has
+    # no unshare: there LEGACY_SWARM_ROOT names it)
+    printf '#!/bin/bash\ncommand -v unshare >/dev/null || LEGACY_SWARM_ROOT=%q exec "$@"\nexec unshare -rm bash -c %q %q "$@"\n' \
+        "$T/dev-legacy" 'mount --bind "$0" /tmp/swarm && exec "$@"' "$T/dev-legacy" > "$T/as-main"
+    chmod +x "$T/as-main"
+    cat > "$T/fake-lap/tmux-remote" <<EOF
+#!/bin/bash
+# main is another host: its HOME is $T/dev (its swarm root under it), its /tmp/swarm $T/dev-legacy
+echo "\$*" >> "$T/tr-calls"
+while [ "\$1" = --timeout ]; do shift 2; done
+[ "\$1" = exec ] && [ "\$2" = main ] || { echo "fake tmux-remote: \$*" >&2; exit 9; }
+in=\$(mktemp); [ -t 0 ] || cat > "\$in"
+rc=0
+env -u SWARM_ROOT -u LEGACY_SWARM_ROOT HOME="$T/dev" PATH="$T/fake-dev:\$PATH" "$T/as-main" bash -c "\$3" < "\$in" || rc=\$?
+rm -f "\$in"; exit \$rc
+EOF
+    cat > "$T/fake-lap/agent-inject" <<EOF
+#!/bin/bash
+echo "\$*" >> "$T/inject-args"
+n=\$(ls "$T"/inject-[0-9]* 2>/dev/null | wc -l)
+{ echo "\$1"; cat "\$2"; } > "$T/inject-\$n"
+rc=\$(cat "$T/inject-rc" 2>/dev/null || echo 0)
+[ "\$rc" = 1 ] && echo "ERROR: Pane \$1 does not exist" >&2
+exit \$rc
+EOF
+    # the laptop's agent-detect --status: what $T/lap-status says (idle without it)
+    printf '#!/bin/bash\necho "$*" >> %q/detect-calls\ncat %q/lap-status 2>/dev/null || echo idle\n' "$T" "$T" \
+        > "$T/fake-lap/agent-detect"
+    chmod +x "$T/fake-dev/"* "$T/fake-lap/"*
+    ID="agent-inbox-test-$$-$RANDOM"
+}
+on_dev() { env -u TMUX_REMOTE_SERVERS -u TMUX_PANE -u SWARM_ROOT LEGACY_SWARM_ROOT="$T/dev-legacy" HOME="$T/dev" PATH="$T/fake-dev:$BIN_DIR:$PATH" "$@"; }
+on_lap() { env -u TMUX_REMOTE_SERVERS -u TMUX_PANE HOME="$T/lap" PATH="$T/fake-lap:$BIN_DIR:$PATH" "$@"; }
+dev_queue() { ls -A "$T/dev/.cache/agent-sessions/requests" 2>/dev/null || true; }
+injects() { ls "$T"/inject-[0-9]* 2>/dev/null | wc -l; }
+lap_done() { rm -rf "$SWARM_ROOT/$ID"; }
+
+scenario_the_laptop_picks_a_request_up_and_pastes_it() {
+    echo "Scenario: agent-inbox pull <server> on the laptop takes the requests waiting for it there, pastes each prompt into its pane (agent-inject), readies the swarm folder for the answer (who asked, the worker's pane, a fresh round) and clears the queue (Mac swarm step 7)"
+
+    # given: main queued a request for the laptop's pane %3, swarm $ID, worker answer
+    two_hosts
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    mkdir -p "$SWARM_ROOT/$ID"; echo old > "$SWARM_ROOT/$ID/response-answer.md"
+
+    # when
+    local out rc=0
+    out="$(on_lap agent-inbox pull main 2>&1)" || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ $rc -eq 0 ]'
+    check "one paste, into %3" '[ "$(injects)" -eq 1 ] && [ "$(head -1 "$T/inject-0")" = "%3" ]'
+    check "the prompt, byte for byte" 'cmp -s <(tail -n +2 "$T/inject-0") "$T/prompt.md"'
+    check "the swarm folder knows who asked" '[ "$(cat "$SWARM_ROOT/$ID/.asker")" = main ]'
+    check "the worker's pane, here" 'grep -qx "answer:local:%3" "$SWARM_ROOT/$ID/panes.txt"'
+    check "a fresh round: the last answer gone, a turn-start stamp" \
+        '[ ! -e "$SWARM_ROOT/$ID/response-answer.md" ] && [ -s "$SWARM_ROOT/$ID/.turnstart-answer" ]'
+    check "main's queue is empty (got: $(dev_queue))" '[ -z "$(dev_queue)" ]'
+    check "logged (src inbox, pasted)" \
+        'grep -q "\"src\":\"inbox\".*\"to\":\"pasted\"" "$T/lap/.cache/agent-sessions/events.jsonl"'
+
+    # when: nothing waits
+    : > "$T/tr-calls"; rc=0; on_lap agent-inbox pull main >/dev/null 2>&1 || rc=$?
+
+    # then
+    check "a pull with nothing waiting: exit 0, no paste" '[ $rc -eq 0 ] && [ "$(injects)" -eq 1 ]'
+    lap_done
+}
+
+scenario_two_pulls_paste_once() {
+    echo "Scenario: two pulls at once (two status bar refreshes) paste a request once: each claims it by renaming it there first (Mac swarm step 7)"
+
+    # given
+    two_hosts
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+
+    # when
+    on_lap agent-inbox pull main >/dev/null 2>&1 & local a=$!
+    on_lap agent-inbox pull main >/dev/null 2>&1 & local b=$!
+    wait "$a" "$b" || true
+
+    # then
+    check "one paste (got $(injects))" '[ "$(injects)" -eq 1 ]'
+    check "the queue is empty" '[ -z "$(dev_queue)" ]'
+    lap_done
+}
+
+scenario_a_paste_that_fails_comes_back_as_an_error() {
+    echo "Scenario: a paste that fails on the laptop (stalled, a dialog, the pane gone) becomes the worker's error file in the asking swarm's folder there, so its swarm-wait exits 1 with the reason (Mac swarm step 7)"
+
+    # given/when/then: each failure agent-inject reports
+    local rc want
+    for rc in 3 4 1; do
+        two_hosts; echo "$rc" > "$T/inject-rc"
+        on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+        on_lap agent-inbox pull main >/dev/null 2>&1 || true
+        case $rc in
+            3) want="the laptop's pane %3 didn't take the prompt (not submitted after two Enters)" ;;
+            4) want="the laptop's pane %3 shows a dialog: nothing was pasted" ;;
+            1) want="the laptop couldn't paste into %3: ERROR: Pane %3 does not exist" ;;
+        esac
+        check "agent-inject exit $rc: main's error file says so (got: $(cat "$DEV_SWARM/$ID/error-answer.md" 2>/dev/null))" \
+            '[ "$(cat "$DEV_SWARM/$ID/error-answer.md")" = "agent-inbox: $want" ]'
+        check "and the queue is empty" '[ -z "$(dev_queue)" ]'
+        lap_done
+    done
+}
+
+scenario_an_expired_or_bad_request_is_not_pasted() {
+    echo "Scenario: a request not picked up within 10 minutes, or one that fails the checks (a pane that isn't %N), is dropped unpasted with an error file; one for another laptop is left alone; nothing is taken from a queue others can write to (Mac swarm step 7)"
+
+    # given: an expired request
+    two_hosts
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    local f
+    f="$(ls "$T/dev/.cache/agent-sessions/requests/"*.json)"
+    python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); r["expires"] = r["created"] - 1; json.dump(r, open(sys.argv[1], "w"))' "$f"
+
+    # when
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+
+    # then
+    check "no paste" '[ "$(injects)" -eq 0 ]'
+    check "the error says it expired (got: $(cat "$DEV_SWARM/$ID/error-answer.md" 2>/dev/null))" \
+        '[ "$(cat "$DEV_SWARM/$ID/error-answer.md")" = "agent-inbox: expired: the laptop didn'"'"'t pick it up within 10 min (asleep, or its tab closed)" ]'
+    check "dropped" '[ -z "$(dev_queue)" ]'
+    lap_done
+
+    # given: a request whose pane isn't %N (written by hand), and one for another laptop
+    two_hosts
+    mkdir -p "$T/dev/.cache/agent-sessions/requests"; chmod 700 "$T/dev/.cache/agent-sessions/requests"
+    printf '{"kind": "inject", "to": "lap", "pane": "%%3; touch /tmp/x", "prompt": "hi", "id": "%s", "name": "answer", "from": "main", "created": %s, "expires": %s}' \
+        "$ID" "$(date +%s)" "$(( $(date +%s) + 600 ))" > "$T/dev/.cache/agent-sessions/requests/1-bad.json"
+    printf '{"kind": "inject", "to": "other", "pane": "%%3", "prompt": "hi", "id": null, "name": null, "from": "main", "created": %s, "expires": %s}' \
+        "$(date +%s)" "$(( $(date +%s) + 600 ))" > "$T/dev/.cache/agent-sessions/requests/2-other.json"
+
+    # when
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+
+    # then
+    check "no paste" '[ "$(injects)" -eq 0 ]'
+    check "the bad one: an error, dropped (got: $(cat "$DEV_SWARM/$ID/error-answer.md" 2>/dev/null))" \
+        '[ "$(cat "$DEV_SWARM/$ID/error-answer.md")" = "agent-inbox: refused a request that fails the checks (pane \"%3; touch /tmp/x\")" ] && [ ! -e "$T/dev/.cache/agent-sessions/requests/1-bad.json" ]'
+    check "the other laptop's: left alone" '[ "$(dev_queue)" = 2-other.json ]'
+    lap_done
+
+    # given: a queue others could write to
+    two_hosts
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    chmod 777 "$T/dev/.cache/agent-sessions/requests"
+
+    # when
+    local out rc=0
+    out="$(on_lap agent-inbox pull main 2>&1)" || rc=$?
+
+    # then
+    check "nothing taken, exit 1, why (got $rc: $out)" \
+        '[ $rc -eq 1 ] && [ "$(injects)" -eq 0 ] && [ -n "$(dev_queue)" ] && [[ "$out" == *"others can write to"* ]]'
+    lap_done
+}
+
+scenario_pull_runs_on_the_laptop_only() {
+    echo "Scenario: agent-inbox pull refuses to run anywhere but on the laptop (Mac swarm step 7)"
+
+    # given: this host is the devserver
+    two_hosts
+
+    # when
+    local out rc=0
+    out="$(on_dev agent-inbox pull main 2>&1)" || rc=$?
+
+    # then
+    check "exit 2, why (got $rc: $out)" '[ $rc -eq 2 ] && [ "$out" = "agent-inbox: pull runs on the laptop (servers.toml'"'"'s laptop entry)" ]'
+}
+
+# ── The answer ──────────────────────────────────────────────────────────────
+
+scenario_the_answer_goes_back_to_the_devserver_that_asked() {
+    echo "Scenario: on the laptop, swarm-respond for a request a devserver sent copies the answer to that devserver's swarm folder, under the name of the file handed to it too (as swarm-wait brings a remote worker's back); one that can't get there waits in the laptop's outbox, in order, until its next check of that server (Mac swarm step 7; step 8 follow-up 2)"
+
+    # given: main asked; the laptop pasted it; the session wrote its answer to round-1-x.md
+    two_hosts
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    on_lap agent-inbox pull main >/dev/null 2>&1
+    printf 'The deploy is fine.\n' > "$SWARM_ROOT/$ID/round-1-x.md"
+
+    # when
+    local out rc=0
+    out="$(on_lap swarm-respond --id "$ID" --name answer "$SWARM_ROOT/$ID/round-1-x.md" 2>&1)" || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ $rc -eq 0 ]'
+    check "main has the answer as response-answer.md" 'cmp -s "$DEV_SWARM/$ID/response-answer.md" "$SWARM_ROOT/$ID/round-1-x.md"'
+    check "and under the handed file's name" 'cmp -s "$DEV_SWARM/$ID/round-1-x.md" "$SWARM_ROOT/$ID/round-1-x.md"'
+    check "published here too, as for any worker" '[ -e "$SWARM_ROOT/$ID/response-answer.md" ] && [ -e "$SWARM_ROOT/$ID/.signaled-answer" ]'
+
+    # when: main can't be reached (the laptop just restarted), a new answer
+    rm -f "$DEV_SWARM/$ID/response-answer.md" "$DEV_SWARM/$ID/round-1-x.md"
+    cp "$T/fake-lap/tmux-remote" "$T/tmux-remote.reachable"
+    printf '#!/bin/bash\nexit 255\n' > "$T/fake-lap/tmux-remote"
+    rc=0; out="$(on_lap swarm-respond --id "$ID" --name answer "$SWARM_ROOT/$ID/round-1-x.md" 2>&1)" || rc=$?
+
+    # then
+    check "exit 0, it goes out later, naming who asked (got $rc: $out)" \
+        '[ $rc -eq 0 ] && [[ "$out" == *"couldn'"'"'t reach main now: the answer goes out at the laptop'"'"'s next check of it"* ]]'
+    check "both copies wait in the laptop's outbox, in order" \
+        '[ "$(python3 -c "import json, sys; print(\" \".join(e[\"name\"] for e in json.load(open(sys.argv[1]))))" "$T/lap/.cache/agent-sessions/inbox-outbox.json")" = "round-1-x.md response-answer.md" ]'
+
+    # when: main answers again; the next check (a pull, nothing waiting there)
+    cp "$T/tmux-remote.reachable" "$T/fake-lap/tmux-remote"
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+
+    # then
+    check "delivered" 'cmp -s "$DEV_SWARM/$ID/response-answer.md" "$SWARM_ROOT/$ID/round-1-x.md" && cmp -s "$DEV_SWARM/$ID/round-1-x.md" "$SWARM_ROOT/$ID/round-1-x.md"'
+    check "the outbox is empty" '[ "$(python3 -c "import json, sys; print(len(json.load(open(sys.argv[1]))))" "$T/lap/.cache/agent-sessions/inbox-outbox.json")" = 0 ]'
+    lap_done
+}
+
+scenario_swarm_wait_waits_here_for_a_worker_on_the_laptop() {
+    echo "Scenario: on the devserver, swarm-wait for a worker on the laptop waits for the answer in its own folder (the laptop copies it there), exits 3 on the turn-end marker the laptop leaves, 1 on its error file; it never tries to reach the laptop or read the pane's state here (Mac swarm step 7); run from an agent's pane (TMUX_PANE), as the suites often are, its exit 3 leaves no late watcher on that real pane (one raced the folder's removal and killed the suite, 2026-11-11)"
+
+    # given: a swarm whose worker answer is on the laptop; swarm-wait-boot is a fake that logs;
+    # setsid too (a late watcher starts through it)
+    fresh
+    local id="agent-inbox-test-$$-$RANDOM" rc out
+    mkdir -p "$SWARM_ROOT/$id"; echo "answer:lap:%3" > "$SWARM_ROOT/$id/panes.txt"
+    printf '#!/bin/bash\necho "$*" >> %q/boot-calls\nexit 0\n' "$T" > "$T/fake/swarm-wait-boot"; chmod +x "$T/fake/swarm-wait-boot"
+    printf '#!/bin/bash\necho "$*" >> %q/setsid-calls\n' "$T" > "$T/fake/setsid"; chmod +x "$T/fake/setsid"
+
+    # when: the answer lands 1 s later
+    ( sleep 1; echo "fine" > "$SWARM_ROOT/$id/response-answer.md" ) &
+    rc=0; on_host swarm-wait --id "$id" --name answer --timeout 10 >/dev/null 2>&1 || rc=$?
+
+    # then
+    check "exit 0 once it lands (got $rc)" '[ $rc -eq 0 ]'
+    check "no ssh, no pane state read here" '[ ! -e "$T/ssh-calls" ] && [ ! -e "$T/boot-calls" ]'
+
+    # when/then: the laptop left the turn-end marker, no answer
+    rm -f "$SWARM_ROOT/$id/response-answer.md"; touch "$SWARM_ROOT/$id/.turnend-answer"
+    rc=0; out="$(TMUX_PANE=%999 on_host swarm-wait --id "$id" --name answer --timeout 10 2>&1)" || rc=$?
+    check "exit 3 on the marker (got $rc: $out)" '[ $rc -eq 3 ]'
+    check "no late watcher started (got: $(cat "$T/setsid-calls" 2>/dev/null || true))" '[ ! -e "$T/setsid-calls" ]'
+
+    # when/then: its error file
+    rm -f "$SWARM_ROOT/$id/.turnend-answer"; echo "agent-inbox: expired" > "$SWARM_ROOT/$id/error-answer.md"
+    rc=0; out="$(on_host swarm-wait --id "$id" --name answer --timeout 10 2>&1)" || rc=$?
+    check "exit 1 with it (got $rc: $out)" '[ $rc -eq 1 ] && [[ "$out" == *"agent-inbox: expired"* ]]'
+    rm -rf "$SWARM_ROOT/$id"
+}
+
+# ── The pane watch ──────────────────────────────────────────────────────────
+
+# boot_says <exit code> [reason] — the laptop's swarm-wait-boot: 0 the turn ended, 1 the worker
+# is gone (reason on stderr), 2 still working
+boot_says() {
+    printf '#!/bin/bash\necho "$*" >> %q/boot-calls\n[ -n %q ] && echo %q >&2\nexit %s\n' "$T" "${2:-}" "${2:-}" "$1" > "$T/fake-lap/swarm-wait-boot"
+    chmod +x "$T/fake-lap/swarm-wait-boot"
+}
+pending() { python3 -c 'import json, sys; print(len(json.load(open(sys.argv[1]))))' "$T/lap/.cache/agent-sessions/inbox-pending.json" 2>/dev/null || echo 0; }
+
+scenario_a_turn_that_ends_without_an_answer_is_reported_to_the_asker() {
+    echo "Scenario: on the laptop, agent-inbox watch checks the panes it pasted into: still working, nothing yet; the turn ended with no answer, the turn-end marker goes to the asking devserver (its swarm-wait exits 3); answered, dropped quietly; the pane gone, an error file (Mac swarm step 7, Augustin's choice 3)"
+
+    # given: main asked, the laptop pasted; the session is still working
+    two_hosts; boot_says 2
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    on_lap agent-inbox pull main >/dev/null 2>&1
+
+    # when
+    on_lap agent-inbox watch >/dev/null 2>&1 || true
+
+    # then
+    check "one paste watched" '[ "$(pending)" -eq 1 ]'
+    check "it asked about that worker" 'grep -q -- "--id $ID --name answer --timeout 0" "$T/boot-calls"'
+    check "nothing sent yet" '[ ! -e "$DEV_SWARM/$ID/.turnend-answer" ]'
+
+    # when: its turn ended on its background agents: its pane reads working
+    boot_says 0; echo working > "$T/lap-status"
+    on_lap agent-inbox watch >/dev/null 2>&1 || true
+
+    # then
+    check "its pane reads working: nothing sent, still watched" \
+        '[ ! -e "$DEV_SWARM/$ID/.turnend-answer" ] && [ "$(pending)" -eq 1 ]'
+    check "it asked that pane's status" 'grep -qx -- "--pane %3 --status" "$T/detect-calls"'
+
+    # when: the turn ended, no answer
+    echo idle > "$T/lap-status"
+    on_lap agent-inbox watch >/dev/null 2>&1 || true
+
+    # then
+    check "the turn-end marker is on main" '[ -e "$DEV_SWARM/$ID/.turnend-answer" ]'
+    check "no longer watched" '[ "$(pending)" -eq 0 ]'
+    lap_done
+
+    # given: a paste the session answered, still in its turn
+    two_hosts; boot_says 2
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    on_lap agent-inbox pull main >/dev/null 2>&1
+    echo fine > "$SWARM_ROOT/$ID/response-answer.md"
+
+    # when
+    on_lap agent-inbox watch >/dev/null 2>&1 || true
+
+    # then
+    check "answered: no marker, dropped" '[ ! -e "$DEV_SWARM/$ID/.turnend-answer" ] && [ "$(pending)" -eq 0 ]'
+    lap_done
+
+    # given: a paste whose pane went away
+    two_hosts; boot_says 1 "ERROR: pane %3 is gone"
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    on_lap agent-inbox pull main >/dev/null 2>&1
+
+    # when
+    on_lap agent-inbox watch >/dev/null 2>&1 || true
+
+    # then
+    check "an error file on main, with the reason (got: $(cat "$DEV_SWARM/$ID/error-answer.md" 2>/dev/null))" \
+        '[ "$(cat "$DEV_SWARM/$ID/error-answer.md")" = "agent-inbox: the laptop'"'"'s worker in %3 is gone: ERROR: pane %3 is gone" ]'
+    check "dropped" '[ "$(pending)" -eq 0 ]'
+    lap_done
+}
+
+scenario_a_paste_without_a_swarm_or_that_failed_is_not_watched() {
+    echo "Scenario: only a paste with a swarm to report to, and that went in, is watched (Mac swarm step 7)"
+
+    # given: a request without a swarm, and one whose paste fails
+    two_hosts; boot_says 2
+    on_dev agent-inbox send --to lap --pane %3 "$T/prompt.md" >/dev/null
+    on_lap agent-inbox pull main >/dev/null 2>&1
+    echo 4 > "$T/inject-rc"
+    on_dev agent-inbox send --to lap --pane %4 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    on_lap agent-inbox pull main >/dev/null 2>&1
+
+    # then
+    check "nothing watched" '[ "$(pending)" -eq 0 ]'
+    lap_done
+}
+
+# ── The status bar's count call ─────────────────────────────────────────────
+
+SB="$BIN_DIR/agent-status-bar"
+# sb <python> — run code with the status bar loaded as m (as tmux-remote-test's sb_build does)
+sb() { python3 -c 'import importlib.machinery, sys
+m = importlib.machinery.SourceFileLoader("sb", sys.argv[1]).load_module()
+exec(sys.argv[2])' "$SB" "$1"; }
+# a tmux that knows one agent pane, %3 in window 2 "swarm mac" (its process: a sleep named claude);
+# the first case answers status_rows' listing (pane id, pid, window index, window name)
+fake_tmux_one_pane() {
+    printf '#!/bin/bash\ncase "$*" in *pane_pid*window_index*) printf "%%s\\t%%s\\t%%s\\t%%s\\t%%s\\n" %%3 %s 2 "swarm mac" 0 ;; *list-panes*) echo "%%3|2|swarm mac|%s" ;; esac\nexit 0\n' "$1" "$1" > "$2/tmux"
+    chmod +x "$2/tmux"
+}
+
+scenario_the_count_script_takes_the_laptop_s_state_and_counts_its_requests() {
+    echo "Scenario: on a devserver, the count script the laptop's status bar runs there leaves the laptop's state (its counts and sessions, for the laptop box and swarm-sessions --all) and prints how many requests wait for it; a devserver's own call does neither (Mac swarm step 7, Augustin's choice 5)"
+
+    # given: main's queue holds one request for lap and one for another laptop; no agents there
+    two_hosts
+    on_dev agent-inbox send --to lap --pane %3 "$T/prompt.md" >/dev/null
+    printf '{"kind": "inject", "to": "other"}' > "$T/dev/.cache/agent-sessions/requests/9-other.json"
+    printf '#!/bin/bash\nexit 0\n' > "$T/fake-dev/tmux"; chmod +x "$T/fake-dev/tmux"
+    local script out
+    script="$(sb 'print(m.REMOTE_COUNT_SCRIPT)')"
+
+    # when: the laptop's call, its state on stdin
+    out="$(echo '{"ts": 1, "counts": {"ni": 1, "u": 0, "w": 2, "i": 0}}' | on_dev bash -c "$script lap" 2>&1)" || true
+
+    # then
+    check "counts, then one request waiting (got: $out)" '[ "$(echo "$out" | tail -1)" = "0 0 0 0 1" ]'
+    check "the laptop's state left there" \
+        '[ "$(python3 -c "import json, sys; print(json.load(open(sys.argv[1]))[\"counts\"][\"w\"])" "$T/dev/.cache/agent-sessions/laptop-lap.json")" = 2 ]'
+
+    # when: a devserver's own call (no laptop named; even with something on stdin)
+    rm -f "$T/dev/.cache/agent-sessions/laptop-lap.json"
+    out="$(echo '{"ts": 1}' | on_dev bash -c "$script" 2>&1)" || true
+
+    # then
+    check "no request count for it, nothing left (got: $out)" \
+        '[ "$(echo "$out" | tail -1)" = "0 0 0 0 0" ] && [ -z "$(ls "$T/dev/.cache/agent-sessions/" | grep laptop)" ]'
+}
+
+scenario_the_laptop_s_refresh_hands_over_its_state_and_pulls_waiting_requests() {
+    echo "Scenario: on the laptop, the status bar's refresh of a server runs the count call there for real (the command as ssh hands it to a shell): the laptop's counts and agent panes (swarm-sessions' remote form) land on the server, the server's counts come back, and agent-inbox pull <server> runs when requests wait there; not when none do (Mac swarm step 7, Augustin's choice 5)"
+
+    # given: the laptop has one agent pane and the bar's last counts; main (two_hosts' fake
+    # tmux-remote: a shell with main's HOME) has no agents and one request waiting for lap
+    two_hosts
+    ln -s "$(command -v sleep)" "$T/claude"; "$T/claude" 30 & local agent=$!
+    # the agent's parent is this shell: make it the pane's process
+    fake_tmux_one_pane "$$" "$T/fake-lap"
+    printf '#!/bin/bash\nexit 0\n' > "$T/fake-dev/tmux"; chmod +x "$T/fake-dev/tmux"
+    mkdir -p "$T/lap/.cache/agent-sessions"
+    echo '{"red": 0, "orange": 1, "green": 2, "grey": 0}' > "$T/lap/.cache/agent-sessions/statusbar-counts.json"
+    printf '#!/bin/bash\necho "$*" >> %q/inbox-calls\n' "$T" > "$T/fake-lap/agent-inbox"; chmod +x "$T/fake-lap/agent-inbox"
+    on_dev agent-inbox send --to lap --pane %3 "$T/prompt.md" >/dev/null
+    local state="$T/dev/.cache/agent-sessions/laptop-lap.json"
+
+    # when
+    on_lap python3 "$SB" --refresh-remote main >/dev/null 2>&1 || true
+
+    # then
+    check "the count call worked: main's counts recorded (got: $(cat "$T/lap/.cache/agent-sessions/remote-state-main.json" 2>/dev/null))" \
+        'python3 -c "import json, sys; sys.exit(not json.load(open(sys.argv[1]))[\"ok\"])" "$T/lap/.cache/agent-sessions/remote-state-main.json"'
+    check "the laptop's counts landed on main" \
+        '[ "$(python3 -c "import json, sys; c = json.load(open(sys.argv[1]))[\"counts\"]; print(c[\"u\"], c[\"w\"])" "$state")" = "1 2" ]'
+    check "and its agent pane with the laptop's own verdict (swarm-sessions --rows), no raw state (got: $(cat "$state" 2>/dev/null))" \
+        'python3 -c "import json, sys; d = json.load(open(sys.argv[1])); r = d[\"rows\"]
+sys.exit(not (len(r) == 1 and r[0][\"pane\"] == \"%3\" and r[0][\"window_name\"] == \"swarm mac\" and r[0][\"status\"] == \"idle\" and \"state\" not in d))" "$state"'
+    check "a request waits: pull main" 'grep -qx "pull main" "$T/inbox-calls"'
+
+    # when: none waits
+    rm -f "$T/inbox-calls" "$T/lap/.cache/agent-sessions/remote-refresh-main.lock" "$T/dev/.cache/agent-sessions/requests/"*.json
+    on_lap python3 "$SB" --refresh-remote main >/dev/null 2>&1 || true
+
+    # then
+    check "none: no pull" '[ ! -e "$T/inbox-calls" ]'
+    kill "$agent" 2>/dev/null || true
+}
+
+scenario_the_laptop_s_bar_runs_the_watch_while_pastes_are_pending() {
+    echo "Scenario: on the laptop, the status bar runs agent-inbox watch in the background while pastes are pending, at most every few seconds; not when none are (Mac swarm step 7, Augustin's choices 3 and 5)"
+
+    # given: one pending paste
+    two_hosts
+    printf '#!/bin/bash\necho "$*" >> %q/inbox-calls\n' "$T" > "$T/fake-lap/agent-inbox"; chmod +x "$T/fake-lap/agent-inbox"
+    mkdir -p "$T/lap/.cache/agent-sessions"
+    echo '[{"id": "x", "name": "answer", "pane": "%3", "asker": "main", "since": 1}]' > "$T/lap/.cache/agent-sessions/inbox-pending.json"
+
+    # when: two polls in a row
+    on_lap bash -c "$(declare -f sb); SB=$SB; sb 'm.spawn_inbox_watch(); m.spawn_inbox_watch()'" >/dev/null 2>&1 || true
+
+    # then
+    check "one watch (got: $(cat "$T/inbox-calls" 2>/dev/null | tr '\n' ' '))" 'wait_for "[ -s \"$T/inbox-calls\" ]" 5 && sleep 0.5 && [ "$(grep -cx watch "$T/inbox-calls")" -eq 1 ]'
+
+    # when: nothing pending
+    rm -f "$T/inbox-calls" "$T/lap/.cache/agent-sessions/inbox-watch.lock"; echo '[]' > "$T/lap/.cache/agent-sessions/inbox-pending.json"
+    on_lap bash -c "$(declare -f sb); SB=$SB; sb 'm.spawn_inbox_watch()'" >/dev/null 2>&1 || true
+    sleep 0.5
+
+    # then
+    check "none pending: no watch" '[ ! -e "$T/inbox-calls" ]'
+}
+
+# ── The laptop, seen from a devserver ───────────────────────────────────────
+
+# laptop_state <age> — main holds what the laptop's last count call left, <age> ago: counts
+# (needs input 1, unread 2, idle 3) and one agent pane, %3 in window 2 "swarm mac", working
+laptop_state() {
+    mkdir -p "$T/dev/.cache/agent-sessions"
+    python3 -c 'import json, sys
+print(json.dumps({"ts": 1, "counts": {"ni": 1, "u": 2, "w": 0, "i": 3},
+                  "rows": [{"pane": "%3", "window_index": "2", "window_name": "swarm mac", "engine": "claude",
+                            "session_id": "abcdef0123456789", "status": "working"}]}))' \
+        > "$T/dev/.cache/agent-sessions/laptop-lap.json"
+    touch -d "$1 ago" "$T/dev/.cache/agent-sessions/laptop-lap.json"
+}
+
+scenario_a_devserver_shows_the_laptop_box_from_its_last_check() {
+    echo "Scenario: a devserver's bar shows a box for the laptop from what its last check left there; greyed (✗, dim counts) once 30 s old; none before the laptop ever checked in; it never tries to reach the laptop (Mac swarm step 7, design §4)"
+
+    # given: main, freshly checked by the laptop; tmux-remote logs (main has no other server)
+    two_hosts; laptop_state "2 seconds"
+    printf '#!/bin/bash\necho "$*" >> %q/tr-calls\nexit 1\n' "$T" > "$T/fake-dev/tmux-remote"; chmod +x "$T/fake-dev/tmux-remote"
+    local out
+
+    # when
+    out="$(on_dev bash -c "$(declare -f sb); SB=$SB; sb 'print(m.build_server_summary())'" 2>&1)" || true
+
+    # then
+    check "a lap box: its label, needs input 1, unread 2, idle 3 (got: $out)" \
+        '[[ "$out" == *"lap#[default] "* && "$out" == *" 1 #[default]"* && "$out" == *" 2 #[default]"* && "$out" == *" 3 #[default]"* ]]'
+    check "nothing tried to reach it" '[ ! -e "$T/tr-calls" ]'
+
+    # when: 1 minute old
+    laptop_state "1 minute"
+    out="$(on_dev bash -c "$(declare -f sb); SB=$SB; sb 'print(m.build_server_summary())'" 2>&1)" || true
+
+    # then
+    check "greyed: ✗ and dim counts (got: $out)" '[[ "$out" == *"lap ✗"* && "$out" == *",dim]1"* ]]'
+
+    # when: the laptop never checked in
+    rm -f "$T/dev/.cache/agent-sessions/laptop-lap.json"
+    out="$(on_dev bash -c "$(declare -f sb); SB=$SB; sb 'print(m.build_server_summary())'" 2>&1)" || true
+
+    # then
+    check "no box (got: $out)" '[[ "$out" != *lap* ]]'
+}
+
+scenario_swarm_sessions_all_lists_the_laptop_s_sessions_on_a_devserver() {
+    echo "Scenario: on a devserver, swarm-sessions --all lists the laptop's agent sessions from its last check, like another server's ([lap], window, pane, status); past 30 s it says how old the list is; never checked in: it says so; the laptop doesn't list itself that way (Mac swarm step 7, design §4)"
+
+    # given
+    two_hosts; laptop_state "2 seconds"
+    printf '#!/bin/bash\necho "$*" >> %q/tr-calls\nexit 1\n' "$T" > "$T/fake-dev/tmux-remote"; chmod +x "$T/fake-dev/tmux-remote"
+    printf '#!/bin/bash\nexit 0\n' > "$T/fake-dev/tmux"; chmod +x "$T/fake-dev/tmux"
+    local out
+
+    # when
+    out="$(on_dev swarm-sessions --all -v 2>&1)" || true
+
+    # then
+    check "the laptop's pane, as a remote row (got: $(echo "$out" | grep lap))" \
+        'echo "$out" | grep -qE "^  \[lap\] 2 \(swarm mac\) +%3 +swarm mac +working +abcdef012345"'
+    check "no age note while fresh" '! echo "$out" | grep -q "as of"'
+    check "nothing tried to reach it" '! grep -q " lap" "$T/tr-calls" 2>/dev/null'
+
+    # when/then: 5 minutes old
+    laptop_state "5 minutes"
+    out="$(on_dev swarm-sessions --all 2>&1)" || true
+    check "the age, and why (got: $(echo "$out" | grep "lap:"))" \
+        'echo "$out" | grep -qE "^  \[lap: as of [0-9]+m ago: asleep, or its tabs closed\]$"'
+
+    # when/then: a laptop on older tooling (its raw panes and state, no verdicts)
+    echo '{"ts": 1, "counts": {"ni": 0, "u": 0, "w": 1, "i": 0}, "panes": "%3|2|swarm mac|1234\n", "state": "5678 1234 claude\n@@STATE@@\n"}' \
+        > "$T/dev/.cache/agent-sessions/laptop-lap.json"
+    out="$(on_dev swarm-sessions --all 2>&1)" || true
+    check "older tooling: said, no row guessed (got: $(echo "$out" | grep "lap"))" \
+        'echo "$out" | grep -qx "  \[lap: older tooling, no statuses: it needs the latest ~/.local\]" && ! echo "$out" | grep -q "swarm mac"'
+
+    # when/then: never
+    rm -f "$T/dev/.cache/agent-sessions/laptop-lap.json"
+    out="$(on_dev swarm-sessions --all 2>&1)" || true
+    check "never checked in (got: $(echo "$out" | grep "lap"))" 'echo "$out" | grep -qx "  \[lap: never checked in\]"'
+
+    # when/then: on the laptop itself, no laptop rows of its own
+    printf '#!/bin/bash\nexit 0\n' > "$T/fake-lap/tmux"; chmod +x "$T/fake-lap/tmux"
+    out="$(on_lap swarm-sessions --all 2>&1)" || true
+    check "the laptop doesn't list itself as a laptop (got: $(echo "$out" | grep "lap"))" '! echo "$out" | grep -q "\[lap"'
+}
+
+# ── Workers on the laptop: spawn and close (Mac swarm step 8) ───────────────
+
+# on_dev_swarm <cmd...> — run on main with its swarm root ($DEV_SWARM, where the laptop's reports
+# land) and its own /tmp/swarm ($T/dev-legacy), as two_hosts' fake tmux-remote runs main's commands
+on_dev_swarm() {
+    env -u TMUX_REMOTE_SERVERS -u SWARM_ROOT -u LEGACY_SWARM_ROOT HOME="$T/dev" PATH="$T/fake-dev:$BIN_DIR:$PATH" \
+        "$T/as-main" "$@"
+}
+# laptop_workers — the laptop's swarm-spawn and swarm-close are fakes: they log their arguments
+# (spawn-args, close-args; the prompt file's text in spawn-prompt), print what the real ones
+# print, and exit $T/spawn-rc / $T/close-rc (0)
+laptop_workers() {
+    cat > "$T/fake-lap/swarm-spawn" <<EOF
+#!/bin/bash
+echo "\$*" > "$T/spawn-args"
+while [ \$# -gt 0 ]; do [ "\$1" = --prompt-file ] && cat "\$2" > "$T/spawn-prompt"; shift; done
+rc=\$(cat "$T/spawn-rc" 2>/dev/null || echo 0)
+[ "\$rc" = 0 ] && echo %19 || echo "ERROR: no tmux server" >&2
+exit \$rc
+EOF
+    cat > "$T/fake-lap/swarm-close" <<EOF
+#!/bin/bash
+echo "\$*" > "$T/close-args"
+printf '  Sent /exit to w (local:%%19)\nClosed 1 sessions\n'
+exit \$(cat "$T/close-rc" 2>/dev/null || echo 0)
+EOF
+    chmod +x "$T/fake-lap/swarm-spawn" "$T/fake-lap/swarm-close"
+}
+dev_requests() { ls "$T/dev/.cache/agent-sessions/requests/" 2>/dev/null | grep -c '\.json$' || true; }
+
+scenario_a_spawn_for_the_laptop_waits_for_its_report() {
+    echo "Scenario: agent-inbox spawn on a devserver queues a spawn for the laptop and waits; the laptop's pickup runs its own swarm-spawn (main session, the same swarm, the flags asked for, its default folder) and reports the pane, which the spawn prints; the worker is watched like a paste (Mac swarm step 8, Augustin's choices 1, 3, 4)"
+
+    # given
+    two_hosts; laptop_workers
+    mkdir -p "$DEV_SWARM/$ID"
+
+    # when: the spawn waits on main while the laptop picks it up
+    local rc=0
+    on_dev_swarm agent-inbox spawn --to lap --id "$ID" --name w --runtime muse --quiet "$T/prompt.md" > "$T/out" 2> "$T/err" &
+    local spawn=$!
+    wait_for '[ "$(dev_requests)" -eq 1 ]' 10 || true
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    wait "$spawn" || rc=$?
+
+    # then
+    check "exit 0, the laptop's pane (got $rc: $(cat "$T/out" "$T/err"))" '[ $rc -eq 0 ] && [ "$(cat "$T/out")" = %19 ]'
+    check "the laptop's swarm-spawn: this swarm, its main session, muse, quiet (got: $(cat "$T/spawn-args"))" \
+        'grep -qE -- "--id $ID --name w --main-session" "$T/spawn-args" && grep -q -- "--runtime muse" "$T/spawn-args" && grep -q -- "--quiet" "$T/spawn-args"'
+    check "no folder named, no boot wait (none asked for)" '! grep -qE -- "--cwd|--wait-boot" "$T/spawn-args"'
+    check "the prompt, byte for byte" 'cmp -s "$T/spawn-prompt" "$T/prompt.md"'
+    check "the laptop's swarm folder knows who asked" '[ "$(cat "$SWARM_ROOT/$ID/.asker")" = main ]'
+    check "the worker is watched" '[ "$(pending)" -eq 1 ]'
+    check "main's queue is empty" '[ "$(dev_requests)" -eq 0 ] && [ -z "$(dev_queue)" ]'
+    lap_done
+}
+
+scenario_a_spawn_the_laptop_never_picks_up_is_taken_back() {
+    echo "Scenario: a spawn the laptop doesn't pick up in time is taken back out of the queue (no stray worker later) and fails with the reason (Mac swarm step 8, Augustin's choice 1)"
+
+    # given: nobody pulls
+    two_hosts; mkdir -p "$DEV_SWARM/$ID"
+
+    # when
+    local rc=0 out
+    out="$(AGENT_INBOX_SPAWN_WAIT=2 on_dev_swarm agent-inbox spawn --to lap --id "$ID" --name w "$T/prompt.md" 2>&1)" || rc=$?
+
+    # then
+    check "exit 1, why (got $rc: $out)" \
+        '[ $rc -eq 1 ] && [ "$out" = "agent-inbox: the laptop didn'"'"'t pick it up within 2 s (asleep, or its tab closed): taken back" ]'
+    check "nothing left in the queue" '[ -z "$(dev_queue)" ]'
+}
+
+scenario_a_spawn_that_fails_on_the_laptop_says_why() {
+    echo "Scenario: a spawn the laptop's swarm-spawn fails, or with a folder outside the laptop's home, fails on the devserver with the laptop's reason; a folder under its home is passed on (Mac swarm step 8, Augustin's choice 5)"
+
+    local rc out spawn
+    # given/when/then: the laptop's swarm-spawn fails
+    two_hosts; laptop_workers; echo 1 > "$T/spawn-rc"; mkdir -p "$DEV_SWARM/$ID"
+    on_dev_swarm agent-inbox spawn --to lap --id "$ID" --name w "$T/prompt.md" > "$T/out" 2>&1 & spawn=$!
+    wait_for '[ "$(dev_requests)" -eq 1 ]' 10 || true
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    rc=0; wait "$spawn" || rc=$?
+    check "exit 1 with the laptop's reason (got $rc: $(cat "$T/out"))" \
+        '[ $rc -eq 1 ] && [ "$(cat "$T/out")" = "agent-inbox: the laptop couldn'"'"'t start the worker: ERROR: no tmux server" ]'
+    check "nothing watched" '[ "$(pending)" -eq 0 ]'
+    lap_done
+
+    # given/when/then: a devserver folder
+    two_hosts; laptop_workers; mkdir -p "$DEV_SWARM/$ID"
+    on_dev_swarm agent-inbox spawn --to lap --id "$ID" --name w --cwd /data/users/x "$T/prompt.md" > "$T/out" 2>&1 & spawn=$!
+    wait_for '[ "$(dev_requests)" -eq 1 ]' 10 || true
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    rc=0; wait "$spawn" || rc=$?
+    check "refused, not started (got $rc: $(cat "$T/out"))" \
+        '[ $rc -eq 1 ] && [ "$(cat "$T/out")" = "agent-inbox: the laptop has no /data/users/x: give a folder under its home, or none" ] && [ ! -e "$T/spawn-args" ]'
+    lap_done
+
+    # given/when/then: a folder under the laptop's home
+    two_hosts; laptop_workers; mkdir -p "$DEV_SWARM/$ID" "$T/lap/proj"
+    on_dev_swarm agent-inbox spawn --to lap --id "$ID" --name w --cwd "$T/lap/proj" "$T/prompt.md" > "$T/out" 2>&1 & spawn=$!
+    wait_for '[ "$(dev_requests)" -eq 1 ]' 10 || true
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    rc=0; wait "$spawn" || rc=$?
+    check "passed on (got $rc: $(cat "$T/spawn-args" 2>/dev/null))" '[ $rc -eq 0 ] && grep -q -- "--cwd $T/lap/proj" "$T/spawn-args"'
+    lap_done
+}
+
+scenario_a_close_for_the_laptop_waits_for_its_report() {
+    echo "Scenario: agent-inbox close on a devserver queues a close for the laptop and waits; the laptop's pickup runs its own swarm-close (the swarm, the worker, --kill/--cleanup as asked), stops watching those workers, and reports what it closed; not picked up: taken back, exit 1 (Mac swarm step 8, Augustin's choice 2)"
+
+    # given: a watched worker w of $ID on the laptop
+    two_hosts; laptop_workers; mkdir -p "$DEV_SWARM/$ID" "$T/lap/.cache/agent-sessions"
+    echo "[{\"id\": \"$ID\", \"name\": \"w\", \"pane\": \"%19\", \"asker\": \"main\", \"since\": $(date +%s)}]" > "$T/lap/.cache/agent-sessions/inbox-pending.json"
+
+    # when
+    local rc=0 close
+    on_dev_swarm agent-inbox close --to lap --id "$ID" --name w --cleanup > "$T/out" 2>&1 & close=$!
+    wait_for '[ "$(dev_requests)" -eq 1 ]' 10 || true
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    wait "$close" || rc=$?
+
+    # then
+    check "exit 0, the laptop's report (got $rc: $(cat "$T/out"))" '[ $rc -eq 0 ] && grep -q "^Closed 1 sessions$" "$T/out"'
+    check "the laptop's swarm-close: this swarm, this worker, --cleanup (got: $(cat "$T/close-args"))" \
+        '[ "$(cat "$T/close-args")" = "--id $ID --name w --cleanup" ]'
+    check "no longer watched" '[ "$(pending)" -eq 0 ]'
+
+    # when: nobody pulls
+    rc=0; local out
+    out="$(AGENT_INBOX_CLOSE_WAIT=2 on_dev_swarm agent-inbox close --to lap --id "$ID" 2>&1)" || rc=$?
+
+    # then
+    check "exit 1, why (got $rc: $out)" \
+        '[ $rc -eq 1 ] && [ "$out" = "agent-inbox: the laptop'"'"'s workers weren'"'"'t closed: not picked up within 2 s (asleep, or its tab closed)" ]'
+    check "nothing left in the queue" '[ -z "$(dev_queue)" ]'
+    lap_done
+}
+
+scenario_swarm_spawn_sends_a_codex_worker_to_the_laptop() {
+    echo "Scenario: swarm-spawn --server <laptop> --runtime codex goes through the inbox like claude and muse (step 25, Augustin 2026-11-13: every harness everywhere): one request, the laptop's swarm-spawn gets --runtime codex, the pane it reports goes into panes.txt"
+
+    # given
+    two_hosts; laptop_workers
+
+    # when
+    local rc=0 spawn
+    on_dev_swarm swarm-spawn --server lap --id "$ID" --name w --runtime codex --prompt "hi" > "$T/out" 2>&1 &
+    spawn=$!
+    wait_for '[ "$(dev_requests)" -eq 1 ]' 10 || true
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    wait "$spawn" || rc=$?
+
+    # then
+    check "exit 0, the pane printed (got $rc: $(cat "$T/out"))" '[ $rc -eq 0 ] && [ "$(tail -1 "$T/out")" = %19 ]'
+    check "the laptop's swarm-spawn ran codex (got: $(cat "$T/spawn-args" 2>/dev/null))" 'grep -q -- "--runtime codex" "$T/spawn-args"'
+    check "panes.txt: w on the laptop, its pane" 'grep -qx "w:lap:%19" "$DEV_SWARM/$ID/panes.txt"'
+    lap_done
+}
+
+scenario_swarm_spawn_server_laptop_opens_the_worker_there() {
+    echo "Scenario: on a devserver, swarm-spawn --server <laptop> opens the worker on the laptop through the inbox: its flags go along (--wait-boot is the laptop's to do), the pane it reports goes into panes.txt as name:<laptop>:%N and is printed; not picked up: exit 1, no panes line (Mac swarm step 8, Augustin's choice 1)"
+
+    # given
+    two_hosts; laptop_workers
+
+    # when
+    local rc=0 spawn
+    on_dev_swarm swarm-spawn --server lap --id "$ID" --name w --runtime muse --wait-boot --prompt-file "$T/prompt.md" > "$T/out" 2>&1 &
+    spawn=$!
+    wait_for '[ "$(dev_requests)" -eq 1 ]' 10 || true
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    wait "$spawn" || rc=$?
+
+    # then
+    check "exit 0, the pane printed (got $rc: $(cat "$T/out"))" '[ $rc -eq 0 ] && [ "$(tail -1 "$T/out")" = %19 ]'
+    check "panes.txt: w on the laptop, its pane" 'grep -qx "w:lap:%19" "$DEV_SWARM/$ID/panes.txt"'
+    check "the flags went along, the boot wait to the laptop (got: $(cat "$T/spawn-args"))" \
+        'grep -q -- "--runtime muse" "$T/spawn-args" && grep -q -- "--wait-boot" "$T/spawn-args"'
+    lap_done
+
+    # given/when: --main-session, which defaults the folder to the devserver's ~/workstreams
+    two_hosts; laptop_workers; mkdir -p "$T/dev/workstreams"
+    on_dev_swarm swarm-spawn --server lap --main-session --id "$ID" --name w --prompt "hi" > "$T/out" 2>&1 &
+    spawn=$!
+    wait_for '[ "$(dev_requests)" -eq 1 ]' 10 || true
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    wait "$spawn" || true
+
+    # then
+    check "that devserver folder doesn't go to the laptop (got: $(cat "$T/spawn-args"))" '[ -s "$T/spawn-args" ] && ! grep -q -- "--cwd" "$T/spawn-args"'
+    lap_done
+
+    # given/when: nobody picks it up
+    two_hosts; laptop_workers
+    rc=0; AGENT_INBOX_SPAWN_WAIT=2 on_dev_swarm swarm-spawn --server lap --id "$ID" --name w --prompt "hi" > "$T/out" 2>&1 || rc=$?
+
+    # then
+    check "exit 1, why (got $rc: $(cat "$T/out"))" '[ $rc -eq 1 ] && grep -q "didn.t pick it up" "$T/out"'
+    check "no panes line" '! grep -q "^w:" "$DEV_SWARM/$ID/panes.txt" 2>/dev/null'
+    lap_done
+}
+
+scenario_swarm_close_closes_the_laptop_s_workers_through_the_inbox() {
+    echo "Scenario: on a devserver, swarm-close for a swarm with a worker on the laptop has the laptop's own swarm-close close it (one request, the flags asked), prints its report, counts it, and with --cleanup removes the swarm's folder only once the laptop confirmed; not picked up: exit 1, the folder kept; --server <laptop> hands the whole close to the laptop (Mac swarm step 8, Augustin's choice 2)"
+
+    # given: a swarm whose worker w is on the laptop
+    two_hosts; laptop_workers; mkdir -p "$DEV_SWARM/$ID"; echo "w:lap:%19" > "$DEV_SWARM/$ID/panes.txt"
+
+    # when
+    local rc=0 close
+    on_dev_swarm swarm-close --id "$ID" --cleanup > "$T/out" 2>&1 & close=$!
+    wait_for '[ "$(dev_requests)" -eq 1 ]' 10 || true
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    wait "$close" || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $(cat "$T/out"))" '[ $rc -eq 0 ]'
+    check "the laptop's swarm-close: this swarm, --cleanup (got: $(cat "$T/close-args"))" '[ "$(cat "$T/close-args")" = "--id $ID --cleanup" ]'
+    check "its report, then the count" 'grep -q "Sent /exit to w (local:%19)" "$T/out" && [ "$(tail -1 "$T/out")" = "Closed 1 sessions" ]'
+    check "nothing tried over ssh: no 'already gone', no 'no answer', no remote clean" '! grep -qE "already gone|no answer|Cleaned remote lap" "$T/out"'
+    check "the folder removed once confirmed" '[ ! -d "$DEV_SWARM/$ID" ]'
+    lap_done
+
+    # given/when: nobody picks it up
+    two_hosts; laptop_workers; mkdir -p "$DEV_SWARM/$ID"; echo "w:lap:%19" > "$DEV_SWARM/$ID/panes.txt"
+    rc=0; AGENT_INBOX_CLOSE_WAIT=2 on_dev_swarm swarm-close --id "$ID" --cleanup > "$T/out" 2>&1 || rc=$?
+
+    # then
+    check "exit 1, why, the folder kept (got $rc: $(cat "$T/out"))" \
+        '[ $rc -eq 1 ] && grep -q "weren.t closed" "$T/out" && [ -f "$DEV_SWARM/$ID/panes.txt" ]'
+    lap_done
+
+    # given/when: --server lap
+    two_hosts; laptop_workers; mkdir -p "$DEV_SWARM/$ID"
+    on_dev_swarm swarm-close --server lap --id "$ID" --kill > "$T/out" 2>&1 & close=$!
+    wait_for '[ "$(dev_requests)" -eq 1 ]' 10 || true
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    rc=0; wait "$close" || rc=$?
+
+    # then
+    check "handed to the laptop (got $rc: $(cat "$T/close-args" 2>/dev/null))" '[ $rc -eq 0 ] && [ "$(cat "$T/close-args")" = "--id $ID --kill" ]'
+    lap_done
+}
+
+scenario_swarm_nudge_reminds_a_laptop_worker_through_the_inbox() {
+    echo "Scenario: on a devserver, swarm-nudge for a worker on the laptop queues the reminder for its pane (no ssh: it can't read that pane's screen); once the laptop left the worker's error file here, it says DEAD with the reason, exit 2 (Mac swarm step 8)"
+
+    # given: worker w of $ID on the laptop
+    two_hosts; mkdir -p "$DEV_SWARM/$ID"; echo "w:lap:%19" > "$DEV_SWARM/$ID/panes.txt"
+
+    # when
+    local rc=0 out f
+    out="$(on_dev_swarm swarm-nudge --id "$ID" --name w 2>&1)" || rc=$?
+    f="$(ls "$T/dev/.cache/agent-sessions/requests/"*.json 2>/dev/null | head -1 || true)"
+
+    # then
+    check "exit 0, sent (got $rc: $out)" '[ $rc -eq 0 ] && [[ "$out" == *"Sent w a reminder"* ]]'
+    check "the reminder queued for the laptop's %19" \
+        '[ -n "$f" ] && [ "$(field "$f" pane)" = "\"%19\"" ] && [[ "$(field "$f" prompt)" == *"Reminder: the orchestrator is still waiting"* ]]'
+    check "no ssh" '[ ! -e "$T/ssh-calls" ] && ! grep -q " lap" "$T/tr-calls" 2>/dev/null'
+
+    # when: the laptop reported the worker gone
+    echo "agent-inbox: the laptop's worker in %19 is gone: pane closed" > "$DEV_SWARM/$ID/error-w.md"
+    rc=0; out="$(on_dev_swarm swarm-nudge --id "$ID" --name w 2>&1)" || rc=$?
+
+    # then
+    check "DEAD, the reason, exit 2 (got $rc: $out)" \
+        '[ $rc -eq 2 ] && [[ "$out" == *"DEAD: w (lap:%19)"* && "$out" == *"pane closed"* ]]'
+}
+
+scenario_a_debate_round_reaches_a_reviewer_on_the_laptop() {
+    echo "Scenario: on a devserver, debate-round sends round 2 to a reviewer on the laptop (queued), counts the round file the laptop copies back, and doesn't call it DEAD for being out of reach; with the laptop's error file there, it is DEAD (Mac swarm step 8)"
+
+    # given: debate $ID, reviewer rev on the laptop, YELLOW in round 1, its round-2 prompt
+    two_hosts; local d="$DEV_SWARM/$ID"; mkdir -p "$d"
+    echo "rev:lap:%19" > "$d/panes.txt"
+    printf 'Looks fine.\nVERDICT: YELLOW\n' > "$d/round-1-rev.md"
+    echo "Round 2 for rev" > "$d/prompt-round-2-rev.txt"
+
+    # when: the laptop's answer lands once the round is queued
+    local rc=0 dr
+    on_dev_swarm debate-round "$ID" 2 --timeout 15 --grace 2 > "$T/out" 2>&1 & dr=$!
+    wait_for '[ "$(dev_requests)" -eq 1 ]' 10 || true
+    printf 'Better.\nVERDICT: GREEN\n' > "$d/round-2-rev.md"
+    wait "$dr" || rc=$?
+
+    # then
+    check "round 2 queued for the laptop's %19" \
+        'grep -l "Round 2 for rev" "$T/dev/.cache/agent-sessions/requests/"*.json >/dev/null 2>&1'
+    check "exit 0, rev GREEN (got $rc: $(tr "\n" ";" < "$T/out"))" '[ $rc -eq 0 ] && grep -qx "rev GREEN" "$T/out"'
+
+    # when: the laptop reported rev's pane gone
+    rm -f "$d/round-2-rev.md" "$T/dev/.cache/agent-sessions/requests/"*.json
+    echo "agent-inbox: the laptop's worker in %19 is gone: pane closed" > "$d/error-rev.md"
+    rc=0; on_dev_swarm debate-round "$ID" 2 --timeout 4 --grace 2 > "$T/out" 2>&1 || rc=$?
+
+    # then
+    check "rev DEAD, exit 2 (got $rc: $(tr "\n" ";" < "$T/out"))" '[ $rc -eq 2 ] && grep -qx "rev DEAD" "$T/out"'
+}
+
+scenario_a_paste_into_a_composer_with_text_waits_for_the_next_check() {
+    echo "Scenario: the laptop's pickup pastes only into an empty composer (--if-composer-empty): while the pane's composer holds text (someone typing), the request goes back into the devserver's queue, unreported, and the next check pastes it; one still held at expiry fails with that reason (Mac swarm step 8, follow-up 1)"
+
+    # given: main asked; the laptop's pane %3 has a half-typed message
+    two_hosts; echo 5 > "$T/inject-rc"
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+
+    # when
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+
+    # then
+    local f; f="$(ls "$T/dev/.cache/agent-sessions/requests/"*.json 2>/dev/null | head -1 || true)"
+    check "pasted with --if-composer-empty (got: $(cat "$T/inject-args" 2>/dev/null))" 'grep -q -- "--if-composer-empty" "$T/inject-args"'
+    check "back in main's queue, marked held" '[ -n "$f" ] && [ "$(field "$f" held)" = "\"composer\"" ] && [ "$(dev_queue | wc -l)" -eq 1 ]'
+    check "no error file" '[ ! -e "$DEV_SWARM/$ID/error-answer.md" ]'
+
+    # when: the composer is empty at the next check
+    echo 0 > "$T/inject-rc"
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+
+    # then
+    check "pasted" '[ "$(injects)" -eq 2 ] && [ -z "$(dev_queue)" ]'
+    lap_done
+
+    # given: a request held until it expired
+    two_hosts; echo 5 > "$T/inject-rc"
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    f="$(ls "$T/dev/.cache/agent-sessions/requests/"*.json 2>/dev/null | head -1 || true)"
+    python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); r["expires"] = r["created"] - 1; json.dump(r, open(sys.argv[1], "w"))' "$f"
+
+    # when
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+
+    # then
+    check "the reason: text in the composer (got: $(cat "$DEV_SWARM/$ID/error-answer.md" 2>/dev/null))" \
+        '[ "$(cat "$DEV_SWARM/$ID/error-answer.md")" = "agent-inbox: expired: the laptop'"'"'s pane %3 had text in its composer (someone typing) until the request expired (10 min): nothing pasted" ]'
+    check "dropped" '[ -z "$(dev_queue)" ]'
+    lap_done
+}
+
+scenario_a_report_that_cant_get_there_waits_in_the_outbox() {
+    echo "Scenario: when the laptop's pickup can't copy a report back (here: a failed paste's error file), it waits in the laptop's outbox and goes out at the next check of that server, before anything new; the status bar runs that check when the outbox holds something for the server, even with no request waiting (Mac swarm step 8, follow-ups 2, 3)"
+
+    # given: main asked; the paste fails; main takes no file from the laptop at the moment
+    two_hosts; echo 3 > "$T/inject-rc"
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    python3 - "$T/fake-lap/tmux-remote" "$T" <<'PYEOF'
+import sys
+p, t = sys.argv[1], sys.argv[2]
+s = open(p).read()
+s = s.replace('[ "$1" = exec ]', '[ -e "%s/fail-put" ] && [[ "$3" == *"cat >"* ]] && exit 255\n[ "$1" = exec ]' % t, 1)
+open(p, "w").write(s)
+PYEOF
+    touch "$T/fail-put"
+
+    # when
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+
+    # then
+    check "no error file on main yet" '[ ! -e "$DEV_SWARM/$ID/error-answer.md" ]'
+    check "it waits in the outbox" 'grep -q "error-answer.md" "$T/lap/.cache/agent-sessions/inbox-outbox.json"'
+    check "the request was still taken (not pasted twice)" '[ -z "$(dev_queue)" ]'
+
+    # when: main takes files again; the next check
+    rm "$T/fail-put"
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+
+    # then
+    check "the error file arrived (got: $(cat "$DEV_SWARM/$ID/error-answer.md" 2>/dev/null))" \
+        '[[ "$(cat "$DEV_SWARM/$ID/error-answer.md")" == "agent-inbox: the laptop'"'"'s pane %3 didn'"'"'t take the prompt"* ]]'
+    lap_done
+
+    # given: the laptop's status bar, main answering with nothing waiting, the outbox holding
+    # something for main
+    two_hosts
+    mkdir -p "$T/lap/.cache/agent-sessions"
+    echo "[{\"server\": \"main\", \"id\": \"$ID\", \"name\": \"x\", \"text\": \"y\", \"since\": $(date +%s)}]" > "$T/lap/.cache/agent-sessions/inbox-outbox.json"
+    printf '#!/bin/bash\nexit 0\n' > "$T/fake-dev/tmux"; chmod +x "$T/fake-dev/tmux"
+    printf '#!/bin/bash\necho "$*" >> %q/inbox-calls\n' "$T" > "$T/fake-lap/agent-inbox"; chmod +x "$T/fake-lap/agent-inbox"
+    fake_tmux_one_pane "$$" "$T/fake-lap"
+
+    # when
+    on_lap python3 "$SB" --refresh-remote main >/dev/null 2>&1 || true
+
+    # then
+    check "the refresh runs the pickup for the outbox (got: $(cat "$T/inbox-calls" 2>/dev/null))" 'grep -qx "pull main" "$T/inbox-calls"'
+    lap_done
+
+    # given: main reachable, an earlier copy for it still in the outbox, a new answer
+    two_hosts
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    echo "[{\"server\": \"main\", \"id\": \"$ID\", \"name\": \"earlier.md\", \"text\": \"first\", \"since\": $(date +%s)}]" \
+        > "$T/lap/.cache/agent-sessions/inbox-outbox.json"
+    echo fine > "$SWARM_ROOT/$ID/response-answer.md"
+
+    # when
+    on_lap agent-inbox answer --id "$ID" --name answer >/dev/null 2>&1 || true
+
+    # then
+    check "the new answer waits behind the earlier copy, not ahead of it" \
+        '[ ! -e "$DEV_SWARM/$ID/response-answer.md" ] && grep -q "response-answer.md" "$T/lap/.cache/agent-sessions/inbox-outbox.json"'
+    lap_done
+}
+
+scenario_a_copy_goes_to_the_swarm_s_folder_on_the_devserver_as_it_finds_it() {
+    echo "Scenario: the laptop's copies (an answer, a report) go to the swarm's folder as the devserver finds it, under its own home (~/.cache/agent-sessions/swarm/<id>), never the laptop's path; one in the outbox from before, which named a /tmp/swarm folder, goes there by its swarm id; a swarm begun under /tmp/swarm there gets its copies in that folder"
+
+    # given: a copy queued before the move (it names main's /tmp/swarm folder)
+    two_hosts; mkdir -p "$T/lap/.cache/agent-sessions"
+    echo "[{\"server\": \"main\", \"folder\": \"/tmp/swarm/$ID\", \"name\": \"response-answer.md\", \"text\": \"old copy\", \"since\": $(date +%s)}]" \
+        > "$T/lap/.cache/agent-sessions/inbox-outbox.json"
+
+    # when: the next check of main
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+
+    # then
+    check "it went to main's folder of that swarm, under main's home (got: $(cat "$DEV_SWARM/$ID/response-answer.md" 2>/dev/null))" \
+        '[ "$(cat "$DEV_SWARM/$ID/response-answer.md" 2>/dev/null)" = "old copy" ]'
+    check "not to the laptop's" '[ ! -e "$SWARM_ROOT/$ID/response-answer.md" ]'
+    check "the outbox is empty" '[ "$(python3 -c "import json, sys; print(len(json.load(open(sys.argv[1]))))" "$T/lap/.cache/agent-sessions/inbox-outbox.json")" = 0 ]'
+
+    # given: a swarm begun under /tmp/swarm on main, whose worker on the laptop answers
+    rm -rf "$DEV_SWARM/$ID"; mkdir -p "$T/dev-legacy/$ID"
+    on_dev agent-inbox send --to lap --pane %3 --id "$ID" --name answer "$T/prompt.md" >/dev/null
+    on_lap agent-inbox pull main >/dev/null 2>&1 || true
+    mkdir -p "$SWARM_ROOT/$ID"; echo "the answer" > "$SWARM_ROOT/$ID/out.md"
+
+    # when
+    on_lap swarm-respond --id "$ID" --name answer "$SWARM_ROOT/$ID/out.md" >/dev/null 2>&1 || true
+
+    # then
+    check "the answer is in that folder (got: $(cat "$T/dev-legacy/$ID/response-answer.md" 2>/dev/null))" \
+        '[ "$(cat "$T/dev-legacy/$ID/response-answer.md" 2>/dev/null)" = "the answer" ]'
+    check "no folder made in main's swarm root" '[ ! -e "$DEV_SWARM/$ID" ]'
+    lap_done
+}
+
+run_suite "agent-inbox tests" "$@"

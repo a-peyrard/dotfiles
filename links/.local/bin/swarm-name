@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# swarm-name — name a muse or codex worker, then hand it its prompt (F24)
+#
+# Usage: swarm-name --runtime <muse|codex> <pane> <name>   (the prompt on stdin; empty: name only)
+#
+# claude takes --name; muse and codex have no such flag, only a command in their TUI: muse's
+# /name <name> sets the pane title (a spinner + the name while working) and adds "· <name>" to
+# its footer; codex's /rename <name> names the thread, before its first prompt too (pane title
+# "<name> | <project>", "· <name>" in its footer). swarm-spawn therefore starts such a worker
+# without its prompt and runs this in the background from the worker's launcher:
+#   1. wait for the agent's composer (agent-detect --pane: idle);
+#   2. give it the naming command, once no other sender types into the pane and its composer
+#      is empty (else it isn't named, and says so): codex's pasted with agent-inject
+#      --no-submit, then Enter (codex takes an Enter that comes right after typed keys as part of
+#      them); muse's typed; then wait for the pane title to show the name;
+#   3. submit the prompt with agent-inject (bracketed paste, verified submit).
+# A name that doesn't take is logged and the prompt still goes out: a worker without
+# its prompt is worse than one without a name.
+# A worker that stops at boot on a dialog fails at once (Q1): codex's "Hooks need review" (its
+# hooks.json is new or changed; trusting is the user's, /hooks) or "Trust this folder?"
+# (swarm-trust --runtime codex <dir>); muse's "Review plugin hooks" (MUSE_EXPERIMENTAL_PLUGINS:
+# new or changed plugin hooks; trusting is the user's). So does one that never shows its
+# composer, or doesn't take its prompt after a second try (the Mac swarm, 2026-11-23: a slow
+# muse, its prompt never delivered, waited on for 35 min). The reason goes to the swarm's
+# error-<name>.md ($SWARM_ID, $SWARM_NAME: the launcher's), which wakes swarm-wait and
+# swarm-wait-boot (exit 1); nothing is typed into a dialog, which stays for swarm-close.
+#
+# Env: SWARM_NAME_BOOT_TIMEOUT (s, default 300: a muse on the laptop booted in over 120),
+#      SWARM_NAME_TIMEOUT (s, default 15).
+# Exit: 0 prompt delivered (or none to deliver), 1 not delivered (a boot dialog too), 2 usage.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+if [ $# -ne 4 ] || [ "$1" != --runtime ] || [[ ! "$2" =~ ^(muse|codex)$ ]] || [[ "$3" == -* ]]; then
+    sed -n '2,/^$/{/^$/d;s/^# \{0,1\}//;p}' "$0"
+    [[ "${1:-}" =~ ^(-h|--help)$ ]] && exit 0 || exit 2
+fi
+runtime="$2" pane="$3" name="$4"
+prompt=$(cat)
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # session_title, swarm_dir
+say() { echo "$(date +%T) swarm-name $pane $name: $*"; }
+
+# until <seconds> <cmd...> — true once cmd holds, polling every 0.3 s
+until_ok() {
+    local deadline=$(( ${EPOCHREALTIME/[.,]/} + $1 * 1000000 )); shift
+    until "$@"; do
+        [ "${EPOCHREALTIME/[.,]/}" -lt "$deadline" ] || return 1
+        sleep 0.3
+    done
+}
+title() { tmux display-message -t "$pane" -p '#{pane_title}' 2>/dev/null; }
+
+# booted — the composer is ready (agent-detect: idle), or the agent stopped at a boot dialog,
+# kept in dialog: agent-detect's rule, codex's "hooks review" or "trust folder", muse's
+# "plugin hooks review"
+dialog=""
+booted() {
+    local out
+    out=$(agent-detect --pane "$pane" --engine "$runtime" --explain 2>/dev/null)
+    [ "${out%%$'\n'*}" = idle ] && return 0
+    dialog=$(sed -n 's#^rule: \(codex\|muse\) / \(hooks review\|trust folder\|plugin hooks review\)$#\2#p' <<< "$out")
+    [ -n "$dialog" ]
+}
+
+# muse's title ends with the name (a spinner before it while working); codex's is
+# "<name> | <project>", whose name session_title takes out
+named() {
+    if [ "$runtime" = codex ]; then
+        [ "$(session_title "$(title)" "" "" codex)" = "$name" ]
+    else
+        [[ "$(title)" == *"$name" ]]
+    fi
+}
+
+composer_empty() { [ -z "$(agent_composer_text local "$pane")" ]; }
+
+# send_name — the naming command, submitted, only into an empty composer and never while another
+# sender types there (a resumed codex: "<prompt>/rename <name>" unsent, 2026-12-09). codex's
+# /rename is pasted (agent-inject --no-submit --if-composer-empty: its lock and composer check),
+# then its Enter, since codex takes an Enter that comes right after typed keys as part of them
+# (its paste-burst detection; on a loaded host a pause before it doesn't hold: 12-09, codex 0.174
+# workers' /rename sat in the composer and the prompt pasted after it went into the thread's
+# name); a sender meanwhile sees the composer hold text and waits. muse's /name is typed under
+# the same lock (agent_pane_lock), into an empty composer.
+send_name() {
+    local rc=0
+    if [ "$runtime" = codex ]; then
+        printf '/rename %s' "$name" | agent-inject "$pane" - --no-submit --if-composer-empty && tmux send-keys -t "$pane" Enter
+        return
+    fi
+    agent_pane_lock "$pane" || true
+    if composer_empty; then
+        tmux send-keys -t "$pane" -l "/name $name" && sleep 0.3 && tmux send-keys -t "$pane" Enter || rc=$?
+    else
+        rc=1
+    fi
+    agent_pane_unlock
+    return $rc
+}
+
+# fail_boot <reason...> — log it (its words joined), leave it in the swarm's error file
+# (atomically: a remote swarm-wait polls it with test -f) and wake swarm-wait
+fail_boot() {
+    local d
+    d="$(swarm_dir "${SWARM_ID:-}")"
+    say "$*"
+    [ -n "${SWARM_ID:-}" ] && [ -n "${SWARM_NAME:-}" ] && [ -d "$d" ] || return 0
+    printf 'Worker %s %s\n' "$SWARM_NAME" "$*" > "$d/.error-$SWARM_NAME.tmp" &&
+        mv "$d/.error-$SWARM_NAME.tmp" "$d/error-$SWARM_NAME.md"
+    tmux wait-for -S "swarm-$SWARM_ID-$SWARM_NAME-done" 2>/dev/null
+}
+
+boot_timeout="${SWARM_NAME_BOOT_TIMEOUT:-300}"
+if until_ok "$boot_timeout" booted; then
+    case "$dialog" in
+        "hooks review")
+            fail_boot "stopped at boot on codex's \"Hooks need review\" dialog:" \
+                "hooks in ${CODEX_HOME:-$HOME/.codex}/hooks.json are new or changed, and codex runs" \
+                "none of them until they're trusted. Trust them once on this host: run codex, then" \
+                "/hooks (or \"Trust all and continue\" at its start); then spawn again." \
+                "The worker waits at the dialog: swarm-close it."
+            exit 1 ;;
+        "trust folder")
+            dir=$(tmux display-message -t "$pane" -p '#{pane_current_path}' 2>/dev/null)
+            fail_boot "stopped at boot on codex's \"Trust this folder?\" dialog for $dir:" \
+                "trust it first, swarm-trust --runtime codex $dir, then spawn again." \
+                "The worker waits at the dialog: swarm-close it."
+            exit 1 ;;
+        "plugin hooks review")
+            fail_boot "stopped at boot on muse's \"Review plugin hooks\" dialog: with" \
+                "MUSE_EXPERIMENTAL_PLUGINS, muse runs no new or changed plugin hook until it's trusted." \
+                "Trusting them is Augustin's: run muse once on this host and review them (or \"Trust all" \
+                "and continue\"); then spawn again. The worker waits at the dialog: swarm-close it."
+            exit 1 ;;
+    esac
+    # Best effort: a name that can't be given (a prompt that never went holds the composer) is
+    # skipped, and said
+    if until_ok "${SWARM_NAME_TIMEOUT:-15}" composer_empty && send_name; then
+        if until_ok "${SWARM_NAME_TIMEOUT:-15}" named; then
+            say "named"
+        else
+            say "the name didn't take (pane title: $(title))"
+        fi
+    else
+        say "not named: its composer holds text (a prompt that never went?): $(agent_composer_text local "$pane" | head -c 80)"
+    fi
+else
+    fail_boot "never showed its composer within ${boot_timeout}s: not named, its prompt not" \
+        "delivered. Once it's up, swarm-send the prompt (--id, --name), or swarm-close it."
+    exit 1
+fi
+
+[ -n "$prompt" ] || exit 0
+# One more try, once the composer is back, before giving up: a slow agent can drop an early paste
+deliver() { printf '%s' "$prompt" | agent-inject "$pane" -; }
+rc=0
+deliver || rc=$?
+if [ $rc -ne 0 ]; then
+    say "prompt not delivered (agent-inject exit $rc): once more when its composer is back"
+    rc=0
+    if until_ok "${SWARM_NAME_TIMEOUT:-15}" booted && [ -z "$dialog" ]; then deliver || rc=$?; else rc=1; fi
+fi
+if [ $rc -eq 0 ]; then
+    say "prompt delivered"
+else
+    fail_boot "prompt NOT delivered (agent-inject exit $rc, twice): it shows a dialog, or doesn't take" \
+        "input. Look at its pane; swarm-send the prompt again (--id, --name), or swarm-close it."
+    exit 1
+fi

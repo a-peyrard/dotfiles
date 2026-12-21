@@ -1,0 +1,7 @@
+#compdef swarm-nudge
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--id[the swarm]:swarm id:_agent_swarm_ids' \
+    '--name[the worker]:name:_agent_swarm_names' \
+    '--file[the response path it was told]:file:_files'

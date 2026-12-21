@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+# debate-round — Run one debate round: send, wait in parallel, nudge once, tally
+#
+# Usage: debate-round <debate-id> <round> [--timeout 300] [--grace 120] [persona ...]
+#
+# Replaces the per-round hand work of /debate: per-persona prompt files with
+# hand-edited ids, serial swarm-waits whose timeouts add up, a hand-written
+# nudge, and a verdict tally built with grep.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
+    cat << 'HELP'
+Usage: debate-round <debate-id> <round> [--timeout 300] [--grace 120] [persona ...]
+
+Run one debate round and print its verdict table.
+
+  1. Targets: the given personas, else every reviewer in panes.txt that was
+     not GREEN in the previous round.
+  2. Round 2+: send each target <swarm folder>/prompt-round-<N>-<persona>.txt,
+     or the shared prompt-round-<N>.txt with {persona} filled in, plus a footer
+     asking for the VERDICT line, the save path round-<N>-<persona>.md and the
+     swarm-respond command. Sent through swarm-send (verified). Round 1 sends
+     nothing: its prompt went out at spawn.
+  3. Wait for all round files in parallel, up to --timeout seconds. A reviewer
+     on another host answers there: swarm-wait brings its round file here.
+  4. Nudge each reviewer still silent once (swarm-nudge), wait --grace more.
+  5. Print one row per target: <persona> <GREEN|YELLOW|ORANGE|RED|NONE>, or
+     TIMEOUT, DEAD (with its reason below the table), UNSENT (swarm-send failed).
+
+Options:
+  --timeout <s>  wait before nudging (default 300)
+  --grace <s>    wait after nudging (default 120)
+
+Exit codes:
+  0  every target wrote its round file
+  1  usage error, unknown debate, or a missing prompt (nothing sent)
+  2  some target is TIMEOUT, DEAD or UNSENT
+HELP
+    exit 0
+fi
+
+usage() { echo "Usage: debate-round <debate-id> <round> [--timeout 300] [--grace 120] [persona ...]" >&2; exit 1; }
+
+did=""
+round=""
+timeout_s=300
+grace_s=120
+targets=()
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --timeout) timeout_s="$2"; shift 2 ;;
+        --grace) grace_s="$2"; shift 2 ;;
+        -*) echo "Unknown option: $1" >&2; usage ;;
+        *)
+            if [ -z "$did" ]; then did="$1"
+            elif [ -z "$round" ]; then round="${1#round-}"
+            else targets+=("$1")
+            fi
+            shift ;;
+    esac
+done
+
+[ -n "$did" ] && [[ "$round" =~ ^[0-9]+$ ]] || usage
+
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # agent_servers, swarm_dir, swarm_panes
+dir="$(swarm_dir "$did")"
+panes_file="$dir/panes.txt"
+laptop="$(agent_servers --laptop)"   # servers.toml's laptop entry: its reviewers answer through the inbox
+if [ ! -f "$panes_file" ]; then
+    echo "debate-round: no reviewers: $panes_file is missing" >&2
+    exit 1
+fi
+
+# 1. Targets
+if [ ${#targets[@]} -eq 0 ]; then
+    while IFS=: read -r p _; do
+        [ -n "$p" ] || continue
+        if [ "$round" -gt 1 ] && [ "$(debate-verdicts "$did" $((round - 1)) "$p" | cut -d' ' -f2)" = GREEN ]; then
+            continue
+        fi
+        targets+=("$p")
+    done < "$panes_file"
+fi
+if [ ${#targets[@]} -eq 0 ]; then
+    echo "All reviewers were GREEN in round $((round - 1)): nothing to send" >&2
+    exit 0
+fi
+
+pane_alive() {  # persona
+    local line server pane
+    line=$(swarm_panes "$panes_file" | grep "^$1:" | head -1) || return 1
+    IFS=: read -r _ server pane <<< "$line"
+    # A reviewer on the laptop, which nothing reaches: dead once the laptop left its error file
+    # here (its paste failed, its pane gone); its round file comes back through the inbox.
+    if [ -n "$laptop" ] && [ "$server" = "$laptop" ]; then
+        [ ! -f "$dir/error-$1.md" ]
+        return
+    fi
+    swarm_worker_alive "$server" "$pane" "$did" "$1"
+}
+
+round_file() { echo "$dir/round-$round-$1.md"; }
+
+# home_path <path> — the path as the reviewer's host finds it: under the home, ~/... (the
+# laptop's home isn't a devserver's: /Users/<user>, not /home/<user>)
+home_path() { if [[ "$1" == "$HOME"/* ]]; then echo "~/${1#"$HOME"/}"; else echo "$1"; fi; }
+
+# fetch <persona> — a reviewer on another host (swarm-spawn --server) answers there: one
+# look by swarm-wait brings its answer here under the round file's name, if it handed it
+# to swarm-respond, so the waits below see it as a local reviewer's.
+fetch() {
+    local server
+    IFS=: read -r _ server _ <<< "$(swarm_panes "$panes_file" | grep "^$1:" | head -1)"
+    if [ -n "$server" ] && [ "$server" != local ]; then
+        swarm-wait --id "$did" --name "$1" --timeout 0 >/dev/null 2>&1 || true
+    fi
+}
+
+# 2. Prompts: all present before anything is sent.
+if [ "$round" -gt 1 ]; then
+    missing=""
+    for p in "${targets[@]}"; do
+        [ -f "$dir/prompt-round-$round-$p.txt" ] || [ -f "$dir/prompt-round-$round.txt" ] || missing+=" $p"
+    done
+    if [ -n "$missing" ]; then
+        for p in $missing; do
+            echo "debate-round: no prompt for $p: write $dir/prompt-round-$round-$p.txt (or a shared $dir/prompt-round-$round.txt)" >&2
+        done
+        exit 1
+    fi
+fi
+
+declare -A state=()  # persona -> DEAD | UNSENT (empty: waiting or answered)
+
+if [ "$round" -gt 1 ]; then
+    for p in "${targets[@]}"; do
+        if ! pane_alive "$p"; then state[$p]=DEAD; continue; fi
+        rf=$(round_file "$p")
+        sent="$dir/sent-round-$round-$p.txt"
+        if [ -f "$dir/prompt-round-$round-$p.txt" ]; then
+            cat "$dir/prompt-round-$round-$p.txt" > "$sent"
+        else
+            sed "s/{persona}/$p/g" "$dir/prompt-round-$round.txt" > "$sent"
+        fi
+        cat >> "$sent" << EOF
+
+---
+At the END of your review, include a verdict line in this exact format:
+VERDICT: <COLOR>   (GREEN / YELLOW / ORANGE / RED)
+
+CRITICAL: save your COMPLETE response (including the VERDICT line) to this exact path with the Write tool:
+$(home_path "$rf")
+Then run: swarm-respond --id $did --name $p $(home_path "$rf")
+EOF
+        rm -f "$rf"
+        rc=0
+        swarm-send "$sent" --id "$did" --name "$p" >/dev/null || rc=$?
+        if [ $rc -eq 0 ]; then
+            echo "Sent round $round to $p" >&2
+        else
+            state[$p]=UNSENT
+            echo "debate-round: round $round not sent to $p (swarm-send exit $rc)" >&2
+        fi
+    done
+fi
+
+# 3. Wait for every pending round file in parallel; a pane that dies is DEAD.
+pending() {
+    local p
+    for p in "${targets[@]}"; do
+        [ -z "${state[$p]:-}" ] && [ ! -f "$(round_file "$p")" ] && echo "$p"
+    done
+    return 0
+}
+
+wait_round() {  # seconds
+    local deadline=$((SECONDS + $1)) p left
+    while :; do
+        for p in $(pending); do fetch "$p"; done
+        left=$(pending)
+        [ -z "$left" ] && return 0
+        for p in $left; do pane_alive "$p" || state[$p]=DEAD; done
+        [ $SECONDS -ge $deadline ] && return 1
+        sleep 2
+    done
+}
+
+# 4. One nudge each for the silent ones, then a grace period.
+if ! wait_round "$timeout_s"; then
+    for p in $(pending); do
+        echo "Nudging $p: no round-$round file after ${timeout_s}s" >&2
+        rc=0
+        swarm-nudge --id "$did" --name "$p" --file "$(round_file "$p")" >&2 || rc=$?
+        [ $rc -eq 2 ] && state[$p]=DEAD
+    done
+    wait_round "$grace_s" || true
+fi
+
+# 5. Verdict table, then the reasons for the dead.
+rc=0
+for p in "${targets[@]}"; do
+    if [ -f "$(round_file "$p")" ]; then
+        debate-verdicts "$did" "$round" "$p"
+    elif [ -n "${state[$p]:-}" ]; then
+        echo "$p ${state[$p]}"; rc=2
+    else
+        echo "$p TIMEOUT"; rc=2
+    fi
+done
+for p in "${targets[@]}"; do
+    [ "${state[$p]:-}" = DEAD ] && [ ! -f "$(round_file "$p")" ] && { swarm-nudge --id "$did" --name "$p" || true; }
+done
+exit $rc

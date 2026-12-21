@@ -1,0 +1,2340 @@
+#!/usr/bin/env bash
+# agent-lib-test — the shared libs, and that their consumers use them (F4)
+# Covers: agent-status-bar agent-sessions-tui agent-doctor agent-freeze agent-inject swarm-reap swarm-sessions tmux-remote
+#
+# Usage: agent-lib-test              Run all scenarios
+#        agent-lib-test <name>       Run a specific scenario
+#        agent-lib-test --list       List available scenarios
+#
+# agent-hooks-lib (bash) and agent_sessions_common.py (Python) are twins: the same
+# agent-engine table in each, checked here to agree. Consumers read the table from
+# them instead of keeping their own copy of the member set ("change one, change all").
+# Likewise every tool that shows or acts on a session's status decides it through
+# agent_sessions_common.pane_status (agent_detect.classify): checked with a classify that
+# always says needs_input. The unread helpers have their own suite (agent-unread-test).
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-lib-test
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+}
+
+# py <code> — run Python with agent_sessions_common importable (as the tools do)
+py() { PYTHONPATH="$BIN_DIR" python3 -c "import agent_sessions_common as c
+$1"; }
+
+# bash_lib <code> — run bash with agent-hooks-lib sourced
+bash_lib() { bash -c ". \"$BIN_DIR/agent-hooks-lib\"; $1"; }
+
+# ── The server registry (F20) ───────────────────────────────────────────────
+
+# servers_setup — a sandbox HOME with servers.toml naming main and far, and what the old
+# servers file and discovery left behind (both ignored since Mac swarm step 9)
+servers_setup() {
+    mkdir -p "$T/home/.config/agent-sessions" "$T/home/.cache/agent-sessions"
+    printf 'default = "main"\n[servers.main]\nhost = "dev1.aaa.example"\n[servers.far]\nhost = "dev2.bbb.example"\n' \
+        > "$T/home/.config/agent-sessions/servers.toml"
+    printf 'old dev9.zzz.example\n' > "$T/home/.config/agent-sessions/servers"
+    echo '[{"hostname": "dev3.ccc.example", "nickname": ""}]' > "$T/home/.cache/agent-sessions/servers.json"
+}
+py_servers() { env -u TMUX_REMOTE_SERVERS HOME="$T/home" "$@" PYTHONPATH="$BIN_DIR" python3 -c 'import agent_sessions_common as c
+for a, f, src in c.servers(): print(a, f, src)'; }
+bash_servers() { env -u TMUX_REMOTE_SERVERS HOME="$T/home" "$@" bash -c ". \"$BIN_DIR/agent-hooks-lib\"; agent_servers"; }
+
+scenario_the_server_registry_twins_agree() {
+    echo "Scenario: servers(): \$TMUX_REMOTE_SERVERS if set; else servers.toml's entries, nothing else (no old servers file, no discovered host since Mac swarm step 9); no file: none; twins agree (F20)"
+
+    # given
+    fresh; servers_setup
+
+    # when/then: no env
+    local want='main dev1.aaa.example file
+far dev2.bbb.example file'
+    check "python: servers.toml's entries only (got: $(py_servers | tr '\n' ' '))" '[ "$(py_servers)" = "$want" ]'
+    check "bash: the same" '[ "$(bash_servers)" = "$want" ]'
+
+    # when/then: the env wins, whole
+    local env_want='a1 h1.example env
+a2 h2.example env'
+    check "python: env only" '[ "$(py_servers TMUX_REMOTE_SERVERS="a1:h1.example a2:h2.example")" = "$env_want" ]'
+    check "bash: env only" '[ "$(bash_servers TMUX_REMOTE_SERVERS="a1:h1.example a2:h2.example")" = "$env_want" ]'
+
+    # when/then: no servers.toml (the old file and the discovered list still there)
+    rm "$T/home/.config/agent-sessions/servers.toml"
+    check "nothing: empty, both" '[ -z "$(py_servers)" ] && [ -z "$(bash_servers)" ]'
+}
+
+py_swarm_dir() { env -u SWARM_ROOT -u LEGACY_SWARM_ROOT HOME="$T/home" "$@" PYTHONPATH="$BIN_DIR" python3 -c 'import agent_sessions_common as c
+print(c.swarm_dir("swarm-x"))'; }
+bash_swarm_dir() { env -u SWARM_ROOT -u LEGACY_SWARM_ROOT HOME="$T/home" "$@" bash -c ". \"$BIN_DIR/agent-hooks-lib\"; swarm_dir swarm-x"; }
+
+scenario_the_swarm_folder_twins_agree() {
+    echo "Scenario: swarm_dir(<id>): \$SWARM_ROOT/<id> (default ~/.cache/agent-sessions/swarm), else \$LEGACY_SWARM_ROOT/<id> (default /tmp/swarm) when that one exists and the root's has no panes.txt (a swarm started before the move, a prompt for it written in the root); twins agree; swarm_dir_sh's code resolves where it runs (another host's home)"
+
+    # given: a home, no folder yet
+    fresh
+    mkdir -p "$T/home"
+
+    # when/then: nothing set, nothing there: the default root's, both
+    local want="$T/home/.cache/agent-sessions/swarm/swarm-x"
+    check "python: the default root (got: $(py_swarm_dir))" '[ "$(py_swarm_dir)" = "$want" ]'
+    check "bash: the same (got: $(bash_swarm_dir))" '[ "$(bash_swarm_dir)" = "$want" ]'
+
+    # when/then: SWARM_ROOT set
+    check "SWARM_ROOT's, both" '[ "$(py_swarm_dir SWARM_ROOT="$T/r")" = "$T/r/swarm-x" ] && [ "$(bash_swarm_dir SWARM_ROOT="$T/r")" = "$T/r/swarm-x" ]'
+
+    # when/then: only a legacy folder: it
+    mkdir -p "$T/legacy/swarm-x"
+    check "only a legacy one: it, both (got: $(bash_swarm_dir SWARM_ROOT="$T/r" LEGACY_SWARM_ROOT="$T/legacy"))" \
+        '[ "$(py_swarm_dir SWARM_ROOT="$T/r" LEGACY_SWARM_ROOT="$T/legacy")" = "$T/legacy/swarm-x" ] && [ "$(bash_swarm_dir SWARM_ROOT="$T/r" LEGACY_SWARM_ROOT="$T/legacy")" = "$T/legacy/swarm-x" ]'
+
+    # when/then: both, the root's without panes.txt (a follow-up prompt written there): the legacy one
+    mkdir -p "$T/r/swarm-x"; touch "$T/r/swarm-x/followup-w.md"
+    check "both, no panes.txt in the root's: the legacy one, both (got: $(bash_swarm_dir SWARM_ROOT="$T/r" LEGACY_SWARM_ROOT="$T/legacy"))" \
+        '[ "$(py_swarm_dir SWARM_ROOT="$T/r" LEGACY_SWARM_ROOT="$T/legacy")" = "$T/legacy/swarm-x" ] && [ "$(bash_swarm_dir SWARM_ROOT="$T/r" LEGACY_SWARM_ROOT="$T/legacy")" = "$T/legacy/swarm-x" ]'
+
+    # when/then: both, the root's with panes.txt: the root's
+    touch "$T/r/swarm-x/panes.txt"
+    check "both, panes.txt in the root's: the root's, both" \
+        '[ "$(py_swarm_dir SWARM_ROOT="$T/r" LEGACY_SWARM_ROOT="$T/legacy")" = "$T/r/swarm-x" ] && [ "$(bash_swarm_dir SWARM_ROOT="$T/r" LEGACY_SWARM_ROOT="$T/legacy")" = "$T/r/swarm-x" ]'
+
+    # when/then: swarm_dir_sh's code, made here, run with another home: that home's folder
+    local code far
+    code=$(bash -c ". \"$BIN_DIR/agent-hooks-lib\"; swarm_dir_sh swarm-x")
+    far=$(env -u SWARM_ROOT -u LEGACY_SWARM_ROOT HOME="$T/far" bash -c "$code; echo \"\$d\"")
+    check "the code resolves where it runs (got: $far)" '[ "$far" = "$T/far/.cache/agent-sessions/swarm/swarm-x" ]'
+    check "the Python twin makes the same code" \
+        '[ "$(PYTHONPATH="$BIN_DIR" python3 -c "import agent_sessions_common as c; print(c.swarm_dir_sh(\"swarm-x\"))")" = "$code" ]'
+}
+
+scenario_swarm_panes_writes_this_host_local() {
+    echo "Scenario: swarm_panes <panes.txt>: its lines, a server that is this host written local (local, or this host's alias: tmux-remote resolve-pane answers local), another host's kept, an unterminated last line read too; a missing file: nothing (the swarm tools read panes.txt through it: a line naming this host by its alias was taken for another host's, 12-15)"
+
+    # given: this host as here, another as far (tmux-remote's servers); a panes.txt naming
+    # both, its last line unterminated
+    fresh
+    mkdir -p "$T/home"
+    printf 'a:local:%%1\nb:here:%%2\nc:far:%%3\nd:here:%%4' > "$T/panes.txt"
+    local want out missing rc=0
+    want=$(printf 'a:local:%%1\nb:local:%%2\nc:far:%%3\nd:local:%%4')
+
+    # when
+    out=$(env HOME="$T/home" TMUX_REMOTE_SERVERS="here:$(hostname -f) far:far.example" PATH="$BIN_DIR:$PATH" \
+        bash -c ". \"$BIN_DIR/agent-hooks-lib\"; swarm_panes \"$T/panes.txt\"")
+    missing=$(bash -c ". \"$BIN_DIR/agent-hooks-lib\"; swarm_panes \"$T/none.txt\"") || rc=$?
+
+    # then
+    check "this host's lines local, far's kept, the last line read (got: $(tr '\n' ' ' <<< "$out"))" '[ "$out" = "$want" ]'
+    check "a missing file: nothing, exit 0 (got $rc: $missing)" '[ $rc -eq 0 ] && [ -z "$missing" ]'
+}
+
+scenario_the_registry_s_consumers_read_it() {
+    echo "Scenario: with no \$TMUX_REMOTE_SERVERS, the status bar and swarm-sessions --all see a server only servers.toml names (F20; the doctor's side: agent-doctor-test's healthy host)"
+
+    # given: servers.toml names far; a tmux-remote that answers for any server
+    fresh; extra_engine_bin; mkdir -p "$T/fake" "$T/home/.config/agent-sessions"
+    printf 'default = "far"\n[servers.far]\nhost = "far.invalid"\n' > "$T/home/.config/agent-sessions/servers.toml"
+    cat > "$T/fake/tmux-remote" <<'EOF2'
+#!/bin/bash
+echo "$*" >> "$(dirname "$0")/calls"
+case "$*" in
+    health*) echo "[far] ok (far.invalid) · tooling abc1234 (2026-09-30 10:00)" ;;
+    *list-panes*) echo '%7|3|w-far|500' ;;
+esac
+exit 0
+EOF2
+    chmod +x "$T/fake/tmux-remote"
+    reg() { env -u TMUX_REMOTE_SERVERS HOME="$T/home" PATH="$T/fake:$PATH" "$@"; }
+
+    # when
+    local bar sessions
+    bar=$(reg bash -c "$(declare -f py_tool); T=$T py_tool agent-status-bar 'print(m.build_server_summary())'" 2>&1) || true
+    sessions=$(reg "$T/bin/swarm-sessions" --all 2>&1) || true
+
+    # then
+    check "the status bar draws far's boxes" '[[ "$bar" == *far* ]]'
+    check "swarm-sessions --all asks far" 'grep -q "^exec far swarm-sessions --rows" "$T/fake/calls"'
+}
+
+# servers_toml_setup — a sandbox HOME with servers.toml (two servers; a laptop entry, on
+# $LAPTOP_HOST or laptop.invalid), the old file pinning a host it doesn't name, and a
+# discovered list: one host it names, one it doesn't
+servers_toml_setup() {
+    mkdir -p "$T/home/.config/agent-sessions" "$T/home/.cache/agent-sessions"
+    printf 'old dev9.zzz.example\n' > "$T/home/.config/agent-sessions/servers"
+    echo '[{"hostname": "dev1.aaa.example", "nickname": ""}, {"hostname": "dev3.ccc.example", "nickname": ""}]' \
+        > "$T/home/.cache/agent-sessions/servers.json"
+    cat > "$T/home/.config/agent-sessions/servers.toml" <<EOF
+default = "main"
+et_command = ["et-client", "-x"]
+
+[servers.main]
+host = "dev1.aaa.example"
+theme = "green"
+ssh_tunnel = 2222
+forward = ["19999:19999"]
+reverse = ["19998:19998"]
+
+[servers.second]
+host = "dev6.fff.example"
+ssh_tunnel = 2223
+
+[servers.lap]
+host = "${LAPTOP_HOST:-laptop.invalid}"
+laptop = true
+ssh_agent = "~/agent.sock"
+EOF
+}
+
+# fake_hostname <fqdn> — a hostname on $T/fake that answers -f with <fqdn>
+fake_hostname() {
+    mkdir -p "$T/fake"
+    printf '#!/bin/bash\necho %q\n' "$1" > "$T/fake/hostname"
+    chmod +x "$T/fake/hostname"
+}
+
+scenario_servers_toml_is_the_registry_once_it_exists() {
+    echo "Scenario: servers.toml is the registry: its entries in order (source file); the old servers file and discovered hosts are ignored (Mac swarm step 9); a laptop entry only on the laptop itself; bash gets the same list, with each entry's attributes (Mac swarm steps 1, 2)"
+
+    # given: this host is none of the entries
+    fresh; servers_toml_setup; fake_hostname elsewhere.example
+
+    # when/then
+    local want='main dev1.aaa.example file
+second dev6.fff.example file'
+    check "python: the file's servers; no laptop, no old file, no discovered host (got: $(py_servers PATH="$T/fake:$PATH" | tr '\n' ' '))" \
+        '[ "$(py_servers PATH="$T/fake:$PATH")" = "$want" ]'
+    local want_bash='main dev1.aaa.example file theme=green ssh_tunnel=2222 forward=19999:19999 reverse=19998:19998 bridge_port=19999
+second dev6.fff.example file ssh_tunnel=2223'
+    check "bash: the same, each entry with its attributes (got: $(bash_servers PATH="$T/fake:$PATH" | tr '\n' ' '))" \
+        '[ "$(bash_servers PATH="$T/fake:$PATH")" = "$want_bash" ]'
+
+    # when/then: on the laptop itself
+    fake_hostname laptop.invalid
+    check "the laptop's own entry is listed there (it is this host)" \
+        'py_servers PATH="$T/fake:$PATH" | grep -qx "lap laptop.invalid file"'
+    check "bash: the same" 'bash_servers PATH="$T/fake:$PATH" | grep -qx "lap laptop.invalid file laptop=true ssh_agent=~/agent.sock"'
+}
+
+scenario_servers_theme_names_this_host_s_theme() {
+    echo "Scenario: 'agent_sessions_common.py servers --theme' prints this host's theme from servers.toml, the one tmux loads (~/.tmux/themes/<theme>.conf); nothing, exit 0, when its entry has none, when it has no entry, or with no file; \$TMUX_REMOTE_SERVERS doesn't hide it; the laptop's own entry counts (Mac swarm step 10)"
+
+    # given
+    fresh; servers_toml_setup
+    theme() { env -u TMUX_REMOTE_SERVERS HOME="$T/home" PATH="$T/fake:$PATH" "$@" python3 "$BIN_DIR/agent_sessions_common.py" servers --theme; }
+    local out rc
+
+    # when/then: this host is main (theme green)
+    fake_hostname dev1.aaa.example
+    rc=0; out=$(theme) || rc=$?
+    check "its theme (got $rc: '$out')" '[ $rc -eq 0 ] && [ "$out" = green ]'
+    check "the same with \$TMUX_REMOTE_SERVERS set" '[ "$(theme TMUX_REMOTE_SERVERS="x:x.example")" = green ]'
+
+    # when/then: an entry without a theme, no entry
+    fake_hostname dev6.fff.example
+    rc=0; out=$(theme) || rc=$?
+    check "no theme: nothing, exit 0 (got $rc: '$out')" '[ $rc -eq 0 ] && [ -z "$out" ]'
+    fake_hostname elsewhere.example
+    rc=0; out=$(theme) || rc=$?
+    check "no entry: nothing, exit 0 (got $rc: '$out')" '[ $rc -eq 0 ] && [ -z "$out" ]'
+
+    # when/then: on the laptop, its entry with a theme (the table is the file's last)
+    echo 'theme = "classic"' >> "$T/home/.config/agent-sessions/servers.toml"
+    fake_hostname laptop.invalid
+    check "the laptop's own theme (got: '$(theme)')" '[ "$(theme)" = classic ]'
+
+    # when/then: no servers.toml
+    rm "$T/home/.config/agent-sessions/servers.toml"
+    rc=0; out=$(theme) || rc=$?
+    check "no file: nothing, exit 0 (got $rc: '$out')" '[ $rc -eq 0 ] && [ -z "$out" ]'
+}
+
+scenario_servers_alias_names_this_host() {
+    echo "Scenario: 'agent_sessions_common.py servers --alias' prints this host's alias in servers.toml (a native ping's title names it); its short hostname with no entry, or with no file"
+
+    # given
+    fresh; servers_toml_setup
+    alias_of() { env -u TMUX_REMOTE_SERVERS HOME="$T/home" PATH="$T/fake:$PATH" python3 "$BIN_DIR/agent_sessions_common.py" servers --alias; }
+    local out rc
+
+    # when/then
+    fake_hostname dev1.aaa.example
+    rc=0; out=$(alias_of) || rc=$?
+    check "its alias (got $rc: '$out')" '[ $rc -eq 0 ] && [ "$out" = main ]'
+    fake_hostname elsewhere.example
+    check "no entry: its short hostname (got: '$(alias_of)')" '[ "$(alias_of)" = elsewhere ]'
+    rm "$T/home/.config/agent-sessions/servers.toml"
+    check "no file: its short hostname (got: '$(alias_of)')" '[ "$(alias_of)" = elsewhere ]'
+}
+
+scenario_agent_servers_answers_from_its_cache_until_an_input_changes() {
+    echo "Scenario: agent_servers answers a repeated call from its cache, without Python (~60-100 ms a call: agent-jump made three, 2026-12-02), and reads the registry again when an input changes: servers.toml, this host's name, \$TMUX_REMOTE_SERVERS; a failing call isn't kept"
+
+    # given: the registry, this host dev1 (alias main); python3 counted
+    fresh; servers_toml_setup; fake_hostname dev1.aaa.example
+    printf '#!/bin/bash\necho x >> %q\nexec %q "$@"\n' "$T/python-calls" "$(command -v python3)" > "$T/fake/python3"
+    chmod +x "$T/fake/python3"
+    lib_servers() { HOME="$T/home" PATH="$T/fake:$PATH" bash -c ". \"$BIN_DIR/agent-hooks-lib\"; agent_servers $*" 2>&1; }
+    calls() { wc -l < "$T/python-calls" 2>/dev/null || echo 0; }
+    local first second listing
+
+    # when: the same call twice, and the list twice
+    first=$(env -u TMUX_REMOTE_SERVERS bash -c "$(declare -f lib_servers); T=$T BIN_DIR=$BIN_DIR; lib_servers --alias")
+    second=$(env -u TMUX_REMOTE_SERVERS bash -c "$(declare -f lib_servers); T=$T BIN_DIR=$BIN_DIR; lib_servers --alias")
+    listing=$(env -u TMUX_REMOTE_SERVERS bash -c "$(declare -f lib_servers); T=$T BIN_DIR=$BIN_DIR; lib_servers")
+    [ "$(env -u TMUX_REMOTE_SERVERS bash -c "$(declare -f lib_servers); T=$T BIN_DIR=$BIN_DIR; lib_servers")" = "$listing" ]
+
+    # then
+    check "the alias both times (got: '$first', '$second')" '[ "$first" = main ] && [ "$second" = main ]'
+    check "Python ran once per call shape (got $(calls))" '[ "$(calls)" -eq 2 ]'
+    check "the cached list is the list (got: $listing)" '[ "$listing" = "$(bash_servers PATH="$T/fake:$PATH")" ]'
+
+    # when: $TMUX_REMOTE_SERVERS names the servers
+    check "\$TMUX_REMOTE_SERVERS set: read again (got: $(TMUX_REMOTE_SERVERS="x9:dev9.example" bash -c "$(declare -f lib_servers); T=$T BIN_DIR=$BIN_DIR; lib_servers" | head -1))" \
+        'TMUX_REMOTE_SERVERS="x9:dev9.example" bash -c "$(declare -f lib_servers); T=$T BIN_DIR=$BIN_DIR; lib_servers" | grep -q dev9.example'
+
+    # when: servers.toml changes (dev1 renamed)
+    sed -i 's/^\[servers.main\]/[servers.prime]/; s/^default = "main"/default = "prime"/' "$T/home/.config/agent-sessions/servers.toml"
+    check "servers.toml changed: read again (got: '$(env -u TMUX_REMOTE_SERVERS bash -c "$(declare -f lib_servers); T=$T BIN_DIR=$BIN_DIR; lib_servers --alias")')" \
+        '[ "$(env -u TMUX_REMOTE_SERVERS bash -c "$(declare -f lib_servers); T=$T BIN_DIR=$BIN_DIR; lib_servers --alias")" = prime ]'
+
+    # when: this host's name changes
+    fake_hostname elsewhere.example
+    check "another host name: read again (got: '$(env -u TMUX_REMOTE_SERVERS bash -c "$(declare -f lib_servers); T=$T BIN_DIR=$BIN_DIR; lib_servers --alias")')" \
+        '[ "$(env -u TMUX_REMOTE_SERVERS bash -c "$(declare -f lib_servers); T=$T BIN_DIR=$BIN_DIR; lib_servers --alias")" = elsewhere ]'
+
+    # when: servers.toml is broken (Python answers its last good list, says nothing)
+    echo 'default = [' > "$T/home/.config/agent-sessions/servers.toml"
+    local cached; cached=$(env -u TMUX_REMOTE_SERVERS bash -c "$(declare -f lib_servers); T=$T BIN_DIR=$BIN_DIR; lib_servers")
+    check "a broken servers.toml: the answer Python gives (got: $cached)" \
+        '[ "$cached" = "$(env -u TMUX_REMOTE_SERVERS HOME="$T/home" PATH="$T/fake:$PATH" python3 "$BIN_DIR/agent_sessions_common.py" servers)" ]'
+}
+
+scenario_agent_servers_reads_again_when_its_module_changes() {
+    echo "Scenario: agent_servers' cache keeps the answer of the module that gave it, so a new module (a merge, a sync) is asked again though servers.toml is the same: the merge of bridge_port left the cached lines without it until servers.toml changed (2026-12-13)"
+
+    # given: the lib and its module in a folder of their own, a first call cached; python3 counted
+    fresh; servers_toml_setup; fake_hostname dev1.aaa.example
+    mkdir -p "$T/lib"
+    cp "$BIN_DIR/agent-servers-lib" "$BIN_DIR/agent_sessions_common.py" "$BIN_DIR/agent_detect.py" "$T/lib/"
+    printf '#!/bin/bash\necho x >> %q\nexec %q "$@"\n' "$T/python-calls" "$(command -v python3)" > "$T/fake/python3"
+    chmod +x "$T/fake/python3"
+    copy_servers() { env -u TMUX_REMOTE_SERVERS HOME="$T/home" PATH="$T/fake:$PATH" bash -c ". \"$T/lib/agent-servers-lib\"; agent_servers"; }
+    calls() { wc -l < "$T/python-calls" 2>/dev/null || echo 0; }
+    local after
+    copy_servers > /dev/null
+
+    # when: the module's lines gain a field, servers.toml unchanged; then the same call again
+    sed -i 's/print(alias, fqdn, source, /print(alias, fqdn, source, "new=1", /' "$T/lib/agent_sessions_common.py"
+    after=$(copy_servers)
+    copy_servers > /dev/null
+
+    # then
+    check "the new module's lines (got: $(head -1 <<< "$after"))" '[[ "$(head -1 <<< "$after")" == "main dev1.aaa.example file new=1 "* ]]'
+    check "Python asked once more, then cached again (got $(calls) calls)" '[ "$(calls)" -eq 2 ]'
+}
+
+scenario_a_bad_servers_toml_keeps_the_last_good_list() {
+    echo "Scenario: a servers.toml that turns bad leaves the tools on its last good copy, with the error for the doctor and tmux-remote servers; with no good copy yet, no servers (Mac swarm steps 1, 9)"
+
+    # given: a good file, read once
+    fresh; servers_toml_setup; fake_hostname elsewhere.example
+    local good good_bash err
+    good=$(py_servers PATH="$T/fake:$PATH")
+    good_bash=$(bash_servers PATH="$T/fake:$PATH")
+
+    # when: a syntax error
+    echo 'oops =' >> "$T/home/.config/agent-sessions/servers.toml"
+    err=$(HOME="$T/home" PATH="$T/fake:$PATH" py 'print(c.server_config()[1])' 2>&1) || true
+
+    # then
+    check "python: the last good list" '[ "$(py_servers PATH="$T/fake:$PATH")" = "$good" ]'
+    check "bash: its last good list too, with the attributes (got: $(bash_servers PATH="$T/fake:$PATH" | head -1))" \
+        '[ "$(bash_servers PATH="$T/fake:$PATH")" = "$good_bash" ] && [[ "$good_bash" == *ssh_tunnel=2222* ]]'
+    check "the error names the file, the problem and the fallback (got: $err)" \
+        '[[ "$err" == "~/.config/agent-sessions/servers.toml: not valid TOML"*"; using the last good copy ("* ]]'
+
+    # when: no good copy was ever saved (a fresh host)
+    rm -f "$T/home/.cache/agent-sessions/servers-toml-good.json"
+    err=$(HOME="$T/home" PATH="$T/fake:$PATH" py 'print(c.server_config()[1])' 2>&1) || true
+
+    # then
+    check "no servers (got: $(py_servers PATH="$T/fake:$PATH" | tr '\n' ' '))" '[ -z "$(py_servers PATH="$T/fake:$PATH")" ]'
+    check "the error says so (got: $err)" '[[ "$err" == *"; no servers until it is fixed" ]]'
+}
+
+scenario_servers_toml_is_checked() {
+    echo "Scenario: servers.toml is checked: a default naming an entry, no Mac port forwarded twice, known keys of the right type, a host per entry, port pairs, aliases usable as keys; each with a clear message (Mac swarm step 1)"
+
+    # given: a good file
+    fresh; servers_toml_setup
+    local f="$T/home/.config/agent-sessions/servers.toml" out
+    # err_with <old> <new> — the parser's message for the good file with <old> replaced by <new>
+    err_with() {
+        PYTHONPATH="$BIN_DIR" python3 - "$f" "$1" "$2" 2>&1 <<'PYEOF2' || true
+import sys, agent_sessions_common as c
+s = open(sys.argv[1]).read()
+assert sys.argv[2] in s, sys.argv[2]
+try:
+    c.parse_server_file(s.replace(sys.argv[2], sys.argv[3], 1))
+    print("ok")
+except ValueError as e:
+    print(e)
+PYEOF2
+    }
+
+    # when/then
+    out=$(err_with 'default' 'default'); check "the good file passes (got: $out)" '[ "$out" = ok ]'
+    out=$(err_with 'default = "main"' '')
+    check "no default (got: $out)" '[ "$out" = "no default = \"<alias>\" (the server devs opens)" ]'
+    out=$(err_with 'default = "main"' 'default = "nope"')
+    check "a default naming no entry (got: $out)" '[ "$out" = "default = \"nope\" names no [servers.<alias>] entry" ]'
+    out=$(err_with 'ssh_tunnel = 2223' 'ssh_tunnel = 19999')
+    check "a Mac port forwarded twice (got: $out)" '[ "$out" = "Mac port 19999 is forwarded by both main and second" ]'
+    out=$(err_with 'ssh_tunnel = 2223' 'ssh_tunnel = 2222')
+    check "a tunnel port twice (got: $out)" '[ "$out" = "Mac port 2222 is forwarded by both main and second" ]'
+    out=$(err_with 'ssh_tunnel = 2223' 'ssh_tunel = 2223')
+    check "an unknown key (got: $out)" '[[ "$out" == "[servers.second]: unknown key \"ssh_tunel\" (known: host, "* ]]'
+    out=$(err_with 'et_command' 'et_comand')
+    check "an unknown top-level key (got: $out)" '[[ "$out" == "unknown key \"et_comand\" (known: default, "* ]]'
+    out=$(err_with 'ssh_tunnel = 2223' 'ssh_tunnel = "2223"')
+    check "a wrong type (got: $out)" '[ "$out" = "[servers.second]: ssh_tunnel should be a number, not \"2223\"" ]'
+    out=$(err_with 'ssh_tunnel = 2223' 'ssh_tunnel = true')
+    check "true for a number (got: $out)" '[ "$out" = "[servers.second]: ssh_tunnel should be a number, not true" ]'
+    out=$(err_with '[servers.second]' "[servers]
+second = 1
+[servers.second2]")
+    check "an entry that isn't a table (got: $out)" '[ "$out" = "[servers.second]: should be a table" ]'
+    out=$(err_with 'reverse = ["19998:19998"]' 'reverse = ["x:19998"]')
+    check "a reverse that isn't a port pair (got: $out)" '[ "$out" = "[servers.main]: reverse \"x:19998\" isn'"'"'t <port>:<port>" ]'
+    out=$(err_with 'laptop = true' 'laptop = 1')
+    check "a number for true/false (got: $out)" '[ "$out" = "[servers.lap]: laptop should be true or false, not 1" ]'
+    out=$(err_with 'host = "dev6.fff.example"' '')
+    check "an entry without a host (got: $out)" '[ "$out" = "[servers.second]: no host" ]'
+    out=$(err_with 'forward = ["19999:19999"]' 'forward = ["19999"]')
+    check "a forward that isn't a port pair (got: $out)" '[ "$out" = "[servers.main]: forward \"19999\" isn'"'"'t <port>:<port>" ]'
+    out=$(err_with '[servers.second]' '[servers."sec:ond"]')
+    check "an alias that can't be a key (got: $out)" '[ "$out" = "[servers.sec:ond]: an alias takes letters, digits, - and _ only" ]'
+    out=$(err_with 'ssh_agent = "~/agent.sock"' 'ssh_agent = "~/my agent.sock"')
+    check "a space in a value (got: $out)" '[ "$out" = "[servers.lap]: ssh_agent can'"'"'t contain spaces" ]'
+    out=$(err_with 'et_command = ["et-client", "-x"]' 'et_command = ["et-client", 3]')
+    check "a command that isn't strings (got: $out)" '[ "$out" = "et_command should be a list of strings" ]'
+    out=$(err_with 'default = "main"' 'default = ')
+    check "not TOML at all (got: $out)" '[[ "$out" == "not valid TOML: "* ]]'
+}
+
+scenario_each_server_s_devbridge_has_its_own_laptop_port() {
+    echo "Scenario: a server's devbridge is reached from the laptop on the laptop side of its forward to devbridge's port 19999: bridge_port, derived once for devbridge, the doctor and nvim-remote-open; two servers each forward to it on their own laptop port, one laptop port for both is refused (Q37, 2026-12-12)"
+
+    # given: the registry, the second server with its own forward to devbridge
+    fresh; servers_toml_setup; fake_hostname elsewhere.example
+    local f="$T/home/.config/agent-sessions/servers.toml" out ports
+    sed -i 's/^ssh_tunnel = 2223$/&\nforward = ["28081:8080", "19989:19999"]/' "$f"
+    # parse — the checker's verdict on the file: ok, or its message
+    parse() {
+        PYTHONPATH="$BIN_DIR" python3 -c 'import sys, agent_sessions_common as c
+try:
+    c.parse_server_file(open(sys.argv[1]).read())
+    print("ok")
+except ValueError as e:
+    print(e)' "$f" 2>&1
+    }
+
+    # when
+    out=$(bash_servers PATH="$T/fake:$PATH")
+    ports=$(HOME="$T/home" py 'e = c.server_config()[0]["servers"]
+print(c.bridge_port(e["main"]), c.bridge_port(e["second"]), c.bridge_port(e["lap"]))' 2>&1) || true
+
+    # then
+    check "two servers, two laptop ports for devbridge: the file passes (got: $(parse))" '[ "$(parse)" = ok ]'
+    check "main's bridge port, after its attributes (got: $(sed -n 1p <<< "$out"))" \
+        '[[ "$(sed -n 1p <<< "$out")" == *" reverse=19998:19998 bridge_port=19999" ]]'
+    check "second's, its own (got: $(sed -n 2p <<< "$out"))" \
+        '[[ "$(sed -n 2p <<< "$out")" == *" forward=28081:8080,19989:19999 bridge_port=19989" ]]'
+    check "python: the same, none for an entry without a forward to devbridge (got: $ports)" \
+        '[ "$ports" = "19999 19989 None" ]'
+
+    # when: both servers' devbridge on laptop port 19999
+    sed -i 's/"19989:19999"/"19999:19999"/' "$f"
+
+    # then
+    check "refused, naming both (got: $(parse))" '[ "$(parse)" = "Mac port 19999 is forwarded by both main and second" ]'
+}
+
+# ── Muse's context (F13) ────────────────────────────────────────────────────
+
+scenario_muse_usage_reads_a_transcript_incrementally() {
+    echo "Scenario: muse_usage, a transcript without input traces (muse 1.4.1): the last model call's input + output tokens and the user prompts, read from where the last read stopped (whole lines only); muse_context_text against the catalog's context_limit (F13)"
+
+    # given: a catalog; a transcript with two prompts, two model calls, noise, a half-written line
+    fresh; mkdir -p "$T/home/.local/share/muse/model-catalog"
+    echo '{"rows": [{"model_id": "spark", "context_limit": 1007997}]}' > "$T/home/.local/share/muse/model-catalog/c.json"
+    local tr="$T/session.jsonl"
+    ev() { printf '{"payload": {"event": %s}}\n' "$1" >> "$tr"; }
+    prompt() { echo '{"payload_type": "runtime.user_intent.accepted", "payload": {"semantic_kind": {"kind": "chat"}}}' >> "$tr"; }
+    prompt
+    ev '{"kind": "model_completed", "model": "spark", "usage": {"input_tokens": 12000}}'
+    ev '{"kind": "hook_run_started", "note": "model_completed runtime.user_intent.accepted"}'
+    prompt
+    ev '{"kind": "model_completed", "model": "spark", "usage": {"input_tokens": 49974, "output_tokens": 13}}'
+    printf '{"payload": {"event": {"kind": "model_completed", "model": "spark", "usage": {"input_tok' >> "$tr"
+    lib() { HOME="$T/home" py "import json
+tr = '$tr'
+$1"; }
+
+    # when/then: the first read
+    local out
+    out=$(lib 'u = c.muse_usage(tr); print(u["used"], u["turns"], u["model"]); print(c.muse_context_text(u, c.muse_context_limits()))')
+    check "the last whole model call, two prompts (got: $(echo "$out" | head -1))" '[ "$(echo "$out" | head -1)" = "49987 2 spark" ]'
+    check "the text, like muse's /status (got: $(echo "$out" | tail -1))" \
+        '[ "$(echo "$out" | tail -1)" = "context 5% used · 50.0K / 1008K · 2 turns" ]'
+
+    # when/then: the half line completes, one more prompt and call: read from the offset only
+    out=$(lib 'u = c.muse_usage(tr)
+open(tr, "a").write("ens\": 70000}}}}\n" + json.dumps({"payload_type": "runtime.user_intent.accepted", "payload": {}}) + "\n")
+v = c.muse_usage(tr, u); print(v["used"], v["turns"], v["offset"] > u["offset"])')
+    check "the rest only: 70000, three prompts (got: $out)" '[ "$out" = "70000 3 True" ]'
+
+    # when/then: a rewritten (shorter) transcript starts over; a missing one keeps the last result
+    out=$(lib 'u = c.muse_usage(tr)
+open(tr, "w").write(json.dumps({"payload": {"event": {"kind": "model_completed", "model": "spark", "usage": {"input_tokens": 5}}}}) + "\n")
+v = c.muse_usage(tr, u); print(v["used"], v["turns"])
+w = c.muse_usage(tr + ".gone", v); print(w == v)')
+    check "rewritten: from the start (got: $(echo "$out" | head -1))" '[ "$(echo "$out" | head -1)" = "5 0" ]'
+    check "missing: the last result" '[ "$(echo "$out" | tail -1)" = True ]'
+
+    # when/then: a result kept by older rules (another version) is read again from the start
+    out=$(lib 'u = c.muse_usage(tr); stale = dict(u, v=0, turns=9)
+print(c.muse_usage(tr, stale)["turns"], c.muse_usage(tr, dict(u, turns=9))["turns"])')
+    check "older rules: from the start; same rules: goes on (got: $out)" '[ "$out" = "0 9" ]'
+
+    # when/then: a model the catalog doesn't know; no model call yet
+    out=$(lib 'print(c.muse_context_text({"used": 60000, "turns": 3, "model": "other"}, c.muse_context_limits()))
+print(repr(c.muse_context_text({"used": None, "turns": 0, "model": None}, {})))')
+    check "unknown model: tokens and turns, no % (got: $(echo "$out" | head -1))" '[ "$(echo "$out" | head -1)" = "context 60.0K used · 3 turns" ]'
+    check "no call yet: empty" '[ "$(echo "$out" | tail -1)" = "'"''"'" ]'
+    out=$(lib 'print(c.muse_context_text({"used": 60000, "turns": 1, "model": "spark"}, c.muse_context_limits()))')
+    check "one turn, not turns (got: $out)" '[ "$out" = "context 6% used · 60.0K / 1008K · 1 turn" ]'
+}
+
+scenario_muse_context_matches_status_on_every_fixture_set() {
+    echo "Scenario: on real transcripts cut where /status was read (agent-metrics-fixtures/muse-<version>/, one set per muse version), the line is within 0.3K of /status's CONTEXT and shows the used %; muse 1.4.4 projected the first prompt's chars / 4, then took the provider's count (finding 18); muse 1.4.5 anchors on the provider from the first prompt (R1)"
+
+    # given: the real catalog's limit for each model the fixtures name (muse 1.3's and 1.4's, the
+    # real catalog's 1007997 for both; their ids read from the private fixtures, never written
+    # here: the internal names stay out of public files); each set's fixtures and /status's rows
+    fresh; mkdir -p "$T/home/.local/share/muse/model-catalog"
+    python3 - "$BIN_DIR"/agent-metrics-fixtures/muse-*/*.jsonl > "$T/home/.local/share/muse/model-catalog/c.json" <<'PY'
+import json, re, sys
+models = {m for path in sys.argv[1:] for m in re.findall(r'"model": *"([^"]+)"', open(path).read())}
+print(json.dumps({"rows": [{"model_id": m, "context_limit": 1007997} for m in sorted(models)]}))
+PY
+    local fx set name usage context out verdict sets=0
+
+    for fx in "$BIN_DIR"/agent-metrics-fixtures/muse-*/; do
+        fx="${fx%/}"; set="${fx##*/}"; sets=$((sets + 1))
+        while IFS=$'\t' read -r name usage context; do
+            [[ "$name" == \#* ]] && continue
+
+            # when
+            out=$(HOME="$T/home" py "print(c.muse_context_text(c.muse_usage('$fx/$name.jsonl'), c.muse_context_limits()))")
+
+            # then: P% used = 100 - /status's % left; X within 0.3K of /status's; a turn per prompt
+            verdict=$(python3 - "$out" "$context" "$fx/$name.jsonl" <<'PY'
+import json, re, sys
+out, status, path = sys.argv[1:]
+m = re.fullmatch(r"context (\d+)% used · ([\d.]+)K / 1008K · (\d+) turns?", out)
+left, want = re.match(r"(\d+)% left · ([\d.]+)K used", status).groups()
+prompts = sum('"runtime.user_intent.accepted"' in l for l in open(path))
+print("ok" if m and int(m[1]) == 100 - int(left) and abs(float(m[2]) - float(want)) <= 0.3
+      and int(m[3]) == prompts else "no")
+PY
+)
+            check "$set/$name: '$out' (/status: $context)" '[ "$verdict" = ok ]'
+        done < "$fx/status.tsv"
+    done
+    check "two sets at least: muse 1.4.4 and 1.4.5 (got $sets)" '[ $sets -ge 2 ]'
+}
+
+scenario_muse_1_4_5_anchors_on_the_provider() {
+    echo "Scenario: muse 1.4.5 on (the build runtime.session.metadata names): the last call's input + each message committed after its request, UTF-8 bytes / 4 rounded up per message (role, ids, text; encrypted reasoning at 2/3; a message per tool result), as muse's source does (R1); an older or unnamed build keeps 1.4.4's rules; read in two goes, the same"
+
+    # given: a prompt, a call (reasoning, an answer with a two-byte character), its tool call
+    # and two results, then the next request's trace
+    fresh
+    local tr="$T/session.jsonl"
+    meta() { printf '{"payload_type": "runtime.session.metadata", "payload": {"record": {"build": {"semver": "%s"}}}}\n' "$1"; }
+    local blob; blob=$(printf 'E%.0s' $(seq 600))
+    cat > "$T/body.jsonl" <<EOF
+{"payload_type": "runtime.user_intent.accepted", "payload": {}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "model_input_trace_recorded", "bounded": {"total_lane_bytes": 4000}}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "reasoning_committed", "provider_item_id": "rs_1", "encrypted_content": "$blob"}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "assistant_message_committed", "provider_item_id": "msg_1", "text": "hé"}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "model_completed", "model": "spark", "usage": {"input_tokens": 1000, "output_tokens": 20}}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "assistant_tool_calls_committed", "tool_calls": [{"id": "fc_1", "call_id": "call_1", "name": "bash", "args": "{}"}]}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "tool_result_batch_committed", "results": [{"tool_call_id": "call_1", "text": "abc"}, {"tool_call_id": "call_2", "text": "abc"}]}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "model_input_trace_recorded", "bounded": {"total_lane_bytes": 4400}}}}
+EOF
+    used() { py "print(c.muse_usage('$1')['used'])"; }
+
+    # when
+    local v145 v1100 v144 none halves
+    { meta 1.4.5; cat "$T/body.jsonl"; } > "$tr"; v145=$(used "$tr")
+    { meta 1.10.0; cat "$T/body.jsonl"; } > "$tr"; v1100=$(used "$tr")
+    { meta 1.4.4; cat "$T/body.jsonl"; } > "$tr"; v144=$(used "$tr")
+    cat "$T/body.jsonl" > "$tr"; none=$(used "$tr")
+    { meta 1.4.5; head -5 "$T/body.jsonl"; } > "$tr"
+    halves=$(py "u = c.muse_usage('$tr')
+open('$tr', 'a').write(''.join(open('$T/body.jsonl').readlines()[5:]))
+print(c.muse_usage('$tr', u)['used'])")
+
+    # then: 1000 + reasoning ceil((9 + 4 + 600*2/3) / 4) = 104 + answer ceil((9 + 5 + 3) / 4) = 5
+    # + tool call ceil((9 + 4 + 6 + 4 + 2) / 4) = 7 + two results, ceil((4 + 6 + 3) / 4) = 4 each
+    check "1.4.5: 1124 (got $v145)" '[ "$v145" = 1124 ]'
+    check "1.10.0 is later than 1.4.5: 1124 (got $v1100)" '[ "$v1100" = 1124 ]'
+    check "1.4.4: its rules, the last trace's bytes / 4 through the first prompt: 1100 (got $v144)" '[ "$v144" = 1100 ]'
+    check "no build named: 1.4.4's rules (got $none)" '[ "$none" = 1100 ]'
+    check "1.4.5 read in two goes: 1124 (got $halves)" '[ "$halves" = 1124 ]'
+}
+
+scenario_muse_trim_keeps_what_muse_usage_reads() {
+    echo "Scenario: muse_trim <lines>: a transcript cut down to what muse_usage reads, for fixtures (R1, R3): muse's version, the prompts, the input traces' sizes, the model calls and the committed messages, with their ids and every measured string as x's of its UTF-8 length; the rest dropped"
+
+    # given: a transcript with noise, a prompt's text, a reasoning blob, an answer with a
+    # two-byte character, a tool call and its result, a /status
+    fresh
+    local tr="$T/session.jsonl"
+    cat > "$tr" <<'EOF'
+{"payload_type": "runtime.session.metadata", "payload": {"kind": "metadata", "record": {"build": {"semver": "1.4.5", "sha": "x"}, "workspace_root": "/private"}}}
+{"payload_type": "runtime.user_intent.accepted", "payload": {"model_messages": [{"content": [{"kind": "text", "text": "my prompt"}]}]}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "hook_run_started", "hook_key": "h"}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "model_input_trace_recorded", "model_step": 0, "bounded": {"total_lane_bytes": 1000, "head_samples": [1, 2]}}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "reasoning_committed", "provider_item_id": "rs_1", "encrypted_content": "Q-cipher", "text": "thinking", "message_id": "m"}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "assistant_message_committed", "provider_item_id": "msg_1", "text": "héllo", "message_id": "m"}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "model_completed", "model": "spark", "usage": {"input_tokens": 100, "output_tokens": 5}, "finish_reason": "tool_calls", "duration_ms": 9}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "assistant_tool_calls_committed", "tool_calls": [{"id": "fc_1", "call_id": "call_1", "name": "bash", "args": "{\"command\": \"ls\"}"}]}}}
+{"payload_type": "runtime.session", "payload": {"event": {"kind": "tool_result_batch_committed", "results": [{"tool_call_id": "call_1", "text": "a.txt", "tool_call_index": 0}]}}}
+{"payload_type": "command.invoked", "payload": {"kind": "command_invoked", "record": {"command": "/status"}}}
+EOF
+
+    # when
+    local out
+    out=$(py "import json
+full = open('$tr').read().splitlines()
+trimmed = c.muse_trim(full)
+open('$T/trimmed.jsonl', 'w').write(''.join(l + '\n' for l in trimmed))
+ev = lambda e: {'payload_type': 'runtime.session', 'payload': {'event': e}}
+want = [
+    {'payload_type': 'runtime.session.metadata', 'payload': {'record': {'build': {'semver': '1.4.5'}}}},
+    {'payload_type': 'runtime.user_intent.accepted', 'payload': {}},
+    ev({'kind': 'model_input_trace_recorded', 'model_step': 0, 'bounded': {'total_lane_bytes': 1000}}),
+    ev({'kind': 'reasoning_committed', 'provider_item_id': 'rs_1', 'encrypted_content': 'x' * 8}),
+    ev({'kind': 'assistant_message_committed', 'provider_item_id': 'msg_1', 'text': 'x' * 6}),
+    ev({'kind': 'model_completed', 'model': 'spark', 'usage': {'input_tokens': 100, 'output_tokens': 5}, 'finish_reason': 'tool_calls'}),
+    ev({'kind': 'assistant_tool_calls_committed', 'tool_calls': [{'id': 'fc_1', 'call_id': 'call_1', 'name': 'bash', 'args': 'x' * 17}]}),
+    ev({'kind': 'tool_result_batch_committed', 'results': [{'tool_call_id': 'call_1', 'text': 'x' * 5}]}),
+]
+got = [json.loads(l) for l in trimmed]
+print('records', 'ok' if got == want else got)
+a, b = c.muse_usage('$tr'), c.muse_usage('$T/trimmed.jsonl')
+print('usage', 'ok' if {k: v for k, v in a.items() if k != 'offset'} == {k: v for k, v in b.items() if k != 'offset'} else (a, b))" 2>&1) || true
+
+    # then
+    check "the records muse_usage reads, ids kept, strings as x's (got: $(echo "$out" | head -1 | head -c 300))" \
+        'echo "$out" | grep -qx "records ok"'
+    check "muse_usage reads the same from both (got: $(echo "$out" | grep '^usage' | head -c 300))" \
+        'echo "$out" | grep -qx "usage ok"'
+}
+
+scenario_muse_transcript_finds_a_session_s_transcript() {
+    echo "Scenario: muse_transcript: the state's transcript_path if any (claude sends one), else muse's layout sessions/<y>/<m>/<d>/<session id>/session.jsonl (muse 1.4.1 sends null) (F13)"
+
+    # given
+    fresh; local d="$T/home/.local/share/muse/sessions/2026/09/30/s-abc"
+    mkdir -p "$d"; : > "$d/session.jsonl"
+
+    # when
+    local out
+    out=$(HOME="$T/home" py 'print(c.muse_transcript({"session_id": "s-abc", "transcript_path": "/given.jsonl"}))
+print(c.muse_transcript({"session_id": "s-abc"}))
+print(c.muse_transcript({"session_id": "s-none"}), c.muse_transcript(None))')
+
+    # then
+    check "given: that one" '[ "$(echo "$out" | sed -n 1p)" = /given.jsonl ]'
+    check "not given: by session id, in muse's layout" '[ "$(echo "$out" | sed -n 2p)" = "$d/session.jsonl" ]'
+    check "nowhere: None" '[ "$(echo "$out" | sed -n 3p)" = "None None" ]'
+}
+
+# ── Claude's context (the 60% mark, Q28) ────────────────────────────────────
+
+# claude_transcript <file> — a transcript: a prompt, a main-thread answer of 150000 context
+# tokens (input + cache creation + cache read) on claude-sonnet-x, a subagent's answer, an API
+# error's empty one, a half-written line
+claude_transcript() {
+    cat > "$1" <<'EOF'
+{"type":"user","message":{"content":"hello"}}
+{"type":"assistant","isSidechain":false,"message":{"model":"claude-sonnet-x","usage":{"input_tokens":1,"cache_creation_input_tokens":999,"cache_read_input_tokens":149000,"output_tokens":300}}}
+{"type":"assistant","isSidechain":true,"message":{"model":"claude-sonnet-x","usage":{"input_tokens":90000,"output_tokens":10}}}
+{"type":"assistant","isSidechain":false,"message":{"model":"<synthetic>","usage":{"input_tokens":0,"output_tokens":0}}}
+EOF
+    printf '{"type":"assistant","isSidechain":false,"message":{"model":"claude-sonnet-x","usage":{"input_tok' >> "$1"
+}
+
+scenario_claude_usage_reads_a_transcript_incrementally() {
+    echo "Scenario: claude_usage, a transcript (the hooks' transcript_path): the last main-thread answer's context tokens and model (a subagent's and an empty one don't count), a first read from its last TRANSCRIPT_TAIL bytes, then from where the last read stopped (whole lines only); claude_context_pct as its status line's 🧠: over 1M for a model the wrapper runs with that window or past 200K, else 200K"
+
+    # given
+    fresh
+    local tr="$T/transcript.jsonl"
+    claude_transcript "$tr"
+    lib() { py "import json
+tr = '$tr'
+$1"; }
+
+    # when/then: the first read
+    local out
+    out=$(lib 'u = c.claude_usage(tr); print(u["used"], u["model"]); print(c.claude_context_pct(u, set()), c.claude_context_pct(u, {"claude-sonnet-x"}))')
+    check "the main thread's last answer (got: $(echo "$out" | head -1))" '[ "$(echo "$out" | head -1)" = "150000 claude-sonnet-x" ]'
+    check "75% of 200K, 15% of 1M (got: $(echo "$out" | tail -1))" '[ "$(echo "$out" | tail -1)" = "75 15" ]'
+
+    # when/then: the half line completes, one more answer: read from the offset only
+    out=$(lib 'u = c.claude_usage(tr)
+open(tr, "a").write("ens\": 160000}}}\n")
+v = c.claude_usage(tr, u); print(v["used"], v["offset"] > u["offset"], v["offset"] == len(open(tr, "rb").read()))')
+    check "the rest only: 160000 (got: $out)" '[ "$out" = "160000 True True" ]'
+
+    # when/then: a long transcript's first read starts TRANSCRIPT_TAIL bytes from its end: an answer
+    # before them isn't seen
+    out=$(lib 'open(tr, "a").write(json.dumps({"type": "user", "message": {"content": "x" * c.TRANSCRIPT_TAIL}}) + "\n")
+u = c.claude_usage(tr); print(u["used"], u["offset"] == len(open(tr, "rb").read()))')
+    check "nothing in its tail: no count, read to its end (got: $out)" '[ "$out" = "None True" ]'
+
+    # when/then: a missing transcript: None on a first read, the last result after
+    out=$(lib 'print(c.claude_usage(tr + ".gone")); u = {"v": c.CLAUDE_USAGE_RULES, "offset": 3, "used": 7, "model": "m"}; print(c.claude_usage(tr + ".gone", u) == u)')
+    check "missing: None, then the last result (got: $(echo "$out" | tr '\n' ' '))" '[ "$out" = "None
+True" ]'
+
+    # when/then: past 200K on a model the wrapper keeps as is; no answer yet
+    out=$(lib 'print(c.claude_context_pct({"used": 544508, "model": "claude-sonnet-x"}, set()), c.claude_context_pct({"used": None}, set()), c.claude_context_pct(None, set()))')
+    check "past 200K: over 1M; no answer: None (got: $out)" '[ "$out" = "54 None None" ]'
+}
+
+# ── Codex's context (README step 12) ────────────────────────────────────────
+
+# codex_rollout <file> — a rollout: codex's version, two prompts, two model calls (the
+# second's last_token_usage total 16956 of a 258400 window), a token count without info
+# (rate limits only), a line naming the records it doesn't hold, a half-written line
+codex_rollout() {
+    cat > "$1" <<'EOF'
+{"timestamp":"t","type":"session_meta","payload":{"id":"s","cli_version":"0.166.0","base_instructions":{"text":"long"}}}
+{"timestamp":"t","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"first"}]}}}
+{"timestamp":"t","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":15616},"last_token_usage":{"input_tokens":15611,"output_tokens":5,"reasoning_output_tokens":0,"total_tokens":15616},"model_context_window":258400},"rate_limits":null}}
+{"timestamp":"t","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"token_count UserMessage session_meta"}]}}
+{"timestamp":"t","type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u2","content":[{"type":"text","text":"second"}]}}}
+{"timestamp":"t","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"input_tokens":16777,"output_tokens":179,"reasoning_output_tokens":169,"total_tokens":16956},"model_context_window":258400},"rate_limits":null}}
+{"timestamp":"t","type":"event_msg","payload":{"type":"token_count","info":null,"rate_limits":{"primary":null}}}
+EOF
+    printf '{"timestamp":"t","type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tok' >> "$1"
+}
+
+scenario_codex_usage_reads_a_rollout_incrementally() {
+    echo "Scenario: codex_usage, a rollout (the hooks' transcript_path): the last model call's total tokens (input + output, reasoning included) and its window, as codex's /status counts them, the user's prompts and codex's version, read from where the last read stopped (whole lines only); codex_context_text's % keeps codex's 12K baseline out, as /status does (README step 12)"
+
+    # given
+    fresh
+    local tr="$T/rollout.jsonl"
+    codex_rollout "$tr"
+    lib() { py "import json
+tr = '$tr'
+$1"; }
+
+    # when/then: the first read
+    local out
+    out=$(lib 'u = c.codex_usage(tr); print(u["used"], u["window"], u["turns"], u["version"]); print(c.codex_context_text(u))')
+    check "the last whole token count, two prompts, the version (got: $(echo "$out" | head -1))" \
+        '[ "$(echo "$out" | head -1)" = "16956 258400 2 0.166.0" ]'
+    check "the text, like /status's 98% left, not 93% (got: $(echo "$out" | tail -1))" \
+        '[ "$(echo "$out" | tail -1)" = "context 2% used · 17.0K / 258K · 2 turns" ]'
+
+    # when/then: the half line completes, one more prompt: read from the offset only
+    out=$(lib 'u = c.codex_usage(tr)
+open(tr, "a").write("ens\": 30000}, \"model_context_window\": 258400}}}\n" + json.dumps({"type": "event_msg", "payload": {"type": "item_completed", "item": {"type": "UserMessage"}}}) + "\n")
+v = c.codex_usage(tr, u); print(v["used"], v["turns"], v["offset"] > u["offset"])')
+    check "the rest only: 30000, three prompts (got: $out)" '[ "$out" = "30000 3 True" ]'
+
+    # when/then: a rewritten (shorter) rollout starts over; a missing one keeps the last result;
+    # a result kept by older rules is read again
+    out=$(lib 'u = c.codex_usage(tr)
+open(tr, "w").write(json.dumps({"type": "event_msg", "payload": {"type": "token_count", "info": {"last_token_usage": {"total_tokens": 5}, "model_context_window": 258400}}}) + "\n")
+v = c.codex_usage(tr, u); print(v["used"], v["turns"])
+print(c.codex_usage(tr + ".gone", v) == v)
+print(c.codex_usage(tr, dict(v, v=0, turns=9))["turns"], c.codex_usage(tr, dict(v, turns=9))["turns"])')
+    check "rewritten: from the start (got: $(echo "$out" | sed -n 1p))" '[ "$(echo "$out" | sed -n 1p)" = "5 0" ]'
+    check "missing: the last result" '[ "$(echo "$out" | sed -n 2p)" = True ]'
+    check "older rules: from the start; same rules: goes on (got: $(echo "$out" | sed -n 3p))" '[ "$(echo "$out" | sed -n 3p)" = "0 9" ]'
+
+    # when/then: no model call yet; no window; a window within the baseline; a full window
+    out=$(lib 'print(repr(c.codex_context_text({"used": None, "window": None, "turns": 1})))
+print(c.codex_context_text({"used": 16956, "window": None, "turns": 1}))
+print(c.codex_context_text({"used": 9000, "window": 12000, "turns": 3}))
+print(c.codex_context_pct({"used": 258400, "window": 258400}), c.codex_context_pct({"used": 12000, "window": 258400}))')
+    check "no call yet: empty" '[ "$(echo "$out" | sed -n 1p)" = "'"''"'" ]'
+    check "no window: tokens and turns, no % (got: $(echo "$out" | sed -n 2p))" '[ "$(echo "$out" | sed -n 2p)" = "context 17.0K used · 1 turn" ]'
+    check "a window within the baseline: no % (got: $(echo "$out" | sed -n 3p))" '[ "$(echo "$out" | sed -n 3p)" = "context 9.0K used · 3 turns" ]'
+    check "full: 100; the baseline alone: 0 (got: $(echo "$out" | sed -n 4p))" '[ "$(echo "$out" | sed -n 4p)" = "100 0" ]'
+}
+
+scenario_codex_context_matches_status_on_every_fixture_set() {
+    echo "Scenario: on real rollouts cut where /status was read (agent-metrics-fixtures/codex-<version>/), the line's % is 100 - /status's % left and its tokens and window are /status's (to its last digit), a turn per prompt (README step 12)"
+
+    # given: each set's fixtures and /status's rows
+    fresh
+    local fx set name usage context out verdict sets=0
+
+    for fx in "$BIN_DIR"/agent-metrics-fixtures/codex-*/; do
+        [ -d "$fx" ] || continue
+        fx="${fx%/}"; set="${fx##*/}"; sets=$((sets + 1))
+        while IFS=$'\t' read -r name usage context; do
+            [[ "$name" == \#* ]] && continue
+
+            # when
+            out=$(py "print(c.codex_context_text(c.codex_usage('$fx/$name.jsonl')))")
+
+            # then
+            verdict=$(python3 - "$out" "$context" "$fx/$name.jsonl" <<'PY'
+import re, sys
+out, status, path = sys.argv[1:]
+m = re.fullmatch(r"context (\d+)% used · ([\d.]+)K / ([\d.]+)K · (\d+) turns?", out)
+s = re.fullmatch(r"(\d+)% left \(([\d.]+)K used / ([\d.]+)K\)", status)
+prompts = sum('"UserMessage"' in l for l in open(path))
+print("ok" if m and s and int(m[1]) == 100 - int(s[1]) and abs(float(m[2]) - float(s[2])) < 0.05
+      and float(m[3]) == float(s[3]) and int(m[4]) == prompts else "no")
+PY
+)
+            check "$set/$name: '$out' (/status: $context)" '[ "$verdict" = ok ]'
+        done < "$fx/status.tsv"
+    done
+    check "a set at least (got $sets)" '[ $sets -ge 1 ]'
+}
+
+scenario_codex_trim_keeps_what_codex_usage_reads() {
+    echo "Scenario: codex_trim <lines>: a rollout cut down to what codex_usage reads, for fixtures: codex's version, each token count's last call and window, the user's prompts without their text; the rest dropped (README step 12)"
+
+    # given: the rollout above
+    fresh
+    local tr="$T/rollout.jsonl"
+    codex_rollout "$tr"
+
+    # when
+    local out
+    out=$(py "import json
+full = open('$tr').read().splitlines()
+trimmed = c.codex_trim(full)
+open('$T/trimmed.jsonl', 'w').write(''.join(l + '\n' for l in trimmed))
+prompt = {'type': 'event_msg', 'payload': {'type': 'item_completed', 'item': {'type': 'UserMessage'}}}
+count = lambda info: {'type': 'event_msg', 'payload': {'type': 'token_count', 'info': info}}
+want = [
+    {'type': 'session_meta', 'payload': {'cli_version': '0.166.0'}},
+    prompt,
+    count({'last_token_usage': {'input_tokens': 15611, 'output_tokens': 5, 'reasoning_output_tokens': 0, 'total_tokens': 15616}, 'model_context_window': 258400}),
+    prompt,
+    count({'last_token_usage': {'input_tokens': 16777, 'output_tokens': 179, 'reasoning_output_tokens': 169, 'total_tokens': 16956}, 'model_context_window': 258400}),
+    count(None),
+]
+got = [json.loads(l) for l in trimmed]
+print('records', 'ok' if got == want else got)
+a, b = c.codex_usage('$tr'), c.codex_usage('$T/trimmed.jsonl')
+print('usage', 'ok' if {k: v for k, v in a.items() if k != 'offset'} == {k: v for k, v in b.items() if k != 'offset'} else (a, b))" 2>&1) || true
+
+    # then
+    check "the records codex_usage reads, no prompt text, no rate limits (got: $(echo "$out" | head -1 | head -c 300))" \
+        'echo "$out" | grep -qx "records ok"'
+    check "codex_usage reads the same from both (got: $(echo "$out" | grep '^usage' | head -c 300))" \
+        'echo "$out" | grep -qx "usage ok"'
+}
+
+# ── The agent-engine table ──────────────────────────────────────────────────
+
+scenario_the_engine_table_twins_agree() {
+    echo "Scenario: agent-hooks-lib's AGENT_ENGINES and agent_sessions_common's ENGINE_OF are the same table, and the lib's lookups read it"
+
+    # given/when
+    local from_bash from_py
+    from_bash=$(bash_lib 'for c in $AGENT_ENGINE_COMMS; do echo "$c $(agent_engine_of "$c")"; done' | sort)
+    from_py=$(py 'for comm, engine in c.ENGINE_OF.items(): print(comm, engine)' | sort)
+
+    # then
+    check "both have rows" '[ -n "$from_bash" ] && [ -n "$from_py" ]'
+    check "the same rows" '[ "$from_bash" = "$from_py" ]'
+    check "MEMBER_COMMS is the table's comms" \
+        '[ "$(py "print(\" \".join(sorted(c.MEMBER_COMMS)))")" = "$(echo "$from_py" | cut -d" " -f1 | LC_ALL=C sort | xargs)" ]'
+    check "the engines are claude, codex and muse (relic, a retired runtime, isn't; got: $(echo "$from_py" | cut -d" " -f2 | sort -u | xargs))" \
+        '[ "$(echo "$from_py" | cut -d" " -f2 | sort -u | xargs)" = "claude codex muse" ]'
+}
+
+scenario_engine_of_takes_a_name_or_a_path() {
+    echo "Scenario: engine_of / agent_engine_of map a process name or path to its engine, nothing for others"
+
+    # when/then
+    check "python: a path" '[ "$(py "print(c.engine_of(\"/usr/local/bin/muse_code/muse.real\"))")" = muse ]'
+    check "python: a name" '[ "$(py "print(c.engine_of(\"muse.real\"))")" = muse ]'
+    check "python: not an agent" '[ "$(py "print(c.engine_of(\"bash\"))")" = None ]'
+    check "python: relic (retired) isn't an agent any more" '[ "$(py "print(c.engine_of(\"relic.real\"))")" = None ]'
+    check "bash: a path" '[ "$(bash_lib "agent_engine_of /usr/local/bin/muse_code/muse.real")" = muse ]'
+    check "bash: a name" '[ "$(bash_lib "agent_engine_of claude")" = claude ]'
+    check "bash: not an agent (empty, exit 0)" '[ -z "$(bash_lib "agent_engine_of bash")" ] && bash_lib "agent_engine_of bash"'
+    check "bash: relic (retired) isn't an agent any more" '[ -z "$(bash_lib "agent_engine_of relic")" ]'
+}
+
+scenario_muse_started_by_an_alias_is_a_muse_agent() {
+    echo "Scenario: muse started by one of its aliases (musecode, tbh: symlinks to muse's binary, so the process is named after the alias) is a muse agent in both libs and in agent_panes (R5: a musecode pane on a dev server wasn't counted)"
+
+    # when
+    local out
+    out=$(py 'print(sorted(c.agent_panes({"%1": "500", "%2": "600"},
+        "501 500 musecode\n502 501 /usr/local/bin/muse_code/muse.real --disable-sandbox\n601 600 tbh\n").items()))' 2>&1) || true
+
+    # then
+    check "python: musecode" '[ "$(py "print(c.engine_of(\"musecode\"))")" = muse ]'
+    check "python: tbh, by path" '[ "$(py "print(c.engine_of(\"/usr/bin/tbh\"))")" = muse ]'
+    check "bash: musecode" '[ "$(bash_lib "agent_engine_of musecode")" = muse ]'
+    check "bash: tbh" '[ "$(bash_lib "agent_engine_of tbh")" = muse ]'
+    check "agent_panes: the musecode pane and the tbh pane, each a muse (got: $out)" \
+        '[ "$out" = "[('"'"'%1'"'"', '"'"'muse'"'"'), ('"'"'%2'"'"', '"'"'muse'"'"')]" ]'
+}
+
+scenario_codex_is_an_agent_by_its_launcher_and_its_real_binary() {
+    echo "Scenario: codex is an agent in both libs and in agent_panes: its launcher and the real binary under it are both named codex (codex 0.166, README c1)"
+
+    # when
+    local out
+    out=$(py 'print(sorted(c.agent_panes({"%1": "500"},
+        "501 500 codex\n502 501 codex\n503 502 codex\n").items()))' 2>&1) || true
+
+    # then
+    check "python: codex" '[ "$(py "print(c.engine_of(\"/usr/local/bin/codex_cli/codex\"))")" = codex ]'
+    check "bash: codex" '[ "$(bash_lib "agent_engine_of codex")" = codex ]'
+    check "agent_panes: the pane, once, a codex (got: $out)" \
+        '[ "$out" = "[('"'"'%1'"'"', '"'"'codex'"'"')]" ]'
+}
+
+scenario_agent_panes_is_the_membership_rule() {
+    echo "Scenario: agent_panes: a pane is an agent pane iff its pane process parents an agent (comm or path)"
+
+    # when
+    local out
+    out=$(py 'print(sorted(c.agent_panes({"%1": "500", "%2": "600", "%3": "700"},
+        "501 500 /usr/local/bin/muse_code/muse.real\n601 600 bash\n701 700 claude\n702 701 claude\n801 800 claude\n")
+        .items()))' 2>&1) || true
+
+    # then
+    check "the muse pane (by path) and the claude pane, each once; not the shell; not a pane-less claude" \
+        '[ "$out" = "[('"'"'%1'"'"', '"'"'muse'"'"'), ('"'"'%3'"'"', '"'"'claude'"'"')]" ]'
+}
+
+scenario_agent_pane_engine_names_a_pane_s_agent() {
+    echo "Scenario: agent_pane_engine: the engine of the agent a pane's process parents; unknown for a shell"
+
+    # given: a muse.real pane and a shell pane
+    fresh; fake_agent_pane muse.real
+    local muse_pane shell_pane
+    muse_pane=$PANE
+    shell_pane=$(tmux new-window -d -t lib: -P -F '#{pane_id}' bash)
+
+    # when/then
+    check "muse" '[ "$(bash_lib "agent_pane_engine $muse_pane")" = muse ]'
+    check "unknown for a shell" '[ "$(bash_lib "agent_pane_engine $shell_pane")" = unknown ]'
+    check "nothing for no such pane" '[ -z "$(bash_lib "agent_pane_engine %99999")" ]'
+
+    tmux kill-window -t "$muse_pane" 2>/dev/null || true; tmux kill-window -t "$shell_pane" 2>/dev/null || true
+}
+
+# ── The newest state per pane ───────────────────────────────────────────────
+
+# state_file <home> <pid dir> <session> <pane> <status> <age: e.g. "2 hours ago">
+state_file() {
+    local dir="$1/.agent-sessions/state/$2"
+    mkdir -p "$dir"
+    jq -n --arg s "$3" --arg p "$4" --arg st "$5" '{session_id: $s, pane_id: $p, status: $st, current_tool: null}' \
+        > "$dir/$3.json"
+    touch -d "$6" "$dir/$3.json"
+}
+
+scenario_newest_state_by_pane_takes_each_pane_s_newest_file() {
+    echo "Scenario: newest_state_by_pane: per pane, its newest file by mtime, across every server's dir"
+
+    # given: pane %1 has seven files in two server dirs (glob order is the directory's, so
+    # "last file wins" would rarely pick the newest); %2 one file; a broken file
+    fresh
+    state_file "$T" 100 s-old %1 working "2 hours ago"
+    state_file "$T" 200 s-mid %1 working "1 hour ago"
+    state_file "$T" 100 s-new %1 waiting "1 minute ago"
+    local i; for i in 1 2 3 4 5; do state_file "$T" 100 "s-old$i" %1 working "3 hours ago"; done
+    state_file "$T" 200 s-two %2 idle "5 minutes ago"
+    echo "{" > "$T/.agent-sessions/state/200/broken.json"
+
+    # when
+    local out
+    out=$(HOME="$T" py 'for pane, (st, mtime) in sorted(c.newest_state_by_pane().items()): print(pane, st["session_id"], st["status"], int(mtime) > 0)' 2>&1) || true
+
+    # then
+    check "%1: its newest file" 'echo "$out" | grep -qx "%1 s-new waiting True"'
+    check "%2: its only file" 'echo "$out" | grep -qx "%2 s-two idle True"'
+    check "nothing else (the broken file skipped)" '[ "$(echo "$out" | wc -l)" -eq 2 ]'
+    check "no state dir: empty" '[ "$(HOME="$T/none" py "print(c.newest_state_by_pane())")" = "{}" ]'
+}
+
+# ── Consumers read the table ────────────────────────────────────────────────
+# Each consumer runs from a copy of the bin dir whose libs know one more engine,
+# "fakeagent": a consumer that follows the table sees it, a private copy doesn't.
+
+# extra_engine_bin — $T/bin: this bin dir, with "fakeagent" (engine "fake") in both libs
+extra_engine_bin() {
+    mkdir -p "$T/bin"
+    cp -a "$BIN_DIR"/. "$T/bin/"
+    sed -i 's/^ENGINE_OF = {$/ENGINE_OF = {\n    "fakeagent": "fake",/' "$T/bin/agent_sessions_common.py"
+    sed -i 's/^AGENT_ENGINES="/AGENT_ENGINES="fakeagent=fake /' "$T/bin/agent-hooks-lib"
+}
+
+# py_tool <tool> <code> — run <code> with the tool (a script without .py) loaded as m,
+# from $T/bin, by $PY (default python3)
+py_tool() {
+    ${PY:-python3} -c "import importlib.util, importlib.machinery, sys
+loader = importlib.machinery.SourceFileLoader('tool', '$T/bin/$1')
+spec = importlib.util.spec_from_loader('tool', loader)
+m = importlib.util.module_from_spec(spec); sys.modules['tool'] = m; loader.exec_module(m)
+$2"
+}
+
+scenario_the_status_bar_reads_the_table() {
+    echo "Scenario: agent-status-bar's member set comes from the table; REMOTE_COUNT_SCRIPT keeps none of its own (it counts with the host's agent_sessions_common)"
+
+    # given: a pane running the engine only the copied libs know
+    fresh; extra_engine_bin; mkdir -p "$T/home"
+    fake_agent_pane fakeagent
+
+    # when: the count script with the copied libs on PATH, then with the real ones (its counts:
+    # its last line, after its rows)
+    local local_set copied real total
+    local_set=$(py_tool agent-status-bar 'print(" ".join(sorted(m.MEMBER_COMMS)))')
+    py_tool agent-status-bar 'print(m.REMOTE_COUNT_SCRIPT)' > "$T/remote.sh"
+    copied=$(HOME="$T/home" PATH="$T/bin:$PATH" bash "$T/remote.sh" 2>&1 | tail -1)
+    real=$(HOME="$T/home" PATH="$BIN_DIR:$PATH" bash "$T/remote.sh" 2>&1 | tail -1)
+    total() { echo "$1" | awk '{ print $1 + $2 + $3 + $4 }'; }
+
+    # then
+    check "the local member set has the new engine" '[[ " $local_set " == *" fakeagent "* ]]'
+    check "the remote script counts it with the table that knows it (got: $copied vs $real)" \
+        '[ "$(total "$copied")" -gt "$(total "$real")" ]'
+    check "both runs counted (five numbers each)" \
+        '[[ "$copied" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]] && [[ "$real" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+\ [0-9]+$ ]]'
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_the_tui_reads_the_table() {
+    echo "Scenario: agent-sessions-tui's member set and engine names come from the table"
+
+    # given
+    fresh; extra_engine_bin
+
+    # when: the TUI needs textual, which its uv shebang provides
+    local out
+    out=$(PY="uv run --quiet --with textual>=1.0 python3" py_tool agent-sessions-tui \
+        'print("fakeagent" in m.MEMBER_COMMS, m.engine_of("/usr/bin/fakeagent"), m.engine_of("muse.real"))' 2>&1) || true
+
+    # then
+    check "the new engine is a member, named by the table; muse still muse" '[ "$out" = "True fake muse" ]'
+}
+
+# fake_ps_tmux — $T/fake: a ps where pid 500 (a pane's) parents a "fakeagent" and a
+# "muse.real", pid 600 a "bash"; a tmux listing panes %1 (pid 500) and %2 (pid 600)
+fake_ps_tmux() {
+    mkdir -p "$T/fake"
+    printf '#!/bin/bash\nprintf "%%s\\n" "501 500 fakeagent" "502 500 /usr/local/bin/muse_code/muse.real" "601 600 bash"\n' > "$T/fake/ps"
+    printf '#!/bin/bash\nprintf "%%%%1\\t500\\n%%%%2\\t600\\n"\n' > "$T/fake/tmux"
+    chmod +x "$T/fake/ps" "$T/fake/tmux"
+}
+
+scenario_the_doctor_reads_the_table() {
+    echo "Scenario: agent-doctor's live-sessions check finds agent panes through the table"
+
+    # given: pane %1 runs the new engine (and a muse); %2 a shell; no state files
+    fresh; extra_engine_bin; fake_ps_tmux
+
+    # when
+    local out
+    out=$(HOME="$T" PATH="$T/fake:$PATH" py_tool agent-doctor \
+        'print([c["check"] for c in m.check_live_sessions().checks])' 2>&1) || true
+
+    # then
+    check "pane %1 is an agent pane, named by the table's engine" 'echo "$out" | grep -q "%1 (fake)"'
+    check "pane %2 is not" '! echo "$out" | grep -q "%2"'
+}
+
+# fake_agent_pane <comm> — PANE: a window on the private server whose pane process
+# parents a process named <comm> (a sleep); waits for that child
+PANE=""
+fake_agent_pane() {
+    local pane_pid
+    mkdir -p "$T/agents"
+    ln -sf "$(command -v sleep)" "$T/agents/$1"
+    tmux has-session -t lib 2>/dev/null || tmux new-session -d -s lib -x 120 -y 30
+    PANE=$(tmux new-window -d -t lib: -n "w-$1" -P -F '#{pane_id}' "bash -c '\"$T/agents/$1\" 600; true'")
+    pane_pid=$(tmux display-message -t "$PANE" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"$1\"' | grep -q ." 30 || true
+}
+
+scenario_freeze_reads_the_table() {
+    echo "Scenario: agent-freeze captures a pane that runs an engine it only knows from the table"
+
+    # given: a pane running the new engine, with a state file
+    fresh; extra_engine_bin; fake_agent_pane fakeagent
+    local dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    jq -n --arg p "$PANE" --arg s "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: "f1", pane_id: $p, status: "waiting", status_since: $s, current_tool: null, runtime: "fake"}' \
+        > "$dir/f1.json"
+
+    # when
+    local out
+    out=$(HOME="$T/home" "$T/bin/agent-freeze" --dry-run 2>&1) || true
+
+    # then
+    check "its session is captured" 'echo "$out" | grep -q "w-fakeagent \[fake/waiting\] f1"'
+
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_swarm_reap_reads_the_table() {
+    echo "Scenario: swarm-reap's default agent names come from the table (dry run)"
+
+    # given: a new-engine process that survived its window, parented to the tmux server
+    fresh; extra_engine_bin
+    mkdir -p "$T/agents"; ln -sf "$(command -v sleep)" "$T/agents/fakeagent"
+    tmux has-session -t lib 2>/dev/null || tmux new-session -d -s lib -x 120 -y 30
+    local pane survivor out help
+    pane=$(tmux new-window -d -t lib: -P -F '#{pane_id}' "bash -c 'trap \"\" HUP; exec \"$T/agents/fakeagent\" 9000'")
+    survivor=$(tmux list-panes -a -F '#{pane_id} #{pane_pid}' | awk -v p="$pane" '$1 == p { print $2 }')
+    # the pane process must have exec'd the fake (HUP ignored) before the window dies: on a
+    # busy host a fixed 0.5 s wasn't enough (a dev server: still "tmux: server", then killed)
+    wait_for "[ \"\$(ps -o comm= -p '$survivor')\" = fakeagent ]" 50 0.1 || true
+    tmux kill-window -t "$pane"
+    wait_for "! tmux list-panes -a -F '#{pane_id}' | grep -qx '$pane'" 20 0.1 || true
+
+    # when
+    out=$("$T/bin/swarm-reap" 2>&1) || true
+    help=$("$T/bin/swarm-reap" --help 2>&1) || true
+
+    # then
+    check "the survivor is listed" '[ -n "$survivor" ] && echo "$out" | grep -qw "$survivor"'
+    check "the help shows the default" 'echo "$help" | grep -q "Default: .*fakeagent"'
+
+    if [ -n "$survivor" ]; then kill -KILL "$survivor" 2>/dev/null || true; fi
+}
+
+scenario_tmux_remote_reads_the_table() {
+    echo "Scenario: tmux-remote connect's agent guard knows the table's engines"
+
+    # given: tmux-remote run by a new-engine process, from a pane of the private server
+    # (so no real claude is among its ancestors; that would trip the guard anyway)
+    fresh; extra_engine_bin
+    mkdir -p "$T/agents"; ln -sf "$(command -v bash)" "$T/agents/fakeagent"
+    tmux has-session -t lib 2>/dev/null || tmux new-session -d -s lib -x 120 -y 30
+    tmux new-window -d -t lib: "env -u TMUX_REMOTE_AGENT_COMMS \"$T/agents/fakeagent\" -c '\"$T/bin/tmux-remote\" connect --batch no-such-alias > \"$T/out\" 2>&1; echo \$? > \"$T/rc\"'"
+
+    # when
+    wait_for "[ -s $T/rc ]" 30 || true
+
+    # then
+    check "refused: exit 2" '[ "$(cat "$T/rc" 2>/dev/null)" = 2 ]'
+    check "as an agent session" 'grep -q "refused inside an agent session" "$T/out"'
+}
+
+scenario_agent_inject_reads_the_table() {
+    echo "Scenario: agent-inject treats a pane running a table engine as an agent (verifies the submit)"
+
+    # given: a pane running the new engine, which never reacts to input
+    fresh; extra_engine_bin; fake_agent_pane fakeagent
+    mkdir -p "$T/home"; echo "hello" > "$T/prompt.txt"
+
+    # when
+    local rc=0
+    HOME="$T/home" AGENT_INJECT_SUBMIT_TIMEOUT=1 "$T/bin/agent-inject" "$PANE" "$T/prompt.txt" \
+        > "$T/out" 2>&1 || rc=$?
+
+    # then: verified, so the silence is reported (a plain shell pane isn't verified: exit 0)
+    check "exit 3 (stalled)" '[ $rc -eq 3 ]'
+    check "it says so" 'grep -q "stalled" "$T/out"'
+
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_swarm_sessions_lists_agent_panes_by_the_table() {
+    echo "Scenario: swarm-sessions lists the panes that parent an agent (not by pane_current_command), here and on a remote (whose own swarm-sessions --rows lists its agent panes)"
+
+    # given: here, a pane parenting a muse.real (its foreground command, which the old
+    # rule missed), one parenting the new engine, a shell; a remote with one muse pane
+    fresh; extra_engine_bin
+    fake_agent_pane muse.real; fake_agent_pane fakeagent
+    tmux new-window -d -t lib: -n w-shell bash
+    mkdir -p "$T/fake" "$T/home"
+    cat > "$T/fake/tmux-remote" <<'EOF2'
+#!/bin/bash
+case "$*" in
+    "exec far swarm-sessions --rows") echo '{"pane": "%7", "window_index": "3", "window_name": "w-far-muse", "engine": "muse", "session_id": "", "status": "idle"}' ;;
+esac
+EOF2
+    chmod +x "$T/fake/tmux-remote"
+
+    # and: the muse.real pane's newest state says waiting, older ones (written after it) working
+    local tpid i muse_pane
+    tpid=$(tmux display-message -p '#{pid}')
+    muse_pane=$(tmux display-message -t lib:w-muse.real -p '#{pane_id}')
+    state_file "$T/home" "$tpid" s-new "$muse_pane" waiting "1 minute ago"
+    for i in 1 2 3 4 5 6; do state_file "$T/home" "$tpid" "s-old$i" "$muse_pane" working "$i hours ago"; done
+
+    # when
+    local out
+    out=$(HOME="$T/home" PATH="$T/fake:$PATH" TMUX_REMOTE_SERVERS="far:far.invalid" \
+        "$T/bin/swarm-sessions" --all 2>&1) || true
+
+    # then
+    check "the muse.real pane is listed" 'echo "$out" | grep -q "(w-muse.real)"'
+    check "with its newest state's status, as the bar shows it (waiting, no dialog: idle)" \
+        'echo "$out" | grep "(w-muse.real)" | grep -qw idle'
+    check "the new engine's pane too" 'echo "$out" | grep -q "(w-fakeagent)"'
+    check "not the shell" '! echo "$out" | grep -q "(w-shell)"'
+    check "the remote's muse pane" 'echo "$out" | grep -q "\[far\] 3 (w-far-muse)"'
+
+    tmux kill-window -t lib:w-shell 2>/dev/null || true
+}
+
+scenario_with_two_sessions_swarm_sessions_names_each_window_with_its_session() {
+    echo "Scenario: with more than one tmux session, swarm-sessions names each window with its session (lib:3 (w-claude)), here and as a remote's rows say (their 'where'); one session: the window alone; a remote's rows without 'where' (older tooling): the window alone"
+
+    # given: one session, an agent pane; a remote with one row saying where, one not
+    fresh; extra_engine_bin
+    fake_agent_pane claude
+    local win out rows; win=$(tmux display-message -t "$PANE" -p '#{window_index}')
+    mkdir -p "$T/fake" "$T/home"
+    cat > "$T/fake/tmux-remote" <<'EOF2'
+#!/bin/bash
+case "$*" in
+    "exec far swarm-sessions --rows")
+        echo '{"pane": "%7", "window_index": "3", "window_name": "w-far", "where": "oncall:3", "engine": "muse", "session_id": "", "status": "idle"}'
+        echo '{"pane": "%8", "window_index": "4", "window_name": "w-old", "engine": "muse", "session_id": "", "status": "idle"}' ;;
+esac
+EOF2
+    chmod +x "$T/fake/tmux-remote"
+
+    # when
+    out=$(HOME="$T/home" PATH="$T/fake:$PATH" TMUX_REMOTE_SERVERS="far:far.invalid" "$T/bin/swarm-sessions" --all 2>&1) || true
+
+    # then
+    check "one session: the window alone (got: $(echo "$out" | grep w-claude))" 'echo "$out" | grep -qE "^  $win \(w-claude\)"'
+    check "a remote row's where (got: $(echo "$out" | grep w-far))" 'echo "$out" | grep -qF "[far] oncall:3 (w-far)"'
+    check "a remote row without one: its window" 'echo "$out" | grep -qF "[far] 4 (w-old)"'
+
+    # when: a second session
+    tmux new-session -d -s oncall-$$ -x 120 -y 30
+    out=$(HOME="$T/home" "$T/bin/swarm-sessions" 2>&1) || true
+    rows=$(HOME="$T/home" "$T/bin/swarm-sessions" --rows 2>&1) || true
+
+    # then
+    check "the window with its session (got: $(echo "$out" | grep w-claude))" 'echo "$out" | grep -qE "^  lib:$win \(w-claude\)"'
+    check "--rows says where, and the session (got: $(echo "$rows" | grep -o "\"where\": \"[^\"]*\"" | head -1))" \
+        'echo "$rows" | jq -se --arg p "$PANE" --arg w "lib:$win" "map(select(.pane == \$p)) | .[0] | .where == \$w and .session == \"lib\"" >/dev/null'
+
+    tmux kill-session -t oncall-$$ 2>/dev/null || true
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_the_bar_marks_a_quiet_swarm_worker_s_window_too() {
+    echo "Scenario: the status bar's 🔕 marks a window holding a muted pane (agent-notify quiet: @notify_quiet) and a window holding a quiet swarm worker (swarm-spawn --quiet: @swarm_quiet), which agent-notify skips just the same (the oncall orchestrator, 2026-11-18: a quiet worker looked unmuted)"
+
+    # given: two agent panes in two windows, one muted, one a quiet worker
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    fake_agent_pane claude; local muted="$PANE"
+    fake_agent_pane claude; local worker="$PANE"
+    tmux set -p -t "$muted" @notify_quiet 1
+    tmux set -p -t "$worker" @swarm_quiet 1
+
+    # when
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+
+    # then
+    check "the muted pane's window: 🔕 (got: $(tmux show -wv -t "$muted" @agent 2>/dev/null))" \
+        'tmux show -wv -t "$muted" @agent | grep -q "🔕"'
+    check "the quiet worker's window: 🔕 (got: $(tmux show -wv -t "$worker" @agent 2>/dev/null))" \
+        'tmux show -wv -t "$worker" @agent | grep -q "🔕"'
+
+    tmux kill-window -t "$muted" 2>/dev/null || true
+    tmux kill-window -t "$worker" 2>/dev/null || true
+}
+
+# marks <workspace> — its AGENT_MARKS line (show-environment -h), empty when unset
+marks() { tmux show-environment -h -t "$1" AGENT_MARKS 2>/dev/null | grep -v '^-' || true; }
+
+scenario_the_bar_gives_each_workspace_its_title_marks() {
+    echo "Scenario: the status bar sets each workspace's AGENT_MARKS (' 🔴 <needs input> 🔸 <unread>', a space between a mark and its count, none: unset), a hidden environment variable a set-titles-string puts after the tab's title (item 6, 2026-12-12); never an @option (each write repaints every client), and only when the marks change"
+
+    # given: in workspace lib, a claude asking a question and an unread one; in a second
+    # workspace, a claude read and idle; every option write counted
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    fake_agent_pane claude; local asking="$PANE"
+    local dir; dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    jq -n --arg p "$asking" '{session_id: "s-ask", pane_id: $p, status: "waiting", current_tool: "AskUserQuestion"}' > "$dir/s-ask.json"
+    fake_agent_pane claude; local done_="$PANE"
+    jq -n --arg p "$done_" '{session_id: "s-done", pane_id: $p, status: "idle", current_tool: null}' > "$dir/s-done.json"
+    jq -n --arg p "$done_" '[$p]' > "$T/home/.cache/agent-sessions/unread.json"
+    tmux new-session -d -s marks-$$ -x 120 -y 30
+    local read_pane; read_pane=$(tmux new-window -d -t "marks-$$:" -P -F '#{pane_id}' "bash -c '\"$T/agents/claude\" 600; true'")
+    jq -n --arg p "$read_pane" '{session_id: "s-read", pane_id: $p, status: "idle", current_tool: null}' > "$dir/s-read.json"
+    tmux set-environment -h -t "marks-$$" AGENT_MARKS ' 🟡9'   # a mark from before: it goes
+    tmux set-hook -g after-set-option "run-shell 'echo option >> \"$T/sets\"'"
+    tmux set-hook -g after-set-environment "run-shell 'echo env >> \"$T/sets\"'"
+
+    # when
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+
+    # then
+    check "lib: one asking, one unread (got: '$(marks lib)')" '[ "$(marks lib)" = "AGENT_MARKS= 🔴 1 🔸 1" ]'
+    check "the other workspace: no marks left (got: '$(marks "marks-$$")')" '[ -z "$(marks "marks-$$")" ]'
+    check "no @option written for them (got: $(grep -c option "$T/sets" || true))" '! grep -q "^option" "$T/sets"'
+
+    # when: the next tick, nothing changed
+    : > "$T/sets"
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+    sleep 0.3
+
+    # then
+    check "nothing written again (got: $(wc -l < "$T/sets") writes)" '[ "$(wc -l < "$T/sets")" = 0 ]'
+    check "the marks stay (got: '$(marks lib)')" '[ "$(marks lib)" = "AGENT_MARKS= 🔴 1 🔸 1" ]'
+
+    tmux set-hook -gu after-set-option
+    tmux set-hook -gu after-set-environment
+    tmux kill-session -t "marks-$$" 2>/dev/null || true
+    tmux kill-window -t "$asking" 2>/dev/null || true
+    tmux kill-window -t "$done_" 2>/dev/null || true
+}
+
+# answer <transcript> <tokens> — a claude transcript whose last answer used <tokens> of context
+answer() {
+    jq -cn --argjson n "$2" '{type: "assistant", isSidechain: false, message: {model: "claude-sonnet-x",
+        usage: {input_tokens: 1, cache_creation_input_tokens: 0, cache_read_input_tokens: ($n - 1), output_tokens: 9}}}' > "$1"
+}
+
+scenario_the_bar_marks_a_window_whose_agent_passed_60_percent_of_its_context() {
+    echo "Scenario: a window whose agent passed 60% of its context gets a quiet 🧠 in its label (@agent, after its dot or alone), whatever the runtime, his cue for a session refresh (Augustin's Q28 (a), 12-12: no ping); written only when it changes, and gone once the session starts afresh"
+
+    # given: an idle, read claude at 65% (130K of 200K), a working claude at 50%, a codex at 68%;
+    # every option write counted
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    fake_agent_pane claude; local full="$PANE"
+    local dir; dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    answer "$T/full.jsonl" 130000
+    jq -n --arg p "$full" --arg t "$T/full.jsonl" '{session_id: "s-full", pane_id: $p, status: "idle", current_tool: null, transcript_path: $t}' > "$dir/s-full.json"
+    fake_agent_pane claude; local half="$PANE"
+    answer "$T/half.jsonl" 100000
+    jq -n --arg p "$half" --arg t "$T/half.jsonl" --arg s "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: "s-half", pane_id: $p, status: "working", status_since: $s, current_tool: null, transcript_path: $t}' > "$dir/s-half.json"
+    fake_agent_pane codex; local cx="$PANE"
+    printf '%s\n' '{"type":"event_msg","payload":{"type":"token_count","info":{"last_token_usage":{"total_tokens":180000},"model_context_window":258400}}}' > "$T/rollout.jsonl"
+    jq -n --arg p "$cx" --arg t "$T/rollout.jsonl" '{session_id: "s-cx", pane_id: $p, status: "idle", current_tool: null, transcript_path: $t}' > "$dir/s-cx.json"
+    tmux set-hook -g after-set-option "run-shell 'echo option >> \"$T/sets\"'"
+
+    # when
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+
+    # then
+    check "65%, idle and read: the mark alone (got: '$(tmux show -wv -t "$full" @agent 2>/dev/null)')" \
+        '[ "$(tmux show -wv -t "$full" @agent)" = " 🧠" ]'
+    check "50%: its dot, no mark (got: '$(tmux show -wv -t "$half" @agent 2>/dev/null)')" \
+        '[[ "$(tmux show -wv -t "$half" @agent)" == *●* && "$(tmux show -wv -t "$half" @agent)" != *🧠* ]]'
+    check "a codex at 68%: the mark (got: '$(tmux show -wv -t "$cx" @agent 2>/dev/null)')" \
+        '[[ "$(tmux show -wv -t "$cx" @agent)" == *🧠* ]]'
+
+    # when: the next tick, nothing changed
+    sleep 0.3; : > "$T/sets"
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+    sleep 0.3
+
+    # then
+    check "nothing written again (got: $(wc -l < "$T/sets") writes)" '[ "$(wc -l < "$T/sets")" = 0 ]'
+
+    # when: the 65% claude starts afresh (a refresh's /clear: a new session, a new transcript at 5%)
+    answer "$T/fresh.jsonl" 10000
+    rm "$dir/s-full.json"
+    jq -n --arg p "$full" --arg t "$T/fresh.jsonl" '{session_id: "s-fresh", pane_id: $p, status: "idle", current_tool: null, transcript_path: $t}' > "$dir/s-fresh.json"
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+
+    # then
+    check "its mark gone (got: '$(tmux show -wv -t "$full" @agent 2>/dev/null)')" \
+        '[[ "$(tmux show -wv -t "$full" @agent)" != *🧠* ]]'
+
+    tmux set-hook -gu after-set-option
+    tmux kill-window -t "$full" 2>/dev/null || true
+    tmux kill-window -t "$half" 2>/dev/null || true
+    tmux kill-window -t "$cx" 2>/dev/null || true
+}
+
+scenario_the_bar_reads_the_wrapper_s_config_again_only_when_it_changes() {
+    echo "Scenario: the bar parses the claude wrapper's config (263 KB: 1.8 ms) for its 1M-window models only when the file's time changes; meanwhile they're kept in its usage cache (wrapper_models)"
+
+    # given: a wrapper config running claude-a with the 1M window, every parse counted
+    fresh; mkdir -p "$T/bin"; cp -a "$BIN_DIR"/. "$T/bin/"
+    local cfg="$T/wrapper.json" out
+    echo '{"interactive_default_model": {"rewrites": {"claude-a": "claude-a[1m]"}}}' > "$cfg"
+
+    # when: read with nothing kept, then with what it kept, then after the config changed
+    out=$(py_tool agent-status-bar "import os
+from pathlib import Path
+import agent_sessions_common as c
+m.WRAPPER_CONFIG = c.WRAPPER_CONFIG = Path('$cfg')
+parsed, parse = [], m.large_window_models
+m.large_window_models = lambda: parsed.append(1) or parse()
+models, kept = m.wrapper_models({})
+print(sorted(models), len(parsed))
+models, again = m.wrapper_models({m.WRAPPER_KEY: kept})
+print(sorted(models), len(parsed), again == kept)
+Path('$cfg').write_text(open('$cfg').read().replace('claude-a', 'claude-b'))
+os.utime('$cfg', (1, 1))
+models, _ = m.wrapper_models({m.WRAPPER_KEY: kept})
+print(sorted(models), len(parsed))")
+
+    # then
+    check "nothing kept: parsed (got: $(echo "$out" | sed -n 1p))" "[ \"\$(echo \"\$out\" | sed -n 1p)\" = \"['claude-a'] 1\" ]"
+    check "kept, the config unchanged: not parsed again (got: $(echo "$out" | sed -n 2p))" \
+        "[ \"\$(echo \"\$out\" | sed -n 2p)\" = \"['claude-a'] 1 True\" ]"
+    check "the config changed: parsed again (got: $(echo "$out" | sed -n 3p))" "[ \"\$(echo \"\$out\" | sed -n 3p)\" = \"['claude-b'] 2\" ]"
+}
+
+scenario_a_snoozed_agent_is_a_title_mark_after_the_unread_ones() {
+    echo "Scenario: a snoozed agent (agent-notify snooze: @snooze_until ahead) counts in its workspace's AGENT_MARKS as 💤, after 🔴 and 🔸 (' 🔴 1 🔸 1 💤 1'), and in neither of the others (the merge of try/prefix-n's snooze into try/tab-marks; the Mac's tab matchers take ' 💤' already)"
+
+    # given: in workspace lib, two claudes asking a question, one of them snoozed for an hour, and
+    # an unread one
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    fake_agent_pane claude; local asking="$PANE"
+    local dir; dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    jq -n --arg p "$asking" '{session_id: "s-ask", pane_id: $p, status: "waiting", current_tool: "AskUserQuestion"}' > "$dir/s-ask.json"
+    fake_agent_pane claude; local parked="$PANE"
+    jq -n --arg p "$parked" '{session_id: "s-park", pane_id: $p, status: "waiting", current_tool: "AskUserQuestion"}' > "$dir/s-park.json"
+    tmux set -p -t "$parked" @snooze_until $(( $(date +%s) + 3600 ))
+    fake_agent_pane claude; local done_="$PANE"
+    jq -n --arg p "$done_" '{session_id: "s-done", pane_id: $p, status: "idle", current_tool: null}' > "$dir/s-done.json"
+    jq -n --arg p "$done_" '[$p]' > "$T/home/.cache/agent-sessions/unread.json"
+
+    # when
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+
+    # then
+    check "lib: one asking, one unread, one snoozed, in that order (got: '$(marks lib)')" \
+        '[ "$(marks lib)" = "AGENT_MARKS= 🔴 1 🔸 1 💤 1" ]'
+
+    tmux kill-window -t "$asking" 2>/dev/null || true
+    tmux kill-window -t "$parked" 2>/dev/null || true
+    tmux kill-window -t "$done_" 2>/dev/null || true
+}
+
+scenario_the_bar_shows_no_box_for_another_session() {
+    echo "Scenario: with more than one tmux session (workspace), the status bar shows its counters alone, no labeled boxes for the other sessions (oncall: [1]): back to before 2026-11-18, those boxes didn't scale with many workspaces (Augustin, 2026-11-29)"
+
+    # given: an unread agent pane in lib, and a second session with an unread agent pane too
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    fake_agent_pane claude
+    local lib_pane="$PANE" out other orange
+    tmux new-session -d -s "oncall-$$" -x 120 -y 30
+    other=$(tmux new-window -d -t "oncall-$$:" -P -F '#{pane_id}' "bash -c '\"$T/agents/claude\" 600; true'")
+    wait_for "ps -eo ppid=,comm= | awk -v p=\$(tmux display-message -t $other -p '#{pane_pid}') '\$1 == p && \$2 == \"claude\"' | grep -q ." 30 || true
+    echo "[\"$lib_pane\", \"$other\"]" > "$T/home/.cache/agent-sessions/unread.json"
+
+    # when
+    out=$(HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" 2>/dev/null) || true
+
+    # then
+    orange=$(sed -n 's/^ORANGE = "\(.*\)"$/\1/p' "$BIN_DIR/agent-status-bar")
+    check "no session label (got: $out)" '! grep -qE "(lib|oncall-$$):#\[default\]" <<< "$out"'
+    check "the counters count both unread agents" 'grep -qF "#[fg=#1a1a1a,bg=$orange,bold] 2 #[default]" <<< "$out"'
+
+    tmux kill-session -t "oncall-$$" 2>/dev/null || true
+    tmux kill-window -t "$lib_pane" 2>/dev/null || true
+}
+
+scenario_swarm_sessions_all_shows_each_server_s_own_statuses() {
+    echo "Scenario: swarm-sessions --all asks each server for its rows (swarm-sessions --rows there: its statuses, by its own screens), never for its raw state files; older tooling (no --rows) gets a footer, no guessed row; an unreachable one, as before"
+
+    # given: far answers with two rows, old with a table (no --rows yet), gone not at all
+    fresh; mkdir -p "$T/fake" "$T/home"
+    cat > "$T/fake/tmux-remote" <<EOF2
+#!/bin/bash
+echo "\$*" >> "$T/fake/calls"
+case "\$*" in
+    "exec far swarm-sessions --rows")
+        echo '{"pane": "%7", "window_index": "3", "window_name": "w-asking", "engine": "claude", "session_id": "0123456789abcdef", "status": "needs_input"}'
+        echo '{"pane": "%9", "window_index": "5", "window_name": "w-done", "engine": "muse", "session_id": "", "status": "idle"}' ;;
+    "exec old swarm-sessions --rows") printf '  Window  Session  Status\n  3 (w-x)  x  waiting\n' ;;
+    *) exit 255 ;;
+esac
+EOF2
+    chmod +x "$T/fake/tmux-remote"
+
+    # when
+    local out
+    out=$(HOME="$T/home" PATH="$T/fake:$PATH" TMUX_REMOTE_SERVERS="far:far.invalid old:old.invalid gone:gone.invalid" \
+        "$BIN_DIR/swarm-sessions" --all -v 2>&1) || true
+
+    # then
+    check "far's asking pane: needs_input, pane and session id (got: $(echo "$out" | grep w-asking))" \
+        'echo "$out" | grep -E "^  \[far\] 3 \(w-asking\) +%7 +w-asking +needs_input +0123456789ab$" >/dev/null'
+    check "far's other pane: idle" 'echo "$out" | grep "\[far\] 5 (w-done)" | grep -qw idle'
+    check "old: older tooling, said; no row from its table (got: $(echo "$out" | grep old))" \
+        'echo "$out" | grep -qx "  \[old: older tooling (no swarm-sessions --rows): agent-sync old\]" && ! echo "$out" | grep -q "w-x"'
+    check "gone: unreachable" 'echo "$out" | grep -qx "  \[gone unreachable\]"'
+    check "no raw state or pane list fetched" '! grep -qE "bash -s|list-panes" "$T/fake/calls"'
+}
+
+scenario_swarm_sessions_marks_a_muted_pane() {
+    echo "Scenario: swarm-sessions -v puts a 🔕 beside the status of a pane whose pings are muted (agent-notify quiet: @notify_quiet 1; a quiet swarm worker: @swarm_quiet 1), not of one made loud (@swarm_quiet 0); --rows carries it as quiet, and a remote's quiet row shows it too (Augustin, 2026-11-30)"
+
+    # given: three agent panes, muted, a quiet worker, a worker made loud; a remote's quiet row
+    fresh; fake_agent_pane claude; local muted="$PANE"
+    fake_agent_pane muse; local worker="$PANE"
+    fake_agent_pane codex; local loud="$PANE"
+    tmux set -p -t "$muted" @notify_quiet 1
+    tmux set -p -t "$worker" @swarm_quiet 1
+    tmux set -p -t "$loud" @swarm_quiet 0
+    mkdir -p "$T/fake" "$T/home"
+    cat > "$T/fake/tmux-remote" <<'EOF2'
+#!/bin/bash
+case "$*" in
+    "exec far swarm-sessions --rows") echo '{"pane": "%7", "window_index": "3", "window_name": "w-far", "engine": "claude", "session_id": "", "status": "idle", "quiet": true}' ;;
+esac
+EOF2
+    chmod +x "$T/fake/tmux-remote"
+
+    # when
+    local out rows
+    out=$(HOME="$T/home" PATH="$T/fake:$PATH" TMUX_REMOTE_SERVERS="far:far.invalid" \
+        "$BIN_DIR/swarm-sessions" --all -v 2>&1) || true
+    rows=$(HOME="$T/home" "$BIN_DIR/swarm-sessions" --rows 2>&1) || true
+
+    # then
+    check "the muted pane: 🔕 (got: $(grep "(w-claude)" <<< "$out"))" 'grep "(w-claude)" <<< "$out" | grep -q "🔕"'
+    check "the quiet worker: 🔕 (got: $(grep "(w-muse)" <<< "$out"))" 'grep "(w-muse)" <<< "$out" | grep -q "🔕"'
+    check "the worker made loud: listed, no 🔕 (got: $(grep "(w-codex)" <<< "$out"))" \
+        'grep -q "(w-codex)" <<< "$out" && ! grep "(w-codex)" <<< "$out" | grep -q "🔕"'
+    check "--rows: quiet true for the muted pane, false for the loud one" \
+        'jq -se "map({(.pane): .quiet}) | add | .[\"$muted\"] == true and .[\"$loud\"] == false" <<< "$rows" >/dev/null'
+    check "the remote's quiet row: 🔕 (got: $(grep "w-far" <<< "$out"))" 'grep "\[far\] 3 (w-far)" <<< "$out" | grep -q "🔕"'
+
+    tmux kill-window -t lib:w-claude 2>/dev/null || true
+    tmux kill-window -t lib:w-muse 2>/dev/null || true
+    tmux kill-window -t lib:w-codex 2>/dev/null || true
+}
+
+scenario_the_bar_ticks_on_when_its_log_holds_a_broken_byte() {
+    echo "Scenario: the bar's log (unread.log) holding bytes that aren't UTF-8 (a rotation race cut a → after its first byte: one dev server, 12-11) doesn't stop the bar: the tick saves its state and output, and the log is trimmed to its 200 lines again (it had crashed every tick for 41 h, the log grown to 14 MB)"
+
+    # given: an idle claude whose last poll said working (a transition the tick logs), and a log
+    # of 300 lines, the last one cut mid-character
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    fake_agent_pane claude; local pane="$PANE" tpid log="$T/home/.cache/agent-sessions/unread.log"
+    tpid=$(tmux display-message -p '#{pid}')
+    state_file "$T/home" "$tpid" s-x "$pane" waiting "1 minute ago"
+    jq -n --arg p "$pane" '{($p): "working"}' > "$T/home/.cache/agent-sessions/statusbar-prev.json"
+    { for _ in $(seq 300); do echo "00:00:00 [win=@1] STATE lib:1.0 idle→working"; done; printf '\x86\x92working\n'; } > "$log"
+
+    # when
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+
+    # then
+    check "the tick saved its output" '[ -s "$T/home/.cache/agent-sessions/statusbar-last.json" ]'
+    check "the pane's status saved: idle" \
+        'jqe --arg p "$pane" ".[\$p] == \"idle\"" "$T/home/.cache/agent-sessions/statusbar-prev.json"'
+    check "the log trimmed to 200 lines, the transition last (got: $(wc -l < "$log") lines)" \
+        '[ "$(wc -l < "$log")" -le 200 ] && tail -1 "$log" | grep -q "working→idle"'
+
+    tmux kill-window -t "$pane" 2>/dev/null || true
+}
+
+scenario_the_bar_s_count_script_sends_this_host_s_rows_with_since_and_card() {
+    echo "Scenario: the bar's count call (REMOTE_COUNT_SCRIPT, run on the host it counts) prints that host's rows before its counts, each with since (its dots) and its card's Now line (its @todo, read there), for the switcher on the host that asks; status_rows carries each pane's title and card"
+
+    # given: an agent pane with a pane title and a card, unread for 3 minutes in the bar's dots
+    fresh; fake_agent_pane claude; local pane="$PANE"
+    mkdir -p "$T/home/.cache/agent-sessions"
+    printf '# A card\n\nUpdated 14:19 PT 12-12 by x\n\n**Now:** checking the jump handler\n' > "$T/card.md"
+    tmux set -p -t "$pane" @todo "$T/card.md"
+    tmux select-pane -t "$pane" -T "a pane title"
+    python3 -c 'import json, sys, time
+json.dump({sys.argv[2]: {"dot": "unread", "since": time.time() - 180}}, open(sys.argv[1], "w"))' \
+        "$T/home/.cache/agent-sessions/statusbar-dots.json" "$pane"
+
+    # when: the count script, run there (the shared code on PATH, as ~/.local/bin is)
+    local script out rows
+    script=$(python3 -c 'import importlib.machinery, sys
+print(importlib.machinery.SourceFileLoader("sb", sys.argv[1]).load_module().REMOTE_COUNT_SCRIPT)' "$BIN_DIR/agent-status-bar")
+    out=$(HOME="$T/home" PATH="$BIN_DIR:$PATH" bash -c "$script" 2>&1) || true
+    rows=$(head -1 <<< "$out")
+
+    # then
+    check "the counts still last (got: $(tail -1 <<< "$out"))" '[[ "$(tail -1 <<< "$out")" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+\ 0$ ]]'
+    check "its rows first (got: ${rows:0:300})" "jqe --arg p \"$pane\" '.rows | map(select(.pane == \$p)) | length == 1' <<< \"\$rows\""
+    check "since, from its dots" "jqe --arg p \"$pane\" '.rows[] | select(.pane == \$p) | .since > (now - 190) and .since < (now - 170)' <<< \"\$rows\""
+    check "its card's Now line" "jqe --arg p \"$pane\" '.rows[] | select(.pane == \$p) | .now == \"checking the jump handler\"' <<< \"\$rows\""
+    check "its pane title" "jqe --arg p \"$pane\" '.rows[] | select(.pane == \$p) | .title == \"a pane title\"' <<< \"\$rows\""
+
+    tmux kill-window -t "$pane" 2>/dev/null || true
+}
+
+scenario_the_bar_s_count_script_keeps_its_counts_when_the_rows_fail() {
+    echo "Scenario: the bar's count call still prints its counts when the switcher's rows can't be made there (a dots file that isn't a table: switch_rows fails), no rows line: the server box doesn't depend on the switcher"
+
+    # given: an agent pane, and a dots file holding a list
+    fresh; fake_agent_pane claude; local pane="$PANE"
+    mkdir -p "$T/home/.cache/agent-sessions"
+    echo '["not", "a", "table"]' > "$T/home/.cache/agent-sessions/statusbar-dots.json"
+
+    # when: the count script, run there
+    local script out
+    script=$(python3 -c 'import importlib.machinery, sys
+print(importlib.machinery.SourceFileLoader("sb", sys.argv[1]).load_module().REMOTE_COUNT_SCRIPT)' "$BIN_DIR/agent-status-bar")
+    out=$(HOME="$T/home" PATH="$BIN_DIR:$PATH" bash -c "$script" 2>&1) || true
+
+    # then
+    check "the counts, alone (got: $out)" '[[ "$out" =~ ^[0-9]+\ [0-9]+\ [0-9]+\ [0-9]+\ 0$ ]]'
+
+    tmux kill-window -t "$pane" 2>/dev/null || true
+}
+
+scenario_the_tui_reads_each_pane_s_newest_state() {
+    echo "Scenario: the TUI takes a pane's status from its newest state file, not from whichever it read last"
+
+    # given: a claude pane with one newest "waiting" (idle) file and six older "working"
+    # ones, written after it (directory order often follows creation order)
+    fresh; extra_engine_bin; fake_agent_pane claude
+    local tpid i out
+    tpid=$(tmux display-message -p '#{pid}')
+    state_file "$T/home" "$tpid" s-new "$PANE" waiting "1 minute ago"
+    for i in 1 2 3 4 5 6; do state_file "$T/home" "$tpid" "s-old$i" "$PANE" working "$i hours ago"; done
+
+    # when
+    out=$(PY="uv run --quiet --with textual>=1.0 python3" py_tool agent-sessions-tui \
+        'import os; os.environ["HOME"] = "'"$T/home"'"
+print(*[s.status.name for s in m.discover_sessions("none") if s.pane_id == "'"$PANE"'"])' 2>&1) || true
+
+    # then
+    check "idle, as its newest file says (got: $out)" '[ "$out" = IDLE ]'
+
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_no_tool_keeps_its_own_member_set() {
+    echo "Scenario: no shipped tool spells out the member set: they read the table (\"change one, change all\" is gone)"
+
+    # given: the shipped tools, the two libs and the suites aside
+    local tools copies
+    tools=$(sed -n 's#^\.local/bin/##p' "$BIN_DIR/agent-tooling.manifest" |
+        grep -vxE 'agent-hooks-lib|agent_sessions_common\.py|.*-test|agent-test-lib' || true)
+
+    # when: a line naming claude and muse's .real comm is a copy of the set
+    copies=$(cd "$BIN_DIR" && for t in $tools; do
+        [ -f "$t" ] && [ ! -L "$t" ] && grep -Hn 'muse\.real' "$t" | grep 'claude'
+    done || true)
+
+    # then
+    check "tools checked" '[ "$(echo "$tools" | wc -w)" -gt 20 ]'
+    check "no copy (found: ${copies:-none})" '[ -z "$copies" ]'
+}
+
+scenario_every_status_reader_asks_classify() {
+    echo "Scenario: one way to decide a session's status: with classify answering needs_input for every pane, every tool that shows or acts on a status says needs_input, though the pane's state file and screen say idle (a tool keeping its own rule would say idle)"
+
+    # given: a bin dir whose agent_detect.classify always says needs_input; a claude pane whose
+    # state file says it finished its turn a minute ago, its screen empty
+    fresh; mkdir -p "$T/bin" "$T/home"
+    cp -a "$BIN_DIR"/. "$T/bin/"
+    sed -i 's/^def classify(engine, hook_state, state_age, get_screen, screen_static_for=0.0, native=None):$/&\n    return NEEDS_INPUT/' "$T/bin/agent_detect.py"
+    fake_agent_pane claude
+    local tpid
+    tpid=$(tmux display-message -p '#{pid}')
+    state_file "$T/home" "$tpid" s-done "$PANE" waiting "1 minute ago"
+    echo hello > "$T/prompt"
+
+    # when
+    local status rows counts bar tui inject_rc=0
+    status=$(HOME="$T/home" "$T/bin/agent-detect" --pane "$PANE" --status 2>&1) || true
+    rows=$(HOME="$T/home" "$T/bin/swarm-sessions" --rows 2>&1) || true
+    counts=$(py_tool agent-status-bar 'print(m.REMOTE_COUNT_SCRIPT)' > "$T/count.sh"
+        HOME="$T/home" PATH="$T/bin:$PATH" bash "$T/count.sh" 2>&1 | tail -1)
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$T/bin/agent-status-bar" >/dev/null 2>&1 || true
+    bar=$(jq -r --arg p "$PANE" '.[$p]' "$T/home/.cache/agent-sessions/statusbar-prev.json" 2>/dev/null) || true
+    # (the last line: uv says once that it set up the sandbox HOME)
+    tui=$(HOME="$T/home" PY="uv run --quiet --with textual>=1.0 python3" py_tool agent-sessions-tui \
+        "print(*[s.status.name for s in m.discover_sessions('none') if s.pane_id == '$PANE'])" 2>&1 | tail -1) || true
+    HOME="$T/home" "$T/bin/agent-inject" "$PANE" "$T/prompt" >/dev/null 2>&1 || inject_rc=$?
+
+    # then
+    check "precondition: the real classify calls that pane idle" '[ "$(HOME="$T/home" "$BIN_DIR/agent-detect" --pane "$PANE" --status)" = idle ]'
+    check "agent-detect --status (got: $status)" '[ "$status" = needs_input ]'
+    check "swarm-sessions --rows (got: $rows)" \
+        'echo "$rows" | jq -se --arg p "$PANE" "map(select(.pane == \$p)) | .[0].status == \"needs_input\"" >/dev/null'
+    check "the server boxes' count script: needs input, nothing working, unread or idle (got: $counts)" \
+        '[[ "$counts" =~ ^[1-9][0-9]*\ 0\ 0\ 0\ 0$ ]]'
+    check "the status bar (got: $bar)" '[ "$bar" = needs_input ]'
+    check "the TUI (got: $tui)" '[ "$tui" = NEEDS_INPUT ]'
+    check "agent-inject refuses (exit 4, got $inject_rc)" '[ "$inject_rc" -eq 4 ]'
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+# native_file <home> <pane> <status> [<pid>] — claude's own session file for the claude under
+# <pane> (or <pid>): ~/.claude/sessions/<pid>.json, as claude writes it (S1)
+native_file() {
+    local pid="${4:-}" pane_pid
+    if [ -z "$pid" ]; then
+        pane_pid=$(tmux display-message -t "$2" -p '#{pane_pid}')
+        pid=$(ps -eo pid=,ppid=,comm= | awk -v p="$pane_pid" '$2 == p && $3 == "claude" { print $1; exit }')
+    fi
+    mkdir -p "$1/.claude/sessions"
+    jq -n --argjson pid "$pid" --arg st "$3" --arg tmux "lib:@1.$2" \
+        '{pid: $pid, sessionId: "made-up-session", kind: "interactive", version: "2.1.319", tmux: $tmux,
+          status: $st, statusUpdatedAt: (now * 1000 | floor), updatedAt: (now * 1000 | floor)}' \
+        > "$1/.claude/sessions/$pid.json"
+}
+
+scenario_every_status_reader_takes_claude_s_own_status() {
+    echo "Scenario: claude's own status (~/.claude/sessions/<pid>.json) reaches every tool that shows or acts on a status: a claude whose file says waiting is needs_input everywhere, though its state file and screen say idle (S1)"
+
+    # given: a claude pane whose state file says it finished its turn a minute ago, its screen
+    # empty, and claude's own file saying it waits on a dialog
+    fresh; mkdir -p "$T/bin" "$T/home"
+    cp -a "$BIN_DIR"/. "$T/bin/"
+    fake_agent_pane claude
+    local tpid
+    tpid=$(tmux display-message -p '#{pid}')
+    state_file "$T/home" "$tpid" s-done "$PANE" waiting "1 minute ago"
+    echo hello > "$T/prompt"
+    check "precondition: without claude's file, idle" '[ "$(HOME="$T/home" "$BIN_DIR/agent-detect" --pane "$PANE" --status)" = idle ]'
+    native_file "$T/home" "$PANE" waiting
+
+    # when
+    local status rows counts bar tui inject_rc=0
+    status=$(HOME="$T/home" "$T/bin/agent-detect" --pane "$PANE" --status 2>&1) || true
+    rows=$(HOME="$T/home" "$T/bin/swarm-sessions" --rows 2>&1) || true
+    counts=$(py_tool agent-status-bar 'print(m.REMOTE_COUNT_SCRIPT)' > "$T/count.sh"
+        HOME="$T/home" PATH="$T/bin:$PATH" bash "$T/count.sh" 2>&1 | tail -1)
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$T/bin/agent-status-bar" >/dev/null 2>&1 || true
+    bar=$(jq -r --arg p "$PANE" '.[$p]' "$T/home/.cache/agent-sessions/statusbar-prev.json" 2>/dev/null) || true
+    tui=$(HOME="$T/home" PY="uv run --quiet --with textual>=1.0 python3" py_tool agent-sessions-tui \
+        "print(*[s.status.name for s in m.discover_sessions('none') if s.pane_id == '$PANE'])" 2>&1 | tail -1) || true
+    HOME="$T/home" "$T/bin/agent-inject" "$PANE" "$T/prompt" >/dev/null 2>&1 || inject_rc=$?
+
+    # then
+    check "agent-detect --status (got: $status)" '[ "$status" = needs_input ]'
+    check "swarm-sessions --rows (got: $rows)" \
+        'echo "$rows" | jq -se --arg p "$PANE" "map(select(.pane == \$p)) | .[0].status == \"needs_input\"" >/dev/null'
+    check "the server boxes' count script: needs input (got: $counts)" '[[ "$counts" =~ ^[1-9][0-9]*\ 0\ 0\ 0\ 0$ ]]'
+    check "the status bar (got: $bar)" '[ "$bar" = needs_input ]'
+    check "the TUI (got: $tui)" '[ "$tui" = NEEDS_INPUT ]'
+    check "agent-inject refuses (exit 4, got $inject_rc)" '[ "$inject_rc" -eq 4 ]'
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_claude_s_own_status_comes_from_its_own_process_s_file() {
+    echo "Scenario: claude_native_status finds each claude pane's file by its process (the pane's claude, or the claude a launcher named claude started under it: the session's), never by the file's tmux field; a file of a dead claude naming the pane, another engine's pane, an unreadable file: nothing"
+
+    # given: pane %1 runs a launcher named claude (pid 11) whose child claude (12) wrote its file;
+    # %2 runs claude 21 directly; %3 runs codex 31 (a file under its pid all the same); %4 a
+    # claude 41 with no file, though a dead claude's (99) names %4; %5 claude 51, its file broken
+    fresh; local dir="$T/home/.claude/sessions"
+    mkdir -p "$dir"
+    local pid st
+    for pid in 12:busy 21:shell 31:busy 99:waiting; do
+        st=${pid#*:}; pid=${pid%:*}
+        printf '{"pid": %s, "status": "%s", "tmux": "main:@1.%%4", "statusUpdatedAt": 1797117000000}\n' "$pid" "$st" > "$dir/$pid.json"
+    done
+    echo '{"pid": 51, "status": "idle"}}' > "$dir/51.json"
+    local ps='  11   100 claude
+  12    11 claude
+  21   200 claude
+  31   300 codex
+  41   400 claude
+  51   500 claude'
+
+    # when
+    local out
+    out=$(HOME="$T/home" PS="$ps" py "import json, os
+print(json.dumps(c.claude_native_status({'%1': '100', '%2': '200', '%3': '300', '%4': '400', '%5': '500'}, os.environ['PS']), sort_keys=True))") || true
+
+    # then
+    check "the launcher's child's file, the direct claude's; nothing for codex, the dead claude's, a broken file (got: $out)" \
+        '[ "$out" = "{\"%1\": \"busy\", \"%2\": \"shell\"}" ]'
+}
+
+scenario_claude_s_own_status_is_read_off_any_child_of_its_launcher() {
+    echo "Scenario: claude_native_status reads the file of any child of the pane's claude, whatever its process name (claude 2.1.346's launcher runs the session as 'executable'; 2.1.319's as 'claude', the scenario above), never a file of another engine's child"
+
+    # given: %1 runs a launcher named claude (11) whose child 'executable' (12) wrote its file
+    # beside a helper child (13) with none; %2 runs codex 21, its child 'executable' (22) a file
+    fresh; local dir="$T/home/.claude/sessions"
+    mkdir -p "$dir"
+    echo '{"pid": 12, "status": "busy"}' > "$dir/12.json"
+    echo '{"pid": 22, "status": "idle"}' > "$dir/22.json"
+    local ps='  11   100 claude
+  12    11 executable
+  13    11 node
+  21   200 codex
+  22    21 executable'
+
+    # when
+    local out
+    out=$(HOME="$T/home" PS="$ps" py "import json, os
+print(json.dumps(c.claude_native_status({'%1': '100', '%2': '200'}, os.environ['PS']), sort_keys=True))") || true
+
+    # then
+    check "the launcher's 'executable' child's file; nothing for codex's child (got: $out)" \
+        '[ "$out" = "{\"%1\": \"busy\"}" ]'
+}
+
+scenario_claude_s_session_file_fixtures_give_their_hint() {
+    echo "Scenario: claude's session files as claude wrote them (agent-native-fixtures/claude/, its VERSION the claude they were seen on, which the doctor compares): each read by claude_native_status gives the status its name says, and classify's hint for it"
+
+    # given: each fixture as the session file of a claude under a pane
+    fresh; local dir="$T/home/.claude/sessions" fixtures="$BIN_DIR/agent-native-fixtures/claude"
+    mkdir -p "$dir"
+
+    # when
+    local f got want out=""
+    for f in "$fixtures"/*.json; do
+        cp "$f" "$dir/4242.json"
+        got=$(HOME="$T/home" py "import agent_detect as d
+s = c.claude_native_status({'%7': '100'}, '4242   100 claude').get('%7')
+print(s, d.native_hint('claude', s))") || true
+        out+="$(basename "$f" .json)=$got;"
+    done
+
+    # then
+    want="busy=busy working;idle=idle idle;shell=shell idle;waiting-input-needed=waiting needs_input;waiting-permission-prompt=waiting needs_input;"
+    check "each fixture: its status and hint (got: $out)" '[ "$out" = "$want" ]'
+    check "they name their claude version" 'grep -qE "^[0-9]+\.[0-9]+\.[0-9]+$" <(head -1 "$fixtures/VERSION")'
+}
+
+scenario_the_bar_reads_no_screen_where_claude_and_its_hooks_agree() {
+    echo "Scenario: the status bar and swarm-sessions --rows read no screen for a claude whose own status agrees with its hooks (idle and idle: two sources, no dialog either knows of), and still read the others' in one call"
+
+    # given: three idle claude panes; claude's own file says idle for two of them
+    fresh; mkdir -p "$T/home"; tmux_log
+    tmux has-session -t lib 2>/dev/null || tmux new-session -d -s lib -x 120 -y 30
+    local tpid i panes=()
+    tpid=$(tmux display-message -p '#{pid}')
+    for i in 1 2 3; do
+        fake_agent_pane claude
+        tmux rename-window -t "$PANE" "w-claude-$i"
+        state_file "$T/home" "$tpid" "s-idle-$i" "$PANE" waiting "1 minute ago"
+        panes+=("$PANE")
+    done
+    native_file "$T/home" "${panes[0]}" idle
+    native_file "$T/home" "${panes[1]}" shell
+
+    # when
+    HOME="$T/home" PATH="$T/log:$PATH" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+    local bar_log; bar_log=$(grep capture-pane "$T/tmux.log" || true)
+    : > "$T/tmux.log"
+    HOME="$T/home" PATH="$T/log:$PATH" "$BIN_DIR/swarm-sessions" --rows >/dev/null 2>&1 || true
+    local rows_log; rows_log=$(grep capture-pane "$T/tmux.log" || true)
+
+    # then
+    check "the bar: one call, the third pane's screen, not the first two's (got: $bar_log)" \
+        '[ "$(grep -c . <<<"$bar_log")" -eq 1 ] && grep -q -- "-t ${panes[2]} " <<<"$bar_log" &&
+         ! grep -qE -- "-t (${panes[0]}|${panes[1]}) " <<<"$bar_log"'
+    check "the bar still classed the three: idle" \
+        'jqe --arg a "${panes[0]}" --arg b "${panes[1]}" --arg c "${panes[2]}" ".[\$a] == \"idle\" and .[\$b] == \"idle\" and .[\$c] == \"idle\"" "$T/home/.cache/agent-sessions/statusbar-prev.json"'
+    check "swarm-sessions --rows: the same (got: $rows_log)" \
+        '[ "$(grep -c . <<<"$rows_log")" -eq 1 ] && grep -q -- "-t ${panes[2]} " <<<"$rows_log" &&
+         ! grep -qE -- "-t (${panes[0]}|${panes[1]}) " <<<"$rows_log"'
+
+    # when: all three agree
+    native_file "$T/home" "${panes[2]}" idle
+    : > "$T/tmux.log"
+    HOME="$T/home" PATH="$T/log:$PATH" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+
+    # then
+    check "none of the three screens read (got: $(grep capture-pane "$T/tmux.log"))" \
+        '! grep -qE -- "-t (${panes[0]}|${panes[1]}|${panes[2]}) " "$T/tmux.log"'
+    for i in "${panes[@]}"; do tmux kill-window -t "$i" 2>/dev/null || true; done
+}
+
+scenario_an_idle_agent_with_a_background_job_gets_its_own_mark() {
+    echo "Scenario: an idle claude with a background shell still running (its own word: shell) gets its own mark (item 7): a dim sage ◐ for its window's dot and a ◐ counter box; still idle (not working, no unread mark of its own), below an unread mark; swarm-sessions says idle ◐, its --rows background true; the server boxes count it as idle (their five numbers unchanged)"
+
+    # given: three idle claude panes, a window each, their turns read a minute ago: A with a
+    # background shell, B without, C with one but unread
+    fresh; mkdir -p "$T/bin" "$T/home"; cp -a "$BIN_DIR"/. "$T/bin/"
+    tmux has-session -t lib 2>/dev/null || tmux new-session -d -s lib -x 120 -y 30
+    local tpid a b c
+    tpid=$(tmux display-message -p '#{pid}')
+    fake_agent_pane claude; a=$PANE; tmux rename-window -t "$a" w-a
+    fake_agent_pane claude; b=$PANE; tmux rename-window -t "$b" w-b
+    fake_agent_pane claude; c=$PANE; tmux rename-window -t "$c" w-c
+    state_file "$T/home" "$tpid" s-a "$a" waiting "1 minute ago"; native_file "$T/home" "$a" shell
+    state_file "$T/home" "$tpid" s-b "$b" waiting "1 minute ago"; native_file "$T/home" "$b" idle
+    state_file "$T/home" "$tpid" s-c "$c" waiting "1 minute ago"; native_file "$T/home" "$c" shell
+    HOME="$T/home" py "c.update_unread(add=['$c'])"
+
+    # when
+    local out rows table counts
+    out=$(HOME="$T/home" TMUX_REMOTE_SERVERS="" "$T/bin/agent-status-bar" 2>&1) || true
+    rows=$(HOME="$T/home" "$T/bin/swarm-sessions" --rows 2>&1) || true
+    table=$(HOME="$T/home" "$T/bin/swarm-sessions" -v 2>&1) || true
+    counts=$(py_tool agent-status-bar 'print(m.REMOTE_COUNT_SCRIPT)' > "$T/count.sh"
+        HOME="$T/home" PATH="$T/bin:$PATH" bash "$T/count.sh" 2>&1 | tail -1)
+    local dot_a dot_b dot_c
+    dot_a=$(tmux show -wv -t "$a" @agent 2>/dev/null) || true
+    dot_b=$(tmux show -wv -t "$b" @agent 2>/dev/null) || true
+    dot_c=$(tmux show -wv -t "$c" @agent 2>/dev/null) || true
+
+    # then
+    check "A's window: a dim sage ◐ (got: $dot_a)" '[[ "$dot_a" == *"#5f7f5f]◐"* ]]'
+    check "B's window: no dot (got: $dot_b)" '[ -z "$dot_b" ]'
+    check "C's window: unread wins, gold ● (got: $dot_c)" '[[ "$dot_c" == *"#d4a060]●"* ]]'
+    check "the counters: a ◐ box of 1 beside the gold 1 and the grey 1 (got: $out)" \
+        '[[ "$out" == *"#5f7f5f,bold] ◐1 "* ]] && [[ "$out" == *"#d4a060,bold] 1 "* ]] && [[ "$out" == *"#a09880,bold] 1 "* ]]'
+    check "A still idle to the bar, no unread mark of its own" \
+        'jqe --arg a "$a" ".[\$a] == \"idle\"" "$T/home/.cache/agent-sessions/statusbar-prev.json" &&
+         ! HOME="$T/home" py "print(c.unread_panes())" | grep -q "$a"'
+    check "swarm-sessions --rows: A idle and background, B not, C unread (got: $rows)" \
+        'jq -se --arg a "$a" --arg b "$b" --arg c "$c" "map({(.pane): [.status, .background]}) | add |
+            .[\$a] == [\"idle\", true] and .[\$b] == [\"idle\", false] and .[\$c][0] == \"unread\"" <<<"$rows" >/dev/null'
+    check "swarm-sessions -v: A idle ◐ (got: $(grep "(w-a)" <<<"$table"))" 'grep "(w-a)" <<<"$table" | grep -q "idle ◐"'
+    check "the server boxes' count script: A in idle, five numbers (got: $counts)" '[ "$counts" = "0 0 1 2 0" ]'
+    tmux kill-window -t "$a" 2>/dev/null || true; tmux kill-window -t "$b" 2>/dev/null || true
+    tmux kill-window -t "$c" 2>/dev/null || true
+}
+
+scenario_the_sourced_libs_declare_no_associative_array() {
+    echo "Scenario: the libs every tool sources (agent-hooks-lib, agent-servers-lib, agent-site-lib; agent-bash4-lib, the bash 4 guard) declare no associative array: on the Mac a fresh agent's shell may find /bin/bash (3.2) first, which refuses declare -A at source time ('declare: -A: invalid option'), then reads each string key as arithmetic ('claude: unbound variable'), and swarm-sessions and tmux-remote died there"
+
+    # given: the sourced libs shipped beside the tools
+    local lib found=""
+
+    # when: a declare, local or typeset with -A among its flags, outside comments
+    for lib in agent-hooks-lib agent-servers-lib agent-site-lib agent-bash4-lib; do
+        [ -f "$BIN_DIR/$lib" ] || continue
+        found+=$(grep -n -E '^[^#]*\b(declare|local|typeset)[[:space:]]+-[a-zA-Z]*A' "$BIN_DIR/$lib" | sed "s#^#$lib:#" || true)
+    done
+
+    # then
+    check "none (found: $found)" '[ -z "$found" ]'
+}
+
+scenario_bash_tools_run_bash_from_path() {
+    echo "Scenario: every shipped bash script starts with #!/usr/bin/env bash: macOS's /bin/bash is 3.2, the tools need >= 4.2 (declare -gA, mapfile)"
+
+    # given: the manifest's files under .local/bin
+    local files fixed
+    files=$(sed -n 's#^\.local/bin/##p' "$BIN_DIR/agent-tooling.manifest" | grep -v '/$' || true)
+
+    # when: a bash shebang that isn't env's
+    fixed=$(cd "$BIN_DIR" && for f in $files; do
+        [ -f "$f" ] && head -1 "$f" | grep -q '^#!.*bash' && [ "$(head -1 "$f")" != "#!/usr/bin/env bash" ] && echo "$f"
+    done || true)
+
+    # then
+    check "files checked" '[ "$(echo "$files" | wc -w)" -gt 40 ]'
+    check "none hardcodes a bash path (found: $(echo $fixed))" '[ -z "$fixed" ]'
+}
+
+# ── The bash 4 guard (agent-bash4-lib) ──────────────────────────────────────
+
+GUARD_LINE='. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"'
+
+# bash4_lines <file> — <file>'s lines that bash 3.2 can't run, "<n>:<line>": an associative
+# array (declare, local or typeset with -A among its flags), mapfile or readarray, a case change
+# (the ,, and ^^ expansions), the clocks EPOCHREALTIME and EPOCHSECONDS, a named fd (exec
+# {name}>file: bash 4.1), printf's time format (bash 4.2); comment lines left out, and a line
+# marked "# bash4-ok: <why>" (bash 4 behind a check that 3.2 doesn't pass, a fallback beside it).
+# The clocks are bash 5.0's and under 3.2 expand empty, no error; the guard covers them anyway:
+# the bash it re-runs a tool with, Homebrew's, is 5.x
+bash4_lines() {
+    grep -nE '(^|[;&|])[[:space:]]*((declare|local|typeset)[[:space:]]+-[a-zA-Z]*A|(mapfile|readarray)[[:space:]])|\$\{[A-Za-z_][A-Za-z0-9_]*(\[[^]]*\])?(,,?|\^\^?)\}|\$\{?EPOCH(REALTIME|SECONDS)\b|(^|[^$A-Za-z0-9_])\{[A-Za-z_][A-Za-z0-9_]*\}[<>]|%\([^)]*\)T' "$1" \
+        | grep -vE '^[0-9]+:[[:space:]]*#' | grep -v '# bash4-ok' || true
+}
+
+scenario_the_bash_4_scan_knows_each_feature() {
+    echo "Scenario: bash4_lines finds each bash 4 feature on a line of its own (an associative array, mapfile, a case change, a clock, a named fd opened and closed, printf's time format) and leaves out what isn't one: a \${name} before a redirection, a comment, a line marked bash4-ok"
+
+    # given: one line each; the @ in each keeps this file's own scan off them, sed takes it out
+    fresh
+    sed 's/@//' > "$T/sample" <<'EOF'
+declare @-A seen=()
+mapfile@ -t rows < "$f"
+echo "${name,@,}"
+t=$EPOCH@REALTIME
+exec {lock}@>"$f"
+exec {lock}@>&-
+printf '%(%F)@T\n' -1
+echo "${op}<<${end}"
+# exec {lock}@>"$f"
+t=$EPOCH@SECONDS   # bash4-ok: a fallback beside it
+EOF
+
+    # when
+    local got
+    got=$(bash4_lines "$T/sample" | cut -d: -f1 | paste -sd ' ')
+
+    # then
+    check "lines 1 to 7, not 8 to 10 (got: $got)" '[ "$got" = "1 2 3 4 5 6 7" ]'
+}
+
+# sourced_libs <file> — the files beside the tools that <file> sources (. or source, outside
+# comments), one name a line
+sourced_libs() {
+    local name
+    grep -vE '^[[:space:]]*#' "$1" | grep -oE '(^|[;&|[:space:]])(\.|source)[[:space:]]+[^[:space:];&|]+' \
+        | sed -E 's#["}]+$##; s#.*/##' | LC_ALL=C sort -u | while read -r name; do
+        if [ -f "$BIN_DIR/$name" ]; then echo "$name"; fi
+    done || true
+}
+
+# reached_bash4 <file> [<file seen>...] — the bash 4 lines <file> runs: its own, then those of
+# the libs it sources, theirs too, each file once; "<file>:<n>:<line>"
+reached_bash4() {
+    local f="$1" lib
+    shift
+    bash4_lines "$BIN_DIR/$f" | sed "s#^#$f:#"
+    for lib in $(sourced_libs "$BIN_DIR/$f"); do
+        [[ " $f $* " == *" $lib "* ]] || reached_bash4 "$lib" "$f" "$@"
+    done
+}
+
+scenario_the_tools_that_need_bash_4_source_the_guard_first() {
+    echo "Scenario: every shipped bash tool or suite that runs bash >= 4 code, its own or a sourced lib's (an associative array, mapfile, a case change, a named fd, printf's time format; the bash 5 clocks, empty under 3.2), runs agent-bash4-lib's line as its first command, before its arguments are read and before anything bash 3.2 refuses: on the Mac a fresh agent's Bash, tmux run-shell and Alfred find /bin/bash (3.2) first; swarm-sessions, tmux-remote and seven more died on their first declare -A, and swarm-send (no bash 4 line of its own) on agent-hooks-lib's named fd ('{AGENT_PANE_LOCK_FD}: not found'). A lib itself is never asked: the guard sourced by a lib returns 1, it can't run the tool again"
+
+    # given: the bash files agent-sync ships and the private ones under .local/bin, but the libs
+    local files f first reached missing="" needs=0 via=0
+    files=$(cat "$BIN_DIR/agent-tooling.manifest" "$BIN_DIR/agent-tooling.private-files" \
+        | sed -n 's#^\.local/bin/\([^/]*\)$#\1#p' | LC_ALL=C sort -u)
+
+    # when: each one that reaches a bash 4 line, and its first command
+    for f in $files; do
+        case "$f" in *-lib) continue ;; esac
+        [ -f "$BIN_DIR/$f" ] && head -1 "$BIN_DIR/$f" | grep -q '^#!.*bash' || continue
+        reached=$(reached_bash4 "$f" | head -1)
+        [ -n "$reached" ] || continue
+        needs=$((needs + 1))
+        [[ "$reached" == "$f:"* ]] || via=$((via + 1))
+        first=$(sed 1d "$BIN_DIR/$f" | grep -vE '^[[:space:]]*(#|$)' | head -1 || true)
+        [ "$first" = "$GUARD_LINE" ] || missing+=" $f (${reached%%:*}:$(cut -d: -f2 <<<"$reached"))"
+    done
+
+    # then
+    check "the scan finds the tools that need bash 4 (got $needs)" '[ "$needs" -ge 30 ]'
+    check "some only through a lib (got $via)" '[ "$via" -ge 1 ]'
+    check "each runs the guard first (not:$missing)" '[ -z "$missing" ]'
+}
+
+# OLD_BASH — how the guard's scenarios run a tool under bash 3: a real one when this host has
+# one (AGENT_TEST_BASH3, or /bin/bash on the Mac), else this bash told by the guard's test seam
+# that it is 3 (by its path: the guard puts Homebrew's folder, a stand-in bash, first on PATH)
+OLD_BASH=()
+for b in ${AGENT_TEST_BASH3:-} /bin/bash; do
+    if [ -x "$b" ] && [ "$("$b" -c 'echo "${BASH_VERSINFO[0]}"' 2>/dev/null)" = 3 ]; then OLD_BASH=("$b"); break; fi
+done
+[ ${#OLD_BASH[@]} -gt 0 ] || OLD_BASH=(env AGENT_BASH4_FAKE_VERSION=3 "$(command -v bash)")
+
+# guard_tool — $T/bin/tool: a bash tool whose first command is the guard's line, then prints
+# "ran" and its arguments, one a line in brackets; the guard beside it
+guard_tool() {
+    mkdir -p "$T/bin"
+    cp "$BIN_DIR/agent-bash4-lib" "$T/bin/" 2>/dev/null || true
+    printf '#!/usr/bin/env bash\n# a tool that needs bash 4\n%s\nset -euo pipefail\necho ran\nprintf "[%%s]\\n" "$@"\n' \
+        "$GUARD_LINE" > "$T/bin/tool"
+    chmod +x "$T/bin/tool"
+}
+
+# brew_bash <path> — a stand-in for Homebrew's bash at <path>: writes to $T/brew.log its pid,
+# AGENT_BASH4_REEXEC, PATH and its arguments (one a line, in brackets), then runs them with
+# <real bash> when given one
+brew_bash() {
+    mkdir -p "${1%/*}"
+    printf '#!/bin/sh\n{ echo "pid $$ mark ${AGENT_BASH4_REEXEC:-}"; echo "path $PATH"; for a in "$@"; do echo "[$a]"; done; } >> %q\n%s\n' \
+        "$T/brew.log" "${2:+exec $2 \"\$@\"}" > "$1"
+    chmod +x "$1"
+}
+
+scenario_the_guard_costs_a_bash_4_tool_nothing() {
+    echo "Scenario: under bash >= 4 the guard lets the tool run at once, with its arguments, silently and without running another bash"
+
+    # given
+    fresh; guard_tool; brew_bash "$T/brew/bash"
+
+    # when
+    local out
+    out=$(env -u AGENT_BASH4_REEXEC AGENT_BASH4_CANDIDATES="$T/brew/bash" "$T/bin/tool" "a b" "" '*' 2> "$T/err") || true
+
+    # then
+    check "the tool ran with its 3 arguments (got: $out)" '[ "$out" = "ran
+[a b]
+[]
+[*]" ]'
+    check "nothing said (got: $(cat "$T/err"))" '[ ! -s "$T/err" ]'
+    check "no other bash run" '[ ! -e "$T/brew.log" ]'
+}
+
+scenario_under_bash_3_the_guard_reruns_the_tool_with_homebrew_s_bash() {
+    echo "Scenario: under bash 3 (${OLD_BASH[*]}) the guard runs the tool again with the first Homebrew bash that exists, the same path and arguments, its folder first on PATH (so the tools it calls find it too), marked with the tool's pid; an ancestor's mark doesn't stop it"
+
+    # given: no bash in the first candidate folder; an ancestor's mark (pid 1) in the environment
+    fresh; guard_tool; brew_bash "$T/brew/bash"
+
+    # when
+    local out
+    out=$(AGENT_BASH4_REEXEC=1 AGENT_BASH4_CANDIDATES="$T/none/bash $T/brew/bash" \
+        "${OLD_BASH[@]}" "$T/bin/tool" "a b" "" '*' 2>&1) || true
+
+    # then
+    check "the tool's own code didn't run (got: $out)" '[ -z "$out" ]'
+    check "Homebrew's bash got the tool's path and its 3 arguments (got: $(sed 1,2d "$T/brew.log" 2>/dev/null | tr '\n' ' '))" \
+        '[ "$(sed 1,2d "$T/brew.log")" = "[$T/bin/tool]
+[a b]
+[]
+[*]" ]'
+    check "its folder first on PATH" 'grep -qx "path $T/brew:.*" "$T/brew.log"'
+    check "marked with its own pid, the tool's (got: $(head -1 "$T/brew.log" 2>/dev/null))" \
+        'read -r _ pid _ mark < "$T/brew.log" && [ "$mark" = "$pid" ]'
+}
+
+scenario_without_a_bash_4_the_guard_says_how_to_get_one() {
+    echo "Scenario: under bash 3 (${OLD_BASH[*]}) with no Homebrew bash, the guard names the tool and the fix (brew install bash) and exits 1, before the tool's own code"
+
+    # given
+    fresh; guard_tool
+
+    # when
+    local out rc=0
+    out=$(env -u AGENT_BASH4_REEXEC AGENT_BASH4_CANDIDATES="$T/none/bash" "${OLD_BASH[@]}" "$T/bin/tool" x 2>&1) || rc=$?
+
+    # then
+    check "exit 1 (got $rc)" '[ "$rc" = 1 ]'
+    check "says which tool, what it needs and the fix (got: $out)" \
+        '[[ "$out" == "tool: needs bash 4"*"brew install bash"* ]]'
+    check "the tool's own code didn't run" '[[ "$out" != *ran* ]]'
+}
+
+scenario_under_bash_3_the_guard_runs_another_bash_once_at_most() {
+    echo "Scenario: under bash 3 (${OLD_BASH[*]}), when the Homebrew bash is old too, the run it starts says how to get a bash 4 and exits 1: one run more, no loop"
+
+    # given: a Homebrew bash that runs the tool under bash 3 again
+    fresh; guard_tool; brew_bash "$T/brew/bash" "${OLD_BASH[*]}"
+
+    # when
+    local out rc=0
+    out=$(env -u AGENT_BASH4_REEXEC AGENT_BASH4_CANDIDATES="$T/brew/bash" \
+        timeout --foreground -k 2 20 "${OLD_BASH[@]}" "$T/bin/tool" 2>&1) || rc=$?
+
+    # then
+    check "exit 1, no loop (got $rc; a loop: 124)" '[ "$rc" = 1 ]'
+    check "Homebrew's bash ran once (got $(grep -c "^pid" "$T/brew.log" 2>/dev/null || true))" \
+        '[ "$(grep -c "^pid" "$T/brew.log")" = 1 ]'
+    check "said once (got: $out)" '[ "$(grep -c "brew install bash" <<<"$out")" = 1 ]'
+}
+
+scenario_a_guard_sourced_by_a_lib_or_a_shell_never_reruns_anything() {
+    echo "Scenario: under bash 3 (${OLD_BASH[*]}) the guard sourced by a lib (not the file being run) or by a shell's command line says why and returns 1 to it; it never runs \$0 again"
+
+    # given: a script that sources a lib whose first command is the guard's line
+    fresh; guard_tool; brew_bash "$T/brew/bash"
+    printf '%s\necho "lib got $?"\n' "$GUARD_LINE" > "$T/bin/lib"
+    printf '#!/usr/bin/env bash\n. "${BASH_SOURCE[0]%%/*}/lib"\necho after\n' > "$T/bin/script"
+
+    # when
+    local out shell
+    out=$(env -u AGENT_BASH4_REEXEC AGENT_BASH4_CANDIDATES="$T/brew/bash" "${OLD_BASH[@]}" "$T/bin/script" 2>&1) || true
+    shell=$(env -u AGENT_BASH4_REEXEC AGENT_BASH4_CANDIDATES="$T/brew/bash" \
+        "${OLD_BASH[@]}" -c ". '$T/bin/agent-bash4-lib'; echo \"shell got \$?\"" 2>&1) || true
+
+    # then
+    check "the lib got 1 and the script went on (got: $out)" \
+        '[[ "$out" == *"brew install bash"*"lib got 1"*after ]]'
+    check "the shell got 1 (got: $shell)" '[[ "$shell" == *"brew install bash"*"shell got 1" ]]'
+    check "no other bash run" '[ ! -e "$T/brew.log" ]'
+}
+
+# tmux_log — $T/log/tmux: the private tmux, each call's arguments logged to $T/tmux.log first;
+# put $T/log first on PATH. capture_calls — how many calls read a screen.
+tmux_log() {
+    mkdir -p "$T/log"
+    : > "$T/tmux.log"
+    printf '#!/bin/bash\necho "$*" >> %q\nexec %q "$@"\n' "$T/tmux.log" "$TEST_TMUX_BIN/tmux" > "$T/log/tmux"
+    chmod +x "$T/log/tmux"
+}
+capture_calls() { grep -c 'capture-pane' "$T/tmux.log" || true; }
+
+# text_pane <text> — PANE: a new window of session lib showing <text>, then sleeping
+text_pane() {
+    tmux has-session -t lib 2>/dev/null || tmux new-session -d -s lib -x 120 -y 30
+    PANE=$(tmux new-window -d -t lib: -P -F '#{pane_id}' "printf '%s\\n' '$1'; sleep 600")
+    wait_for "tmux capture-pane -p -t $PANE | grep -q '$1'" 30 0.1 || true
+}
+
+scenario_capture_screens_reads_every_pane_in_one_tmux_call() {
+    echo "Scenario: capture_screens reads several panes' screens in one tmux call, each the same as capture_screen's; a pane gone meanwhile reads empty and the others still read (tmux stops a command sequence at its first failure)"
+
+    # given: three panes showing different text
+    fresh; tmux_log
+    local a b c
+    text_pane screen-of-a; a=$PANE
+    text_pane screen-of-b; b=$PANE
+    text_pane screen-of-c; c=$PANE
+
+    # when
+    local out
+    out=$(PATH="$T/log:$PATH" py "import json
+s = c.capture_screens(['$a', '$b', '$c'])
+print(json.dumps({p: s[p] == c.capture_screen(p) and ('screen-of-' + k) in s[p] for p, k in zip(['$a', '$b', '$c'], 'abc')}))")  || true
+
+    # then
+    check "each pane's screen, as capture_screen reads it (got: $out)" \
+        'jqe "[.[]] == [true, true, true]" <<<"$out"'
+    check "one tmux call for the three (and three more for the comparison: 4, got $(capture_calls))" \
+        '[ "$(capture_calls)" -eq 4 ]'
+
+    # when: the middle pane is gone
+    out=$(PATH="$T/log:$PATH" py "import json
+s = c.capture_screens(['$a', '%99999', '$c'])
+print(json.dumps([('screen-of-a' in s['$a']), s['%99999'], ('screen-of-c' in s['$c'])]))") || true
+
+    # then
+    check "the others read, the gone pane empty (got: $out)" 'jqe ". == [true, \"\", true]" <<<"$out"'
+    tmux kill-window -t "$a"; tmux kill-window -t "$b"; tmux kill-window -t "$c"
+}
+
+scenario_the_bar_and_swarm_sessions_read_their_agents_screens_in_one_tmux_call() {
+    echo "Scenario: three idle claude panes (classify reads an idle pane's screen, for a dialog no hook reported): the status bar and swarm-sessions --rows each read the three screens in one tmux call, not one each (45 forks a poll on a dev server: half the bar's time)"
+
+    # given
+    fresh; mkdir -p "$T/bin" "$T/home"; cp -a "$BIN_DIR"/. "$T/bin/"; tmux_log
+    tmux has-session -t lib 2>/dev/null || tmux new-session -d -s lib -x 120 -y 30
+    local tpid i panes=()
+    tpid=$(tmux display-message -p '#{pid}')
+    for i in 1 2 3; do
+        fake_agent_pane claude
+        tmux rename-window -t "$PANE" "w-claude-$i"
+        state_file "$T/home" "$tpid" "s-idle-$i" "$PANE" waiting "1 minute ago"
+        panes+=("$PANE")
+    done
+
+    # when
+    HOME="$T/home" PATH="$T/log:$PATH" TMUX_REMOTE_SERVERS="" "$T/bin/agent-status-bar" >/dev/null 2>&1 || true
+    local bar_calls; bar_calls=$(capture_calls)
+    : > "$T/tmux.log"
+    local rows; rows=$(HOME="$T/home" PATH="$T/log:$PATH" "$T/bin/swarm-sessions" --rows 2>/dev/null) || true
+
+    # then
+    check "the bar: one capture call (got $bar_calls)" '[ "$bar_calls" -eq 1 ]'
+    check "the bar still classed the three: idle (got: $(jq -c . "$T/home/.cache/agent-sessions/statusbar-prev.json" 2>/dev/null))" \
+        'jqe --arg a "${panes[0]}" --arg b "${panes[1]}" --arg c "${panes[2]}" ".[\$a] == \"idle\" and .[\$b] == \"idle\" and .[\$c] == \"idle\"" "$T/home/.cache/agent-sessions/statusbar-prev.json"'
+    check "swarm-sessions --rows: one capture call (got $(capture_calls))" '[ "$(capture_calls)" -eq 1 ]'
+    check "and the three rows (got $(grep -c . <<<"$rows"))" '[ "$(grep -c "\"engine\": \"claude\"" <<<"$rows")" -eq 3 ]'
+    for i in "${panes[@]}"; do tmux kill-window -t "$i" 2>/dev/null || true; done
+}
+
+scenario_swarm_sessions_all_asks_every_server_before_listing_its_own() {
+    echo "Scenario: swarm-sessions --all asks each server first, all at once, and lists this host's rows meanwhile (it asked them one after the other, after its own rows: ~0.95 s, 2026-12-11); the output keeps its order: this host, then the servers in the registry's order"
+
+    # given: here, a claude pane; far answers in 1.5 s, near in 1 s; tmux's list-panes logged
+    fresh; mkdir -p "$T/bin" "$T/home" "$T/fake"; cp -a "$BIN_DIR"/. "$T/bin/"
+    fake_agent_pane claude
+    tmux rename-window -t "$PANE" w-here
+    cat > "$T/fake/tmux-remote" <<EOF2
+#!/bin/bash
+echo "start \$2 \$(date +%s%N)" >> "$T/fake/log"
+case "\$*" in
+    "exec far swarm-sessions --rows") sleep 1.5; echo '{"pane": "%7", "window_index": "3", "window_name": "w-far", "engine": "claude", "session_id": "", "status": "idle"}' ;;
+    "exec near swarm-sessions --rows") sleep 1; echo '{"pane": "%8", "window_index": "4", "window_name": "w-near", "engine": "claude", "session_id": "", "status": "idle"}' ;;
+esac
+EOF2
+    printf '#!/bin/bash\n[ "$1" = list-panes ] && echo "list-panes $(date +%%s%%N)" >> %q\nexec %q "$@"\n' "$T/fake/log" "$TEST_TMUX_BIN/tmux" > "$T/fake/tmux"
+    chmod +x "$T/fake/tmux-remote" "$T/fake/tmux"
+
+    # when
+    local out start end
+    start=$(date +%s%N)
+    out=$(HOME="$T/home" PATH="$T/fake:$PATH" TMUX_REMOTE_SERVERS="far:far.invalid near:near.invalid" \
+        "$T/bin/swarm-sessions" --all 2>&1) || true
+    end=$(date +%s%N)
+
+    # then
+    local first_list
+    first_list=$(awk '$1 == "list-panes" { print $2; exit }' "$T/fake/log")
+    check "both servers asked before this host's panes were listed (got: $(tr '\n' ' ' < "$T/fake/log"))" \
+        '[ -n "$first_list" ] && [ "$(awk -v l="$first_list" "\$1 == \"start\" && \$3 < l" "$T/fake/log" | wc -l)" -eq 2 ]'
+    check "this host's row, then far's, then near's (got: $(echo "$out" | grep -o "w-[a-z]*" | tr "\n" " "))" \
+        '[ "$(echo "$out" | grep -o "(w-[a-z]*)" | tr "\n" " ")" = "(w-here) (w-far) (w-near) " ]'
+    check "two servers of 1.5 s and 1 s in under 2.4 s, not one after the other (got $(( (end - start) / 1000000 )) ms)" \
+        '[ $(( (end - start) / 1000000 )) -lt 2400 ]'
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_swarm_sessions_all_leaves_nothing_behind_when_cut_short() {
+    echo "Scenario: swarm-sessions --all ends early while a server is still being asked (its local listing fails: a Ctrl-C, its reader gone): the call to that server ends with it, nothing printed after it exits"
+
+    # given: a server that answers in 3 s; python3 failing when run on a script from stdin (the
+    # local listing), the real one otherwise (agent_servers)
+    fresh; mkdir -p "$T/home" "$T/fake"
+    cat > "$T/fake/tmux-remote" <<EOF2
+#!/bin/bash
+exec -a slow-server-$$ sleep 3
+EOF2
+    printf '#!/bin/bash\n[ $# -eq 0 ] && exit 1\nexec %q "$@"\n' "$(command -v python3)" > "$T/fake/python3"
+    chmod +x "$T/fake/tmux-remote" "$T/fake/python3"
+
+    # when
+    HOME="$T/home" PATH="$T/fake:$PATH" TMUX_REMOTE_SERVERS="far:far.invalid" \
+        "$BIN_DIR/swarm-sessions" --all > /dev/null 2> "$T/err" || true
+    sleep 1
+
+    # then
+    check "the server call ended with it" '! pgrep -f "slow-server-$$" >/dev/null'
+    sleep 3
+    check "nothing about its temp folder said after it ended (got: $(grep "No such file" "$T/err"))" \
+        '! grep -q "No such file" "$T/err"'
+}
+
+scenario_capture_screens_reads_more_panes_than_one_tmux_command_line_holds() {
+    echo "Scenario: capture_screens over 120 panes (tmux 3.7b refuses a command line past ~8.5 KB, ~111 panes): every pane's own screen, in a few calls"
+
+    # given: 120 panes, each showing its number
+    fresh; tmux_log
+    tmux has-session -t lib 2>/dev/null || tmux new-session -d -s lib -x 120 -y 30
+    local i panes=()
+    for i in $(seq 120); do
+        panes+=("$(tmux new-window -d -t lib: -P -F '#{pane_id}' "printf 'screen-$i\\n'; sleep 600")")
+    done
+    wait_for "tmux capture-pane -p -t ${panes[119]} | grep -q screen-120" 50 0.1 || true
+
+    # when
+    local out
+    out=$(PANES="${panes[*]}" PATH="$T/log:$PATH" py "import os
+panes = os.environ['PANES'].split()
+s = c.capture_screens(panes)
+print(sum(1 for i, p in enumerate(panes) if f'screen-{i + 1}' in s[p].split()))") || true
+
+    # then
+    check "all 120 read their own screen (got $out)" '[ "$out" = 120 ]'
+    check "in at most 3 tmux calls (got $(capture_calls))" '[ "$(capture_calls)" -le 3 ]'
+    for i in "${panes[@]}"; do tmux kill-window -t "$i" 2>/dev/null || true; done
+}
+
+run_suite "agent-lib tests" "$@"

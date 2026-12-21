@@ -1,0 +1,8 @@
+#compdef swarm-wait-boot
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--id[the swarm]:swarm id:_agent_swarm_ids' \
+    '--name[the worker]:name:_agent_swarm_names' \
+    '--timeout[max wait, 0 = check once]:seconds:' \
+    '--started[wait for the turn to begin instead]'

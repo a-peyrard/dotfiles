@@ -1,0 +1,430 @@
+#!/usr/bin/env bash
+# agent-switch-test — scenario tests for agent-switch (prefix j: the session switcher)
+# Covers: agent-switch agent-status-bar
+#
+# Usage: agent-switch-test              Run all scenarios
+#        agent-switch-test <name>       Run a specific scenario
+#        agent-switch-test --list       List available scenarios
+#
+# Each scenario is a function named scenario_<name>. `tmux`, `fzf`, `agent-jump` and
+# `agent-jump-click` are PATH shims (panes from a file, picks from $FZF_PICK, calls logged), and
+# HOME is a temp dir holding the status bar's caches and the registry's last good copy, so your
+# tmux is never touched and nothing jumps.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+AS="$BIN_DIR/agent-switch"
+SB="$BIN_DIR/agent-status-bar"
+
+# Sandbox: $T/bin (the shims), $T/panes (list-panes output: pane, workspace, window index,
+# window name, pane title, @todo, @snooze_until), $T/log (other tmux calls), $T/jumps (agent-jump and
+# agent-jump-click calls), $T/fzf-in (what fzf was fed), $T/cards, $C (HOME's cache).
+T="" C=""
+new_sandbox() {
+    T="$(mktemp -d)"
+    C="$T/home/.cache/agent-sessions"
+    mkdir -p "$T/bin" "$C" "$T/cards"
+    : > "$T/log"; : > "$T/panes"; : > "$T/jumps"
+    echo '{}' > "$C/statusbar-dots.json"
+    touch "$C/statusbar-prev.json"   # the bar's last tick: this host's rows are fresh
+    registry dev_a
+    cat > "$T/bin/tmux" <<'EOF'
+#!/bin/bash
+T="$(cd "$(dirname "$0")/.." && pwd)"
+case "$1" in
+    list-panes) cat "$T/panes" ;;
+    *) echo "$*" >> "$T/log" ;;
+esac
+EOF
+    # fzf: what it was fed and how, then the line whose shown part has $FZF_PICK (Enter), or
+    # none (Esc: exit 130)
+    cat > "$T/bin/fzf" <<'EOF'
+#!/bin/bash
+T="$(cd "$(dirname "$0")/.." && pwd)"
+printf '%s\n' "$@" > "$T/fzf-args"
+cat > "$T/fzf-in"
+echo "${ESCDELAY:-}" > "$T/fzf-escdelay"
+[ -n "${FZF_PICK:-}" ] || exit 130
+awk -F '\t' -v pick="$FZF_PICK" 'index($4, pick) { print; found = 1; exit } END { exit !found }' "$T/fzf-in"
+EOF
+    local jumper
+    for jumper in agent-jump agent-jump-click; do
+        cat > "$T/bin/$jumper" <<'EOF'
+#!/bin/bash
+T="$(cd "$(dirname "$0")/.." && pwd)"
+echo "$(basename "$0") $*" >> "$T/jumps"
+[ -z "${JUMP_FAILS:-}" ] || { echo "agent-jump: $JUMP_FAILS" >&2; exit 3; }
+EOF
+    done
+    chmod +x "$T/bin/"*
+}
+
+cleanup_sandbox() { [ -n "$T" ] && rm -rf "$T"; T=""; }
+suite_teardown() { cleanup_sandbox; }
+
+# registry <this host's alias> — the registry's last good copy (what agent_sessions_common
+# writes from servers.toml): dev_a and dev_b devservers, mac the laptop; this host's entry has
+# this host's name
+registry() {
+    python3 - "$C/servers-toml-good.json" "$1" "$(hostname)" <<'EOF'
+import json, sys
+path, me, host = sys.argv[1:]
+servers = {"dev_a": {"host": "dev-a.example"}, "dev_b": {"host": "dev-b.example"},
+           "mac": {"host": "mac.example", "laptop": True}}
+servers[me]["host"] = host
+json.dump({"saved": 1, "config": {"default": "dev_a", "servers": servers}}, open(path, "w"))
+EOF
+}
+
+# add_pane <pane> <workspace:window> <name> <status> <seconds ago> [title] [Now line]
+# — an agent pane of this host: in list-panes, in the bar's dots (its status since then), and
+# with a card (@todo) saying that Now line when one is given
+add_pane() {
+    local pane="$1" where="$2" name="$3" status="$4" ago="$5" title="${6:-}" now="${7:-}" card=""
+    if [ -n "$now" ]; then
+        card="$T/cards/TODO-${pane#%}.md"
+        printf '# %s — %s\n\nWhat it does.\nUpdated 14:19 PT 12-12 by %s\n\n**Now:** %s\n**Next:** more\n' \
+            "$name" "$where" "$name" "$now" > "$card"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t\n' "$pane" "${where%%:*}" "${where#*:}" "$name" "$title" "$card" >> "$T/panes"
+    python3 - "$C/statusbar-dots.json" "$pane" "$status" "$ago" <<'EOF'
+import json, sys, time
+path, pane, status, ago = sys.argv[1:]
+dots = json.load(open(path))
+dots[pane] = {"dot": status, "since": time.time() - float(ago)}
+json.dump(dots, open(path, "w"))
+EOF
+}
+
+# host_rows <file> <seconds ago> <row JSON>… — another host's rows as the bar caches them
+# ({"ts", "rows"}), written that many seconds ago
+host_rows() {
+    local file="$1" ago="$2"; shift 2
+    python3 - "$C/$file" "$ago" "$@" <<'EOF'
+import json, sys, time
+path, ago, *rows = sys.argv[1:]
+json.dump({"ts": time.time() - float(ago), "rows": [json.loads(r) for r in rows]}, open(path, "w"))
+EOF
+}
+
+# a_row <pane> <workspace> <window> <name> <status> <seconds ago> [Now line] — one row, as
+# switch_rows gives it
+a_row() {
+    python3 -c 'import json, sys, time
+pane, ws, win, name, status, ago, now = sys.argv[1:]
+print(json.dumps({"pane": pane, "session": ws, "window_index": win, "window_name": name, "title": "",
+                  "engine": "claude", "session_id": "sid-" + pane[1:], "status": status,
+                  "since": time.time() - float(ago), "now": now}))' "$1" "$2" "$3" "$4" "$5" "$6" "${7:-}"
+}
+
+# snooze_pane <pane> — this host's pane parked for an hour (agent-notify snooze: its @snooze_until)
+snooze_pane() {
+    local until=$(( $(date +%s) + 3600 ))
+    awk -F '\t' -v OFS='\t' -v p="$1" -v u="$until" '$1 == p { $7 = u } { print }' "$T/panes" > "$T/panes.new"
+    mv "$T/panes.new" "$T/panes"
+}
+
+as_run() { PATH="$T/bin:$PATH" HOME="$T/home" "$AS" "$@"; }
+# listed — agent-switch --list, colours out
+listed() { { as_run --list || true; } | sed 's/\x1b\[[0-9;]*m//g'; }
+# order — the targets, in the list's order, space-separated
+order() { listed | cut -f2 | tr '\n' ' ' | sed 's/ $//'; }
+shown() { listed | grep -F "$1" | cut -f4- || true; }
+row_of() { listed | awk -F '\t' -v t="$1" '$2 == t' | cut -f4-; }
+
+# ============================================================================
+# Scenarios: the list
+# ============================================================================
+
+scenario_it_ranks_what_needs_you_first() {
+    echo "Scenario: the sessions waiting on you first, the longest waiting first; then unread, working and idle ones, each newest first"
+
+    # given: this host's agent panes, in every state, at various ages
+    new_sandbox
+    add_pane %1 main:1 old-idle idle 100
+    add_pane %2 main:2 old-unread unread 600
+    add_pane %3 main:3 long-wait needs_input 300
+    add_pane %4 main:4 busy working 30
+    add_pane %5 main:5 new-wait needs_input 60
+    add_pane %6 main:6 new-unread unread 60
+    add_pane %7 main:7 new-idle idle 10
+
+    # when
+    local got; got=$(order)
+
+    # then
+    check "needs input (oldest first), unread, working, idle (newest first) (got: $got)" \
+        '[ "$got" = "%3 %5 %6 %2 %4 %7 %1" ]'
+    cleanup_sandbox
+}
+
+scenario_a_snoozed_session_ranks_last_with_its_mark() {
+    echo "Scenario: a snoozed session (agent-notify snooze), here or on another host, comes after every other, idle ones too, with 💤 for its dot: the bar leaves it out of its boxes and prefix N skips it (the merge of try/prefix-n's snooze into try/switcher)"
+
+    # given: here, a session waiting on you but snoozed, and an idle one; on dev_b, a session
+    # waiting on you but snoozed, and an unread one
+    new_sandbox
+    add_pane %1 main:1 parked-here needs_input 300
+    snooze_pane %1
+    add_pane %2 main:2 idle-here idle 100
+    host_rows remote-rows-dev_b.json 3 \
+        "$(a_row %7 anr 1 parked-there needs_input 120 | jq -c '. + {snoozed: true}')" \
+        "$(a_row %8 anr 2 unread-there unread 60)"
+
+    # when
+    local got here there; got=$(order); here=$(shown parked-here); there=$(shown parked-there)
+
+    # then
+    check "unread, idle, then the snoozed ones, the longest waiting first (got: $got)" '[ "$got" = "dev_b:%8 %2 %1 dev_b:%7" ]'
+    check "the snoozed one here: 💤 for its dot (got: $here)" '[[ "$here" == "💤"* ]]'
+    check "the snoozed one on dev_b: 💤 too (got: $there)" '[[ "$there" == "💤"* ]]'
+    check "the others keep their dot" '[[ "$(shown idle-here)" == "●"* ]]'
+    cleanup_sandbox
+}
+
+scenario_a_row_shows_its_status_age_host_window_name_and_card() {
+    echo "Scenario: a row shows its status and since when, its host, its window (workspace:index), its name and its card's Now line"
+
+    # given: an unread session 4 minutes old with a card, one without a card
+    new_sandbox
+    add_pane %3 main:3 tooling unread 245 "" "done: D24 merged"
+    add_pane %8 oncall:2 triage working 30
+
+    # when
+    local row bare
+    row=$(shown tooling); bare=$(shown triage)
+
+    # then
+    check "its status and age (got: $row)" '[[ "$row" == *"unread 4m"* ]]'
+    check "its host, window and name, in that order (got: $row)" '[[ "$row" =~ dev_a\ +main:3\ +tooling ]]'
+    check "its card's Now line (got: $row)" '[[ "$row" == *"Now: done: D24 merged"* ]]'
+    check "a session with no card: no Now (got: $bare)" '[[ -n "$bare" && "$bare" != *"Now:"* ]]'
+    check "its window in its workspace (got: $bare)" '[[ "$bare" == *"oncall:2"* ]]'
+    cleanup_sandbox
+}
+
+scenario_it_lists_agent_panes_only() {
+    echo "Scenario: only the panes the bar counts as agents are listed (a shell isn't, nor a pane gone since the bar's last tick)"
+
+    # given: an agent pane; a shell (in list-panes, not in the dots); a pane in the dots, gone
+    new_sandbox
+    add_pane %1 main:1 agent idle 10
+    printf '%%2\tmain\t2\tshell\t\t\n' >> "$T/panes"
+    add_pane %3 main:3 gone idle 10
+    sed -i '/^%3\t/d' "$T/panes"
+
+    # when
+    local got; got=$(order)
+
+    # then
+    check "the agent pane alone (got: $got)" '[ "$got" = "%1" ]'
+    cleanup_sandbox
+}
+
+scenario_two_sessions_in_one_window_are_told_apart_by_their_titles() {
+    echo "Scenario: two sessions sharing a window show their pane titles after its name (the tower's way), without the agent's decoration"
+
+    # given: a lead and its helper in one window, each with its pane title
+    new_sandbox
+    add_pane %1 main:7 sensor idle 10 "✳ sensor"
+    add_pane %2 main:7 sensor idle 20 "⠂ sensor-fix10"
+    add_pane %3 main:8 alone idle 30 "✳ some title"
+
+    # when
+    local lead helper alone
+    lead=$(row_of %1); helper=$(row_of %2); alone=$(row_of %3)
+
+    # then
+    check "the lead: its title (got: $lead)" '[[ "$lead" == *"sensor (sensor)"* ]]'
+    check "the helper: its title (got: $helper)" '[[ "$helper" == *"sensor (sensor-fix10)"* ]]'
+    check "a session alone in its window: its name only (got: $alone)" '[[ "$alone" == *alone* && "$alone" != *"some title"* ]]'
+    cleanup_sandbox
+}
+
+scenario_it_lists_the_other_hosts_from_the_bar_s_caches() {
+    echo "Scenario: the other devservers' rows (remote-rows-<alias>.json, the bar's count call) and the laptop's (laptop-<alias>.json), ranked with this host's; a host not in the registry is not listed"
+
+    # given: one session here, one on dev_b waiting on you, one on the laptop unread; rows left
+    # by a host no longer in the registry
+    new_sandbox
+    add_pane %1 main:1 here working 10
+    host_rows remote-rows-dev_b.json 3 "$(a_row %7 anr 1 nic-lead needs_input 120 "waiting on your OK")"
+    host_rows laptop-mac.json 5 "$(a_row %9 main 8 mac-side unread 60)"
+    host_rows remote-rows-old_box.json 3 "$(a_row %4 main 2 forgotten needs_input 60)"
+
+    # when
+    local got row; got=$(order); row=$(shown nic-lead)
+
+    # then
+    check "dev_b's first, the laptop's, then this host's (got: $got)" '[ "$got" = "dev_b:%7 mac:%9 %1" ]'
+    check "its host and window (got: $row)" '[[ "$row" =~ dev_b\ +anr:1\ +nic-lead ]]'
+    check "its card's Now line, read there (got: $row)" '[[ "$row" == *"Now: waiting on your OK"* ]]'
+    check "the host no longer in the registry: not listed" '! listed | grep -q forgotten'
+    cleanup_sandbox
+}
+
+scenario_an_old_source_shows_its_age() {
+    echo "Scenario: rows from a source past 30 s (a host that stopped answering, a laptop asleep, a bar that stopped) show how old they are beside their host"
+
+    # given: dev_b's rows 5 minutes old, the laptop's 10 s old; this host's bar last ticked 2 min ago
+    new_sandbox
+    add_pane %1 main:1 here idle 10
+    touch -d '2 minutes ago' "$C/statusbar-prev.json"
+    host_rows remote-rows-dev_b.json 300 "$(a_row %7 main 1 far idle 400)"
+    host_rows laptop-mac.json 10 "$(a_row %9 main 8 near idle 60)"
+
+    # when
+    local far near here
+    far=$(shown far); near=$(shown near); here=$(shown here)
+
+    # then
+    check "dev_b: its age (got: $far)" '[[ "$far" == *"dev_b ~5m"* ]]'
+    check "the laptop, fresh: no age (got: $near)" '[[ "$near" == *"mac "* && "$near" != *"mac ~"* ]]'
+    check "this host, its bar stopped: its age (got: $here)" '[[ "$here" == *"dev_a ~2m"* ]]'
+    cleanup_sandbox
+}
+
+scenario_a_card_that_doesn_t_answer_doesn_t_hold_the_list() {
+    echo "Scenario: a card whose read hangs (a stuck ~/gdrive mount) doesn't hold the list: its row comes without its Now line"
+
+    # given: a session whose card is a FIFO nobody writes (its open blocks), and one with a card
+    new_sandbox
+    add_pane %1 main:1 stuck idle 10
+    mkfifo "$T/cards/stuck.md"
+    sed -i "s|^%1\t\(.*\)\t$|%1\t\1\t$T/cards/stuck.md|" "$T/panes"
+    add_pane %2 main:2 fine idle 20 "" "all good"
+
+    # when
+    local start=$EPOCHREALTIME out ms
+    out=$(timeout 5 env PATH="$T/bin:$PATH" HOME="$T/home" "$AS" --list | sed 's/\x1b\[[0-9;]*m//g') || true
+    ms=$(awk -v s="$start" -v e="$EPOCHREALTIME" 'BEGIN { printf "%d", (e - s) * 1000 }')
+
+    # then
+    check "both rows listed (got: $(cut -f2 <<< "$out" | tr '\n' ' '))" '[ "$(cut -f2 <<< "$out" | tr "\n" " ")" = "%1 %2 " ]'
+    check "in under a second (took $ms ms)" '[ "$ms" -lt 1000 ]'
+    check "the other card read (got: $(grep fine <<< "$out"))" 'grep fine <<< "$out" | grep -q "Now: all good"'
+    cleanup_sandbox
+}
+
+# ============================================================================
+# Scenarios: the popup (fzf) and Enter
+# ============================================================================
+
+scenario_it_shows_the_list_in_fzf_ranked_and_filterable() {
+    echo "Scenario: fzf gets the ranked rows, shows their visible part only, sorts by match once you type (their order among equal matches), Esc closes at once"
+
+    # given
+    new_sandbox
+    add_pane %1 main:1 one idle 10
+    add_pane %2 main:2 two needs_input 10
+
+    # when: Esc
+    local rc=0; as_run || rc=$?
+
+    # then
+    check "fed the ranked rows (got: $(cut -f2 "$T/fzf-in" | tr '\n' ' '))" '[ "$(cut -f2 "$T/fzf-in" | tr "\n" " ")" = "%2 %1 " ]'
+    check "shows from the 4th tab-separated field (got: $(tr '\n' ' ' < "$T/fzf-args"))" \
+        'grep -qx -- "--with-nth=4.." "$T/fzf-args" && grep -qx -- "--delimiter=	" "$T/fzf-args"'
+    check "ranked by match once you type, their order among equal matches (--scheme=history, not --no-sort: it kept a weak match on top) (got: $(tr '\n' ' ' < "$T/fzf-args"))" \
+        'grep -qx -- "--scheme=history" "$T/fzf-args" && ! grep -qx -- "--no-sort" "$T/fzf-args"'
+    check "rows stay whole while filtering (--no-hscroll: a match far right scrolled the status out)" 'grep -qx -- "--no-hscroll" "$T/fzf-args"'
+    check "Esc closes at once: fzf waits 10 ms for the rest of an escape sequence, not 100 (got: $(cat "$T/fzf-escdelay"))" \
+        '[ "$(cat "$T/fzf-escdelay")" = 10 ]'
+    check "Esc: exit 0, no jump (rc $rc)" '[ "$rc" -eq 0 ] && [ ! -s "$T/jumps" ]'
+    cleanup_sandbox
+}
+
+scenario_enter_jumps_there_and_marks_it_read() {
+    echo "Scenario: Enter runs agent-jump --read, as the tower's Enter: a pane of this host bare, another host's as <alias>:<pane> with its session"
+
+    # given: a session here, one on dev_b
+    new_sandbox
+    add_pane %3 main:3 local-one unread 10
+    host_rows remote-rows-dev_b.json 3 "$(a_row %7 anr 1 far-one needs_input 60)"
+
+    # when: Enter on dev_b's, then on this host's
+    FZF_PICK=far-one as_run || true
+    FZF_PICK=local-one as_run || true
+
+    # then
+    check "dev_b's: --read --session, alias:pane (got: $(head -1 "$T/jumps"))" \
+        '[ "$(sed -n 1p "$T/jumps")" = "agent-jump --read --session sid-7 dev_b:%7" ]'
+    check "this host's: --read, the pane bare (got: $(sed -n 2p "$T/jumps"))" \
+        '[ "$(sed -n 2p "$T/jumps")" = "agent-jump --read %3" ]'
+    cleanup_sandbox
+}
+
+scenario_on_the_laptop_enter_runs_agent_jump_click() {
+    echo "Scenario: on the laptop, Enter runs agent-jump-click <alias>:<pane> [<session>], as a ping's click (devbridge from there targets a devserver: no agent-jump)"
+
+    # given: this host is the laptop; a session of its own, one on dev_b
+    new_sandbox
+    registry mac
+    add_pane %2 main:2 mine idle 10
+    host_rows remote-rows-dev_b.json 3 "$(a_row %7 anr 1 there needs_input 60)"
+
+    # when
+    FZF_PICK=there as_run || true
+    FZF_PICK=mine as_run || true
+
+    # then
+    check "dev_b's: alias:pane and its session (got: $(sed -n 1p "$T/jumps"))" \
+        '[ "$(sed -n 1p "$T/jumps")" = "agent-jump-click dev_b:%7 sid-7" ]'
+    check "its own: mac:pane (got: $(sed -n 2p "$T/jumps"))" '[ "$(sed -n 2p "$T/jumps")" = "agent-jump-click mac:%2" ]'
+    check "no agent-jump" '! grep -q "^agent-jump " "$T/jumps"'
+    cleanup_sandbox
+}
+
+scenario_a_failed_jump_says_why() {
+    echo "Scenario: a jump that fails says why in tmux's message line (the popup is gone by then)"
+
+    # given
+    new_sandbox
+    add_pane %3 main:3 here idle 10
+
+    # when
+    local rc=0
+    FZF_PICK=here JUMP_FAILS="no tab shows that workspace: devs dev_a" as_run || rc=$?
+
+    # then
+    check "tmux says agent-jump's line (got: $(cat "$T/log"))" \
+        'grep -qF "display-message agent-switch: no tab shows that workspace: devs dev_a" "$T/log"'
+    check "agent-switch exits with agent-jump's code (rc $rc)" '[ "$rc" -eq 3 ]'
+    cleanup_sandbox
+}
+
+# ============================================================================
+# Scenarios: what the status bar sends for it
+# ============================================================================
+
+scenario_the_laptop_s_payload_carries_since_and_the_card() {
+    echo "Scenario: the laptop's count call leaves its rows on each server with since (its dots) and its card's Now line, for the switcher there"
+
+    # given: the laptop's agent pane, unread 2 minutes, with a card
+    new_sandbox
+    add_pane %4 main:4 mac-side unread 120 "" "checking the jump handler"
+
+    # when: its payload, its rows as status_rows gives them (pane, card path)
+    local out
+    out=$(HOME="$T/home" python3 - "$SB" "$(awk -F '\t' '$1 == "%4" { print $6 }' "$T/panes")" <<'EOF'
+import importlib.machinery, json, sys
+m = importlib.machinery.SourceFileLoader("sb", sys.argv[1]).load_module()
+m.status_rows = lambda: [{"pane": "%4", "window_index": "4", "window_name": "mac-side", "session": "main",
+                          "where": "4", "engine": "claude", "session_id": "s4", "status": "unread",
+                          "quiet": False, "title": "", "todo": sys.argv[2]}]
+row = json.loads(m.laptop_payload())["rows"][0]
+print(json.dumps(row))
+EOF
+)
+
+    # then
+    check "since, from its dots (got: $out)" 'jqe ".since > (now - 130) and .since < (now - 110)" <<< "$out"'
+    check "its card's Now line (got: $out)" 'jqe ".now == \"checking the jump handler\"" <<< "$out"'
+    check "not the card's path (it means nothing on a devserver)" 'jqe "has(\"todo\") | not" <<< "$out"'
+    cleanup_sandbox
+}
+
+run_suite "agent-switch tests" "$@"

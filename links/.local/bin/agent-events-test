@@ -1,0 +1,415 @@
+#!/usr/bin/env bash
+# agent-events-test — the transition log: its writers' helpers and its reader (F12)
+# Covers: agent-events agent-status-bar
+#
+# Usage: agent-events-test              Run all scenarios
+#        agent-events-test <name>       Run a specific scenario
+#        agent-events-test --list       List available scenarios
+#
+# ~/.cache/agent-sessions/events.jsonl gets one JSON line per change: agent-state's
+# (hook status), the status bar's (dots), agent-notify's (sends). Bash writes through
+# agent-hooks-lib's event_log, Python through agent_sessions_common.append_event: one
+# line shape, one write per line, rotation by size under events.lock. agent-events
+# reads it. Sandbox HOME, private tmux server.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-events-test
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+    mkdir -p "$T/home/.cache/agent-sessions"
+}
+LOG_REL=".cache/agent-sessions/events.jsonl"
+L() { echo "$T/home/$LOG_REL"; }
+lines() { grep -c . "$(L)" 2>/dev/null || true; }
+
+# bash_log <key> <value>... — agent-hooks-lib's event_log, in the sandbox
+bash_log() { HOME="$T/home" bash -c '. "$0/agent-hooks-lib"; event_log "$@"' "$BIN_DIR" "$@"; }
+# py_log <json fields> — agent_sessions_common.append_event(**fields), in the sandbox
+py_log() {
+    HOME="$T/home" PYTHONPATH="$BIN_DIR" python3 -c \
+        'import json, sys; import agent_sessions_common as c; c.append_event(**json.loads(sys.argv[1]))' "$1"
+}
+bash_rotate() { HOME="$T/home" bash -c '. "$0/agent-hooks-lib"; event_log_rotate' "$BIN_DIR"; }
+
+# ── the helpers ─────────────────────────────────────────────────────────────
+
+scenario_bash_writes_one_json_line() {
+    echo "Scenario: event_log writes one JSON line: time, short host, then the fields in order; null is null"
+
+    # given
+    fresh
+
+    # when
+    bash_log src hook pane %3 from null to working tool Bash
+
+    # then
+    check "one line" '[ "$(lines)" -eq 1 ]'
+    check "valid JSON" 'jqe . "$(L)"'
+    check "t: seconds with microseconds" 'jqe ".t | type == \"number\" and . > 1.7e9 and . != floor" "$(L)"'
+    check "host: the short hostname" '[ "$(jq -r .host "$(L)")" = "$(hostname -s)" ]'
+    check "fields in order after t and host" '[ "$(jq -c "keys_unsorted" "$(L)")" = "[\"t\",\"host\",\"src\",\"pane\",\"from\",\"to\",\"tool\"]" ]'
+    check "null is JSON null" 'jqe ".from == null and .to == \"working\" and .tool == \"Bash\"" "$(L)"'
+}
+
+scenario_bash_escapes_values() {
+    echo "Scenario: event_log keeps any value valid JSON (quotes, backslashes, tabs, newlines, control chars)"
+
+    # given
+    fresh
+    local v=$'say "hi"\\ now\tthen\nnext\x01end'
+
+    # when
+    bash_log why "$v"
+
+    # then
+    check "still one valid line" '[ "$(lines)" -eq 1 ] && jqe . "$(L)"'
+    check "the text comes back (control chars dropped)" '[ "$(jq -r .why "$(L)")" = "$(printf "say \"hi\"\\\\ now\tthen\nnextend")" ]'
+}
+
+scenario_the_twins_write_the_same_shape() {
+    echo "Scenario: append_event (Python) writes what event_log (bash) writes"
+
+    # given
+    fresh
+
+    # when
+    bash_log src dot pane %3 to unread
+    py_log '{"src": "dot", "pane": "%3", "to": "unread"}'
+
+    # then
+    check "two lines" '[ "$(lines)" -eq 2 ]'
+    check "same keys, same order" '[ "$(jq -c keys_unsorted "$(L)" | sort -u | wc -l)" -eq 1 ]'
+    check "same values but t" '[ "$(jq -c "del(.t)" "$(L)" | sort -u | wc -l)" -eq 1 ]'
+    check "same compact form" '[ "$(sed -E "s/^\{\"t\":[0-9.]+,//" "$(L)" | sort -u | wc -l)" -eq 1 ]'
+}
+
+scenario_concurrent_writers_never_interleave() {
+    echo "Scenario: 20 bash and 20 Python writers append at once: 40 whole lines"
+
+    # given
+    fresh
+
+    # when
+    local i
+    for i in $(seq 20); do
+        bash_log src hook n "b$i" &
+        py_log "{\"src\": \"dot\", \"n\": \"p$i\"}" &
+    done
+    wait
+
+    # then
+    check "40 lines" '[ "$(lines)" -eq 40 ]'
+    check "every one valid JSON" '[ "$(jq -c . "$(L)" 2>/dev/null | wc -l)" -eq 40 ]'
+    check "40 distinct writers" '[ "$(jq -r .n "$(L)" | sort -u | wc -l)" -eq 40 ]'
+}
+
+scenario_rotation_keeps_one_old_generation() {
+    echo "Scenario: past AGENT_EVENTS_MAX_BYTES the log moves to .1 (one generation kept); below it, nothing moves"
+
+    # given: a 5-line log, a 300-byte limit
+    fresh
+    local i
+    for i in 1 2 3 4 5; do bash_log n "$i" pad "$(printf '%040d' 0)"; done
+    export AGENT_EVENTS_MAX_BYTES=300
+
+    # when/then
+    bash_rotate
+    check "moved to .1" '[ ! -e "$(L)" ] && [ "$(grep -c . "$(L).1")" -eq 5 ]'
+    bash_log n 6
+    bash_rotate
+    check "a small log stays" '[ "$(lines)" -eq 1 ] && [ "$(grep -c . "$(L).1")" -eq 5 ]'
+    for i in 7 8 9 10 11; do bash_log n "$i" pad "$(printf '%040d' 0)"; done
+    bash_rotate
+    check "the next rotation replaces .1" '[ ! -e "$(L)" ] && [ "$(jq -r .n "$(L).1" | head -1)" = 6 ]'
+    unset AGENT_EVENTS_MAX_BYTES
+}
+
+scenario_python_rotates_as_it_appends() {
+    echo "Scenario: append_event rotates a log past the limit before appending"
+
+    # given
+    fresh
+    local i
+    for i in 1 2 3 4 5; do bash_log n "$i" pad "$(printf '%040d' 0)"; done
+
+    # when
+    AGENT_EVENTS_MAX_BYTES=300 py_log '{"n": "6"}'
+
+    # then
+    check "old lines in .1" '[ "$(grep -c . "$(L).1")" -eq 5 ]'
+    check "the new line alone in the log" '[ "$(lines)" -eq 1 ] && [ "$(jq -r .n "$(L)")" = 6 ]'
+}
+
+scenario_rotation_waits_for_no_one() {
+    echo "Scenario: with events.lock held (another rotation), neither twin waits or rotates"
+
+    # given: a log past the limit, the lock held
+    fresh
+    local i
+    for i in 1 2 3 4 5; do bash_log n "$i" pad "$(printf '%040d' 0)"; done
+    ( flock 9; touch "$T/held"; sleep 3 ) 9>>"$T/home/.cache/agent-sessions/events.lock" &
+    local holder=$!
+    wait_for '[ -e "$T/held" ]' 20 0.1
+
+    # when
+    local t0 t1
+    t0=${EPOCHREALTIME/[.,]/}
+    AGENT_EVENTS_MAX_BYTES=300 bash_rotate
+    t1=${EPOCHREALTIME/[.,]/}
+
+    # then
+    check "returned in under 1 s" '[ $((t1 - t0)) -lt 1000000 ]'
+    check "moved nothing" '[ "$(lines)" -eq 5 ] && [ ! -e "$(L).1" ]'
+
+    # when: Python appends meanwhile
+    t0=${EPOCHREALTIME/[.,]/}
+    AGENT_EVENTS_MAX_BYTES=300 py_log '{"n": "6"}'
+    t1=${EPOCHREALTIME/[.,]/}
+
+    # then
+    check "append_event didn't wait either" '[ $((t1 - t0)) -lt 1000000 ]'
+    check "it appended without rotating" '[ "$(lines)" -eq 6 ] && [ ! -e "$(L).1" ]'
+    kill "$holder" 2>/dev/null || true
+}
+
+scenario_a_failed_append_is_a_dead_letter() {
+    echo "Scenario: the log can't be written: event_log returns 0, a dead letter says so"
+
+    # given: the log path is a directory
+    fresh
+    mkdir -p "$(L)"
+
+    # when
+    local rc=0
+    bash_log src hook to working || rc=$?
+
+    # then
+    check "returns 0" '[ $rc -eq 0 ]'
+    check "dead letter" 'grep -q "transition log not written" "$T/home/.cache/agent-sessions/hooks-deadletter.log"'
+}
+
+# ── the reader ──────────────────────────────────────────────────────────────
+
+EV="$BIN_DIR/agent-events"
+OUT="" RC=0
+events_cmd() { RC=0; OUT=$(HOME="$T/home" "$EV" "$@" 2>&1) || RC=$?; }
+# raw <t offset in s> <json fields> — a line written <offset> seconds ago
+raw() { printf '{"t":%s,"host":"h",%s}\n' "$(( $(date +%s) - $1 )).5" "$2" >> "$(L)"; }
+
+scenario_reader_prints_one_line_per_event() {
+    echo "Scenario: agent-events prints each event: time, src, pane, from → to, then the other fields"
+
+    # given
+    fresh
+    raw 30 '"src":"hook","pane":"%3","session":"s1","runtime":"muse","event":"stop","from":"working","to":"waiting","tool":null'
+    raw 20 '"src":"dot","pane":"%3","target":"main:1.0","engine":"muse","from":"working","to":"unread","hook":"idle"'
+
+    # when
+    events_cmd
+
+    # then
+    check "exit 0, two lines" '[ $RC -eq 0 ] && [ "$(echo "$OUT" | grep -c .)" -eq 2 ]'
+    check "the hook line" 'echo "$OUT" | head -1 | grep -qE "^[0-9]{2}-[0-9]{2} [0-9:]{8} +hook +%3 +working → waiting +session=s1 runtime=muse event=stop$"'
+    check "the dot line" 'echo "$OUT" | tail -1 | grep -qE "dot +%3 +working → unread +target=main:1.0 engine=muse hook=idle$"'
+    raw 10 '"src":"hook","pane":"%4","from":null,"to":"idle"'
+    events_cmd --pane %4
+    check "a null shows as -" 'echo "$OUT" | grep -qE "hook +%4 +- → idle$"'
+}
+
+scenario_reader_filters() {
+    echo "Scenario: --pane (id or target), --src, --since and -n narrow what agent-events prints"
+
+    # given: two panes, three sources, two hours of events
+    fresh
+    raw 7200 '"src":"hook","pane":"%3","from":null,"to":"idle"'
+    raw 300 '"src":"dot","pane":"%3","target":"main:1.0","from":null,"to":"working"'
+    raw 200 '"src":"dot","pane":"%4","target":"main:2.0","from":null,"to":"working"'
+    raw 100 '"src":"notify","pane":"%3","to":"sent"'
+
+    # when/then
+    events_cmd --pane %3;          check "--pane %3: its 3" '[ "$(echo "$OUT" | grep -c .)" -eq 3 ]'
+    events_cmd --pane main:2.0;    check "--pane by target" '[ "$(echo "$OUT" | grep -c .)" -eq 1 ] && echo "$OUT" | grep -q "%4"'
+    events_cmd --src dot;          check "--src dot: 2" '[ "$(echo "$OUT" | grep -c .)" -eq 2 ] && ! echo "$OUT" | grep -qE "hook|notify"'
+    events_cmd --since 10m;        check "--since 10m: the last 3" '[ "$(echo "$OUT" | grep -c .)" -eq 3 ]'
+    events_cmd --since 1h --pane %3; check "filters combine" '[ "$(echo "$OUT" | grep -c .)" -eq 2 ]'
+    events_cmd -n 1;               check "-n 1: the newest" '[ "$(echo "$OUT" | grep -c .)" -eq 1 ] && echo "$OUT" | grep -q sent'
+    events_cmd --since yesterdayish; check "a bad --since: exit 2" '[ $RC -eq 2 ]'
+}
+
+scenario_reader_reads_the_old_generation_first() {
+    echo "Scenario: agent-events reads <log>.1, then the log, and skips a broken line"
+
+    # given
+    fresh
+    raw 50 '"src":"hook","pane":"%1","from":null,"to":"idle"'
+    mv "$(L)" "$(L).1"
+    echo '{"t": broken' >> "$(L)"
+    raw 10 '"src":"hook","pane":"%2","from":null,"to":"idle"'
+
+    # when
+    events_cmd
+
+    # then
+    check "both, oldest first" '[ "$(echo "$OUT" | grep -oE "%[0-9]" | paste -sd " ")" = "%1 %2" ]'
+    check "exit 0" '[ $RC -eq 0 ]'
+}
+
+scenario_reader_json_passes_lines_through() {
+    echo "Scenario: agent-events --json prints the matching lines as they are"
+
+    # given
+    fresh
+    raw 10 '"src":"dot","pane":"%3","from":null,"to":"working"'
+    raw 5 '"src":"hook","pane":"%3","from":null,"to":"idle"'
+
+    # when
+    events_cmd --json --src dot
+
+    # then
+    check "one valid JSON line, the dot one" '[ "$(echo "$OUT" | jq -c .src)" = "\"dot\"" ]'
+}
+
+scenario_reader_follows_new_lines_across_a_rotation() {
+    echo "Scenario: agent-events -f prints new lines as they come, also after a rotation"
+
+    # given
+    fresh
+    raw 10 '"src":"hook","pane":"%1","from":null,"to":"idle"'
+    HOME="$T/home" "$EV" -f > "$T/follow.out" 2>&1 &
+    local follower=$!
+    wait_for 'grep -q "%1" "$T/follow.out"' 20 0.2 || true
+
+    # when: a new line, then a rotation and another line
+    bash_log src hook pane %2 from null to working
+    wait_for 'grep -q "%2" "$T/follow.out"' 20 0.2 || true
+    mv "$(L)" "$(L).1"
+    bash_log src hook pane %3 from null to working
+    wait_for 'grep -q "%3" "$T/follow.out"' 30 0.2 || true
+    kill "$follower" 2>/dev/null || true; wait "$follower" 2>/dev/null || true
+
+    # then
+    check "the old line first" 'head -1 "$T/follow.out" | grep -q "%1"'
+    check "the new line" 'grep -q "%2" "$T/follow.out"'
+    check "the line after the rotation" 'grep -q "%3" "$T/follow.out"'
+    check "nothing twice" '[ "$(grep -c . "$T/follow.out")" -eq 3 ]'
+}
+
+scenario_reader_without_a_log() {
+    echo "Scenario: no log yet: agent-events says so on stderr, exit 0"
+
+    # given
+    fresh
+
+    # when
+    events_cmd
+
+    # then
+    check "exit 0, says there's none" '[ $RC -eq 0 ] && echo "$OUT" | grep -q "no transition log"'
+}
+
+# ── the status bar's dots ───────────────────────────────────────────────────
+
+# fake_agent_pane — AGENT_PANE: window 1 of session main runs a fake claude (sleep, by
+# that name) as its pane process's child; window 0 keeps the server up when it exits.
+AGENT_PANE="" AGENT_PID=""
+fake_agent_pane() {
+    private_tmux_reset
+    mkdir -p "$T/agents"; ln -sf "$(command -v sleep)" "$T/agents/claude"
+    tmux new-session -d -s main -x 120 -y 30 "sleep 600"
+    AGENT_PANE=$(tmux new-window -d -t main:1 -P -F '#{pane_id}' "bash -c '\"$T/agents/claude\" 600; true'")
+    local pane_pid
+    pane_pid=$(tmux display-message -t "$AGENT_PANE" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"claude\"' | grep -q ." 30 || true
+    AGENT_PID=$(ps -eo pid=,ppid=,comm= | awk -v p="$pane_pid" '$2 == p && $3 == "claude" { print $1 }')
+}
+# agent_state <status> — the fake agent's state file, written now
+agent_state() {
+    local dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"; mkdir -p "$dir"
+    jq -n --arg p "$AGENT_PANE" --arg st "$1" --arg s "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: "s1", pane_id: $p, status: $st, status_since: $s, current_tool: null}' > "$dir/s1.json"
+}
+status_bar() { HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true; }
+dots() { jq -c 'select(.src == "dot")' "$(L)" 2>/dev/null || true; }
+
+scenario_the_status_bar_logs_each_dot_change() {
+    echo "Scenario: the status bar logs a line per dot change of an agent pane: first seen, unread, gone"
+
+    # given: a working claude
+    fresh; fake_agent_pane; agent_state working
+
+    # when/then: first poll
+    status_bar
+    check "first seen: null → working" \
+        '[ "$(dots | jq -r "\"\(.pane) \(.target) \(.engine) \(.from)>\(.to) \(.hook)\"")" = "$AGENT_PANE main:1.0 claude null>working working" ]'
+
+    # when/then: nothing changed
+    status_bar
+    check "no change, no line" '[ "$(dots | wc -l)" -eq 1 ]'
+
+    # when/then: its turn ends
+    agent_state waiting
+    status_bar
+    check "turn end: working → unread, the hook says idle" \
+        'dots | jq -se "last | .from == \"working\" and .to == \"unread\" and .hook == \"idle\""'
+
+    # when/then: the agent exits
+    kill "$AGENT_PID"
+    wait_for "! tmux list-panes -a -F '#{pane_id}' | grep -qx '$AGENT_PANE'" 20 || true
+    status_bar
+    check "gone: unread → gone" 'dots | jq -se "last | .pane == \"$AGENT_PANE\" and .from == \"unread\" and .to == \"gone\""'
+    check "3 dot lines in all" '[ "$(dots | wc -l)" -eq 3 ]'
+    private_tmux_reset
+}
+
+# bar_out [hang|empty] — one status bar poll, its output in BAR_OUT. hang: its first tmux call
+# (display-message -p) outlives the 2 s timeout; empty: list-panes -a prints nothing
+BAR_OUT=""
+bar_out() {
+    mkdir -p "$T/loaded"
+    printf '#!/bin/bash\ncase "$1 $2:%s" in\n  "display-message -p:hang") exec sleep 5 ;;\n  "list-panes -a:empty") exit 0 ;;\nesac\nexec %q "$@"\n' \
+        "${1:-}" "$TEST_TMUX_BIN/tmux" > "$T/loaded/tmux"
+    chmod +x "$T/loaded/tmux"
+    BAR_OUT=$(PATH="$T/loaded:$PATH" HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" 2>/dev/null) || true
+}
+skips() { jq -c 'select(.src == "bar" and .event == "skip")' "$(L)" 2>/dev/null || true; }
+
+scenario_a_skipped_poll_prints_the_last_good_output() {
+    echo "Scenario: under load a poll fails (display-message times out, list-panes comes back empty): the bar prints the last good counters, marked with their age past 10 s, and logs each skip with its cause (finding 25)"
+
+    # given/when/then: no good poll yet, a failed one: nothing to show, no crash
+    fresh; fake_agent_pane; agent_state working
+    bar_out hang
+    check "no last output yet: prints nothing" '[ -z "$BAR_OUT" ]'
+
+    # given: one good poll
+    bar_out
+    local good="$BAR_OUT" prefix
+    check "precondition: a good poll prints counters" '[ -n "$good" ]'
+
+    # when/then: display-message times out
+    bar_out hang
+    check "the last good output, as is (got: $BAR_OUT)" '[ "$BAR_OUT" = "$good" ]'
+    check "the skip is logged with its cause (got: $(skips | tail -1))" \
+        'skips | jq -se "length == 2 and (last.cause | test(\"display-message\"))"'
+
+    # when/then: the last good poll is 30 s old, and list-panes comes back empty
+    jq -c '.at -= 30' "$T/home/.cache/agent-sessions/statusbar-last.json" > "$T/last" \
+        && mv "$T/last" "$T/home/.cache/agent-sessions/statusbar-last.json"
+    bar_out empty
+    prefix="${BAR_OUT%"$good"}"
+    check "marked with its age, then the last good output (got: $BAR_OUT)" \
+        '[ "$prefix" != "$BAR_OUT" ] && [[ "$prefix" =~ ^"#[fg=#a09880]~3"[0-9]"s#[default] "$ ]]'
+    check "logged: list-panes (got: $(skips | tail -1))" \
+        'skips | jq -se "length == 3 and (last.cause | test(\"list-panes\"))"'
+    private_tmux_reset
+}
+
+run_suite "agent-events tests" "$@"

@@ -1,0 +1,574 @@
+#!/usr/bin/env bash
+# agent-unread-test — every unread.json writer locks it and replaces it atomically (F9);
+# the marks are pane ids, so a mark follows its window when the window moves
+# Covers: agent-sessions-mark-unread agent-state agent-status-bar
+#
+# Usage: agent-unread-test              Run all scenarios
+#        agent-unread-test <name>       Run a specific scenario
+#        agent-unread-test --list       List available scenarios
+#
+# Writers: agent-state (Stop hook), agent-sessions-mark-unread (prefix u),
+# agent-status-bar and agent-sessions-tui (auto-read, toggle), agent-thaw (restore).
+# A debate's reviewers stop in the same second while the status bar rewrites the
+# file (N5). Bash writers go through agent-hooks-lib's unread_edit, Python ones
+# through agent_sessions_common.update_unread: one lock, temp + rename; readers through
+# unread_marks and unread_panes. Marks are pane ids (%N); a file from before (positions,
+# session:window.pane) is converted once by these helpers. Sandbox HOME, private tmux server.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-unread-test
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+    mkdir -p "$T/home/.cache/agent-sessions"
+}
+C() { echo "$T/home/.cache/agent-sessions/$1"; }
+unread() { jq -c 'sort' "$(C unread.json)"; }
+
+# bash_edit <jq args...> — agent-hooks-lib's unread_edit, in the sandbox
+bash_edit() { HOME="$T/home" bash -c '. "$0/agent-hooks-lib"; unread_edit "$@"' "$BIN_DIR" "$@"; }
+# py_update <add-json> <remove-json> [protected] — agent_sessions_common.update_unread,
+# in the sandbox; "protected": on unread-protected.json
+py_update() {
+    HOME="$T/home" PYTHONPATH="$BIN_DIR" python3 -c \
+        'import json, sys; import agent_sessions_common as c
+path = c.UNREAD_PROTECTED_FILE if sys.argv[3:] == ["protected"] else c.UNREAD_FILE
+print(json.dumps(sorted(c.update_unread(add=json.loads(sys.argv[1]), remove=json.loads(sys.argv[2]), path=path))))' "$@"
+}
+protected() { jq -c 'sort' "$(C unread-protected.json)"; }
+# read_py [protected] — agent_sessions_common.unread_panes, in the sandbox: the marks, sorted
+read_py() {
+    HOME="$T/home" PYTHONPATH="$BIN_DIR" python3 -c \
+        'import json, sys; import agent_sessions_common as c
+path = c.UNREAD_PROTECTED_FILE if sys.argv[1:] == ["protected"] else c.UNREAD_FILE
+print(json.dumps(sorted(c.unread_panes(path)), separators=(",", ":")))' "$@"
+}
+# read_bash [--protected] — agent-hooks-lib's unread_marks, in the sandbox: the marks, sorted
+read_bash() { HOME="$T/home" bash -c '. "$0/agent-hooks-lib"; unread_marks "$@"' "$BIN_DIR" "$@" | jq -c sort; }
+# sorted_json <mark>... — the marks as the readers print them
+sorted_json() { printf '%s\n' "$@" | jq -Rsc 'split("\n") | map(select(length > 0)) | sort'; }
+# us — microseconds now; a wait is "at least 1 s" (integer $SECONDS would pass a
+# non-waiting write that crosses a second boundary)
+us() { echo "${EPOCHREALTIME/[.,]/}"; }
+
+# hold_lock <seconds> — take unread.lock in the background, like a slow writer
+hold_lock() {
+    ( flock 9; touch "$T/held"; sleep "$1" ) 9>>"$(C unread.lock)" &
+    wait_for '[ -e "$T/held" ]' 20 0.1
+}
+
+# ── the helpers ─────────────────────────────────────────────────────────────
+
+scenario_concurrent_writers_lose_nothing() {
+    echo "Scenario: 20 bash and 20 Python writers add at once, a reader polls: all 40 land, never a torn file (N5)"
+
+    # given
+    fresh
+    echo '[]' > "$(C unread.json)"
+
+    # when
+    local i torn=0
+    ( for i in $(seq 200); do jqe 'type == "array"' "$(C unread.json)" >/dev/null 2>&1 || echo x >> "$T/torn"; done ) &
+    local reader=$!
+    for i in $(seq 20); do
+        bash_edit --arg t "%$i" 'if index($t) then . else . + [$t] end' &
+        py_update "[\"%$((100 + i))\"]" '[]' >/dev/null &
+    done
+    wait $(jobs -p | grep -vx "$reader") 2>/dev/null || true
+    wait "$reader" || true
+
+    # then
+    check "40 targets" '[ "$(jq length "$(C unread.json)")" -eq 40 ]'
+    check "the reader never saw a torn file" '[ ! -e "$T/torn" ]'
+    check "no temp files left" '[ -z "$(find "$T/home/.cache/agent-sessions" -name "unread.json.tmp.*")" ]'
+}
+
+scenario_python_delta_keeps_a_concurrent_add() {
+    echo "Scenario: the status bar loaded [%1], a Stop hook adds %2, the status bar clears %1: [%2], not [] (N5)"
+
+    # given
+    fresh
+    echo '["%1"]' > "$(C unread.json)"
+    bash_edit --arg t %2 '. + [$t]'
+
+    # when: the status bar applies its delta (%1 read), not the whole set it loaded
+    py_update '[]' '["%1"]' >/dev/null
+
+    # then
+    check "%2 kept" '[ "$(unread)" = "[\"%2\"]" ]'
+}
+
+scenario_helpers_wait_for_the_lock() {
+    echo "Scenario: while another writer holds unread.lock, both helpers wait, then write"
+
+    # given
+    fresh
+    local t0 el
+
+    # when / then: each helper on its own, so one waiting can't cover for the other
+    hold_lock 1.5; t0=$(us)
+    bash_edit --arg t %1 '. + [$t]'; el=$(( $(us) - t0 ))
+    check "bash waited" '[ $el -ge 1000000 ]'
+    wait; rm -f "$T/held"
+    hold_lock 1.5; t0=$(us)
+    py_update '["%2"]' '[]' >/dev/null; el=$(( $(us) - t0 ))
+    check "python waited" '[ $el -ge 1000000 ]'
+    check "both landed" '[ "$(unread)" = "[\"%1\",\"%2\"]" ]'
+}
+
+scenario_writes_replace_the_file() {
+    echo "Scenario: a write replaces the file (new inode), so a reader has the old or the new one"
+
+    # given
+    fresh
+    echo '[]' > "$(C unread.json)"
+    local i1 i2 i3
+    i1=$(stat -c %i "$(C unread.json)")
+
+    # when / then
+    bash_edit --arg t %1 '. + [$t]'
+    i2=$(stat -c %i "$(C unread.json)")
+    check "bash: new inode" '[ "$i1" != "$i2" ]'
+    py_update '["%2"]' '[]' >/dev/null
+    i3=$(stat -c %i "$(C unread.json)")
+    check "python: new inode" '[ "$i2" != "$i3" ]'
+}
+
+scenario_protected_set_goes_through_the_same_lock() {
+    echo "Scenario: unread-protected.json too: both helpers wait for unread.lock and replace the file"
+
+    # given
+    fresh
+    echo '[]' > "$(C unread-protected.json)"
+    local t0 el i1 i2 i3
+    i1=$(stat -c %i "$(C unread-protected.json)")
+
+    # when / then: each helper on its own
+    hold_lock 1.5; t0=$(us)
+    bash_edit --protected --arg t %1 '. + [$t]'; el=$(( $(us) - t0 ))
+    check "bash waited" '[ $el -ge 1000000 ]'
+    i2=$(stat -c %i "$(C unread-protected.json)")
+    wait; rm -f "$T/held"
+    hold_lock 1.5; t0=$(us)
+    py_update '["%2"]' '[]' protected >/dev/null; el=$(( $(us) - t0 ))
+    check "python waited" '[ $el -ge 1000000 ]'
+    i3=$(stat -c %i "$(C unread-protected.json)")
+    check "both landed in unread-protected.json" '[ "$(protected)" = "[\"%1\",\"%2\"]" ]'
+    check "new inodes" '[ "$i1" != "$i2" ] && [ "$i2" != "$i3" ]'
+    check "unread.json untouched" '[ ! -e "$(C unread.json)" ]'
+}
+
+scenario_protected_delta_keeps_a_concurrent_toggle() {
+    echo "Scenario: the status bar loaded protected [%1], prefix u protects %2, the status bar drops %1: [%2]"
+
+    # given
+    fresh
+    echo '["%1"]' > "$(C unread-protected.json)"
+    bash_edit --protected --arg t %2 '. + [$t]'
+
+    # when
+    py_update '[]' '["%1"]' protected >/dev/null
+
+    # then
+    check "%2 kept" '[ "$(protected)" = "[\"%2\"]" ]'
+}
+
+scenario_mark_read_clears_the_mark_its_protection_and_its_dwell() {
+    echo "Scenario: mark_read(pane) (agent_sessions_common, and its CLI mark-read): a deliberate read (a clicked ping, the Mac's jump-ping key): its unread mark, its prefix-u protection (under unread.lock) and the bar's dwell entry go at once; other panes untouched; a pane not unread changes nothing"
+
+    # given: %5 unread, protected, dwelling; %7 unread, dwelling
+    fresh
+    echo '["%5","%7"]' > "$(C unread.json)"
+    echo '["%5"]' > "$(C unread-protected.json)"
+    echo '{"%5": 1.0, "%7": 2.0}' > "$(C unread-dwell.json)"
+    local out t0 el
+
+    # when: mark_read(%5), while a slow writer holds the lock
+    hold_lock 1.5; t0=$(us)
+    out=$(HOME="$T/home" PYTHONPATH="$BIN_DIR" python3 -c 'import agent_sessions_common as c; print(c.mark_read("%5"))' 2>&1) || true
+    el=$(( $(us) - t0 )); wait; rm -f "$T/held"
+
+    # then
+    check "it waited for the lock" '[ $el -ge 1000000 ]'
+    check "said it was unread (got: $out)" '[ "$out" = True ]'
+    check "its mark gone, %7 kept (got: $(unread))" '[ "$(unread)" = "[\"%7\"]" ]'
+    check "its protection gone (got: $(protected))" '[ "$(protected)" = "[]" ]'
+    check "its dwell entry gone, %7 kept (got: $(jq -c . "$(C unread-dwell.json)"))" \
+        '[ "$(jq -c . "$(C unread-dwell.json)")" = "{\"%7\":2.0}" ]'
+
+    # when: the CLI, on %7; then on %9, not unread
+    HOME="$T/home" python3 "$BIN_DIR/agent_sessions_common.py" mark-read %7 2>/dev/null || true
+    HOME="$T/home" python3 "$BIN_DIR/agent_sessions_common.py" mark-read %9 2>/dev/null || true
+
+    # then
+    check "CLI: %7's mark and dwell gone (got: $(unread), $(jq -c . "$(C unread-dwell.json)"))" \
+        '[ "$(unread)" = "[]" ] && [ "$(jq -c . "$(C unread-dwell.json)")" = "{}" ]'
+    check "CLI with no pane: usage, a failure" '! HOME="$T/home" python3 "$BIN_DIR/agent_sessions_common.py" mark-read 2>/dev/null'
+}
+
+scenario_a_bad_file_is_treated_as_empty() {
+    echo "Scenario: a corrupt unread.json doesn't block writers: it counts as []"
+
+    # given
+    fresh
+    printf '["half' > "$(C unread.json)"
+
+    # when
+    bash_edit --arg t %1 '. + [$t]'
+
+    # then
+    check "bash wrote [%1]" '[ "$(unread)" = "[\"%1\"]" ]'
+    printf '{"x":' > "$(C unread.json)"
+    py_update '["%2"]' '[]' >/dev/null
+    check "python wrote [%2]" '[ "$(unread)" = "[\"%2\"]" ]'
+}
+
+scenario_old_position_marks_are_converted_once() {
+    echo "Scenario: marks from before (session:window.pane) become the pane id at that position, once, in each helper; one that names no pane is dropped; while tmux doesn't answer, they're kept as they are"
+
+    # given: panes main:0.0 and main:3.0
+    fresh
+    private_tmux_reset
+    tmux new-session -d -s main -x 120 -y 30
+    tmux new-window -d -t main:3
+    local p0 p3
+    p0=$(tmux display-message -t main:0.0 -p '#{pane_id}')
+    p3=$(tmux display-message -t main:3.0 -p '#{pane_id}')
+
+    # when/then: the Python reader, on old marks for main:3.0 and for no pane, and a pane id
+    echo '["main:3.0", "gone:9.0", "%77"]' > "$(C unread.json)"
+    check "python reader: main:3.0 is $p3, gone:9.0 dropped, %77 kept" '[ "$(read_py)" = "$(sorted_json "$p3" %77)" ]'
+    check "python reader: the file converted" '[ "$(unread)" = "$(sorted_json "$p3" %77)" ]'
+
+    # when/then: the window moves; the mark is the pane's, not converted again
+    tmux move-window -s main:3 -t main:7
+    check "after the move, still $p3" '[ "$(read_py)" = "$(sorted_json "$p3" %77)" ]'
+
+    # when/then: the Python writer
+    echo '["main:0.0", "gone:9.0"]' > "$(C unread-protected.json)"
+    py_update '["%5"]' '[]' protected >/dev/null
+    check "python writer: converted, then its delta" '[ "$(protected)" = "$(sorted_json "$p0" %5)" ]'
+
+    # when/then: the bash writer
+    echo '["main:0.0", "gone:9.0"]' > "$(C unread.json)"
+    bash_edit --arg p %5 '. + [$p]'
+    check "bash writer: converted, then its filter" '[ "$(unread)" = "$(sorted_json "$p0" %5)" ]'
+
+    # when/then: the bash reader (main:7.0: the moved window)
+    echo '["main:7.0", "gone:9.0"]' > "$(C unread-protected.json)"
+    check "bash reader: main:7.0 is $p3" '[ "$(read_bash --protected)" = "$(sorted_json "$p3")" ]'
+    check "bash reader: the file converted" '[ "$(protected)" = "$(sorted_json "$p3")" ]'
+
+    # when/then: no tmux server: nothing to map them to, nothing dropped
+    private_tmux_reset
+    echo '["main:0.0"]' > "$(C unread.json)"
+    read_py >/dev/null || true
+    check "python, tmux gone: kept" '[ "$(unread)" = "[\"main:0.0\"]" ]'
+    bash_edit --arg p %5 '. + [$p]'
+    check "bash, tmux gone: kept, with its filter" '[ "$(unread)" = "$(sorted_json main:0.0 %5)" ]'
+}
+
+scenario_the_bash_reader_says_when_it_has_no_file() {
+    echo "Scenario: unread_marks without a readable file prints [] and returns 1 (agent-notify takes that as unknown: still unread), with one returns 0"
+
+    # given: no file
+    fresh
+    local out rc=0
+
+    # when/then
+    out=$(HOME="$T/home" bash -c '. "$0/agent-hooks-lib"; unread_marks' "$BIN_DIR") || rc=$?
+    check "no file: [] (got $out), exit 1 (got $rc)" '[ "$out" = "[]" ] && [ $rc -eq 1 ]'
+    echo '["%1"]' > "$(C unread.json)"; rc=0
+    out=$(HOME="$T/home" bash -c '. "$0/agent-hooks-lib"; unread_marks' "$BIN_DIR") || rc=$?
+    check "a file: its marks (got $out), exit 0 (got $rc)" '[ "$out" = "[\"%1\"]" ] && [ $rc -eq 0 ]'
+}
+
+# ── the writers ─────────────────────────────────────────────────────────────
+
+scenario_agent_state_stop_marks_unread_through_the_lock() {
+    echo "Scenario: a working→idle Stop marks the pane unread, after waiting for the lock"
+
+    # given: a pane whose agent was working
+    fresh
+    private_tmux_reset
+    tmux new-session -d -s main -x 120 -y 30
+    local pane tpid sid="unread-test-$$"
+    pane=$(tmux display-message -t main -p '#{pane_id}')
+    tpid=$(tmux display-message -p '#{pid}')
+    mkdir -p "$T/home/.agent-sessions/state/$tpid"
+    printf '{"session_id": "%s", "pane_id": "%s", "status": "working"}\n' "$sid" "$pane" \
+        > "$T/home/.agent-sessions/state/$tpid/$sid.json"
+    echo '["%99"]' > "$(C unread.json)"
+    hold_lock 1.5
+
+    # when
+    local t0 el
+    t0=$(us)
+    env -u TMUX HOME="$T/home" TMUX_PANE="$pane" "$BIN_DIR/agent-state" stop <<< "{\"session_id\": \"$sid\"}"
+    el=$(( $(us) - t0 ))
+    rm -rf "/tmp/agent-state-$USER/$sid"
+
+    # then
+    check "waited for the lock" '[ $el -ge 1000000 ]'
+    check "marked ($pane), and kept the other" '[ "$(unread)" = "$(sorted_json "$pane" %99)" ]'
+}
+
+scenario_prefix_u_toggles_through_the_lock() {
+    echo "Scenario: agent-sessions-mark-unread (prefix u) adds, then removes, the pane; waits for the lock"
+
+    # given: the status bar knows an agent in main:0.0
+    fresh
+    private_tmux_reset
+    tmux new-session -d -s main -x 120 -y 30
+    local pane; pane=$(tmux display-message -t main:0.0 -p '#{pane_id}')
+    jq -n --arg p "$pane" '{($p): "idle"}' > "$(C statusbar-prev.json)"
+    echo '["%99"]' > "$(C unread.json)"
+    hold_lock 1.5
+
+    # when / then
+    local t0 el
+    t0=$(us)
+    HOME="$T/home" "$BIN_DIR/agent-sessions-mark-unread"
+    el=$(( $(us) - t0 ))
+    check "waited for the lock" '[ $el -ge 1000000 ]'
+    check "added ($pane)" '[ "$(unread)" = "$(sorted_json "$pane" %99)" ]'
+    check "protected" '[ "$(protected)" = "$(sorted_json "$pane")" ]'
+    HOME="$T/home" "$BIN_DIR/agent-sessions-mark-unread"
+    check "removed again, other kept" '[ "$(unread)" = "[\"%99\"]" ]'
+    check "protection removed" '[ "$(protected)" = "[]" ]'
+}
+
+scenario_prefix_u_in_a_shell_pane_marks_the_window_s_agent() {
+    echo "Scenario: prefix u in a shell split beside an agent marks the agent's pane, the one the status bar knows in that window, and says where it is"
+
+    # given: an agent pane main:0.0 the status bar knows; you split the window and work in the shell
+    fresh
+    private_tmux_reset
+    tmux new-session -d -s main -x 120 -y 30
+    local agent shell
+    agent=$(tmux display-message -t main:0.0 -p '#{pane_id}')
+    shell=$(tmux split-window -t main:0 -P -F '#{pane_id}')
+    jq -n --arg p "$agent" '{($p): "idle"}' > "$(C statusbar-prev.json)"
+    # tmux display-message <text> (a message to the client) writes it to $T/said
+    mkdir -p "$T/fake"
+    printf '#!/bin/bash\nif [ "$1" = display-message ] && [ $# -eq 2 ]; then printf %%s "$2" > %q; exit 0; fi\nexec %q "$@"\n' \
+        "$T/said" "$TEST_TMUX_BIN/tmux" > "$T/fake/tmux"
+    chmod +x "$T/fake/tmux"
+
+    # when
+    local said
+    said=$(HOME="$T/home" PATH="$T/fake:$PATH" "$BIN_DIR/agent-sessions-mark-unread"; cat "$T/said" 2>/dev/null)
+
+    # then
+    check "precondition: the shell ($shell) is the focused pane" '[ "$(tmux display-message -p "#{pane_id}")" = "$shell" ]'
+    check "the agent's pane ($agent) marked" '[ "$(unread)" = "$(sorted_json "$agent")" ]'
+    check "the message names its position (got: $said)" '[ "$said" = "Marked as unread: main:0.0" ]'
+}
+
+scenario_the_status_bar_marks_unread_by_delta() {
+    echo "Scenario: the status bar's working→idle unread lands without dropping a target another writer added meanwhile"
+
+    # given: an agent pane the status bar last saw working, now stopped; while the status
+    # bar runs, another writer holds unread.lock and adds %2
+    fresh
+    private_tmux_reset
+    mkdir -p "$T/agents"; ln -sf "$(command -v sleep)" "$T/agents/claude"
+    tmux new-session -d -s main -x 120 -y 30 "bash -c '\"$T/agents/claude\" 600; true'"
+    local pane pane_pid dir
+    pane=$(tmux display-message -t main:0 -p '#{pane_id}'); pane_pid=$(tmux display-message -t main:0 -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"claude\"' | grep -q ." 30 || true
+    dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"; mkdir -p "$dir"
+    jq -n --arg p "$pane" --arg s "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: "s1", pane_id: $p, status: "waiting", status_since: $s, current_tool: null}' > "$dir/s1.json"
+    jq -n --arg p "$pane" '{($p): "working"}' > "$(C statusbar-prev.json)"
+    echo '[]' > "$(C unread.json)"
+    ( flock 9; touch "$T/held"; sleep 1.5
+      echo '["%2"]' > "$(C unread.json).tmp.w" && mv "$(C unread.json).tmp.w" "$(C unread.json)" ) 9>>"$(C unread.lock)" &
+    local writer=$!
+    wait_for '[ -e "$T/held" ]' 20 0.1
+
+    # when
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+    wait "$writer" || true
+
+    # then
+    check "the transition marked main:0.0 ($pane) unread" 'jqe --arg p "$pane" "index(\$p)" "$(C unread.json)" >/dev/null'
+    check "%2, added meanwhile, is kept" 'jqe "index(\"%2\")" "$(C unread.json)" >/dev/null'
+}
+
+# dwell_pane — PANE: an idle claude pane main:0.0, unread, in the window the status bar takes
+# as yours (the only session's current window), its dwell started 5 s ago (past the 2 s)
+PANE=""
+dwell_pane() {
+    fresh
+    private_tmux_reset
+    mkdir -p "$T/agents"; ln -sf "$(command -v sleep)" "$T/agents/claude"
+    tmux new-session -d -s main -x 120 -y 30 "bash -c '\"$T/agents/claude\" 600; true'"
+    local pane pane_pid dir
+    pane=$(tmux display-message -t main:0 -p '#{pane_id}'); pane_pid=$(tmux display-message -t main:0 -p '#{pane_pid}')
+    PANE="$pane"
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"claude\"' | grep -q ." 30 || true
+    dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"; mkdir -p "$dir"
+    jq -n --arg p "$pane" --arg s "$(date -u -d '1 minute ago' +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: "s1", pane_id: $p, status: "waiting", status_since: $s, current_tool: null}' > "$dir/s1.json"
+    touch -d "1 minute ago" "$dir/s1.json"
+    jq -n --arg p "$pane" '{($p): "idle"}' > "$(C statusbar-prev.json)"
+    jq -n --arg p "$pane" '[$p]' > "$(C unread.json)"
+    jq -n --arg p "$pane" --argjson ts "$(( $(date +%s) - 5 ))" '{($p): $ts}' > "$(C unread-dwell.json)"
+}
+# bar_with_clients [<client_activity>...] — one status bar poll; tmux list-clients answers these
+bar_with_clients() {
+    fake_clients "$T/clients" "$@"
+    PATH="$T/clients:$PATH" HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+}
+
+scenario_the_dwell_reads_for_a_client_at_the_keyboard() {
+    echo "Scenario: you look at an unread agent's window past the 2 s dwell, your client had input just now: read"
+
+    # given
+    dwell_pane
+
+    # when
+    bar_with_clients "$(( $(date +%s) - 3 ))"
+
+    # then
+    check "main:0.0 is read" 'jqe --arg p "$PANE" "index(\$p) == null" "$(C unread.json)"'
+}
+
+scenario_an_idle_or_absent_client_watches_nothing() {
+    echo "Scenario: the window is a client's current one, but that client had no input for 5 min, or no client is attached: still unread, and no dwell starts (finding 24)"
+
+    # given/when: the only client idle for 300 s (agent-notify's is_focused: away past 120 s)
+    dwell_pane
+    bar_with_clients "$(( $(date +%s) - 300 ))"
+
+    # then
+    check "idle client: main:0.0 still unread" 'jqe --arg p "$PANE" "index(\$p) != null" "$(C unread.json)"'
+
+    # given/when: no dwell yet, a client idle for 300 s
+    dwell_pane; echo '{}' > "$(C unread-dwell.json)"
+    bar_with_clients "$(( $(date +%s) - 300 ))"
+
+    # then
+    check "idle client: no dwell started" 'jqe --arg p "$PANE" "has(\$p) | not" "$(C unread-dwell.json)"'
+
+    # given/when: no client attached
+    dwell_pane
+    bar_with_clients
+
+    # then
+    check "no client: main:0.0 still unread" 'jqe --arg p "$PANE" "index(\$p) != null" "$(C unread.json)"'
+}
+
+scenario_with_two_workspaces_the_dwell_reads_the_window_of_the_client_at_the_keyboard() {
+    echo "Scenario: a newer workspace (tmux session) holds another unread agent in its current window, your client views main: the dwell reads main's window, not the newer workspace's, which tmux takes as current without a client (the wren move, 2026-11-18: its orchestrator's mark was read 2 s after the move)"
+
+    # given: main:0.0 unread, its dwell past 2 s; a newer workspace, side, whose current window
+    # holds another unread agent
+    dwell_pane
+    local side side_pid dir
+    side=$(tmux new-session -d -s side -x 120 -y 30 -P -F '#{pane_id}' "bash -c '\"$T/agents/claude\" 600; true'")
+    side_pid=$(tmux display-message -t "$side" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$side_pid '\$1 == p && \$2 == \"claude\"' | grep -q ." 30 || true
+    dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    jq -n --arg p "$side" --arg s "$(date -u -d '1 minute ago' +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: "s2", pane_id: $p, status: "waiting", status_since: $s, current_tool: null}' > "$dir/s2.json"
+    jq -n --arg p "$PANE" --arg q "$side" '{($p): "idle", ($q): "idle"}' > "$(C statusbar-prev.json)"
+    jq -n --arg p "$PANE" --arg q "$side" '[$p, $q]' > "$(C unread.json)"
+
+    # when: your client, at the keyboard, views main's window; another tab's client, idle for a
+    # minute, views side's
+    bar_with_clients "$(( $(date +%s) - 3 ))	main	$(tmux display-message -t main:0 -p '#{window_id}')	" \
+        "$(( $(date +%s) - 60 ))	side	$(tmux display-message -t side:0 -p '#{window_id}')	"
+
+    # then
+    check "main:0.0 read (the dwell met in your window)" 'jqe --arg p "$PANE" "index(\$p) == null" "$(C unread.json)"'
+    check "side's agent still unread" 'jqe --arg p "$side" "index(\$p) != null" "$(C unread.json)"'
+    check "no dwell for side's agent" 'jqe --arg p "$side" "has(\$p) | not" "$(C unread-dwell.json)"'
+}
+
+# ── the marks follow their pane ─────────────────────────────────────────────
+
+# dot <window> — the status bar's dot on a window: gold, rose, sage or none
+dot() {
+    case "$(tmux show-options -wqv -t "$1" @agent)" in
+        *'#d4a060'*) echo gold ;; *'#c07088'*) echo rose ;; *'#88c088'*) echo sage ;; *) echo none ;;
+    esac
+}
+# agent_window <index> <session id> <status> — a window main:<index> whose pane parents a
+# stand-in claude, with a state file of that status; prints the pane id
+agent_window() {
+    local pane pane_pid dir
+    mkdir -p "$T/agents"; ln -sf "$(command -v sleep)" "$T/agents/claude"
+    pane=$(tmux new-window -d -t "main:$1" -P -F '#{pane_id}' "bash -c '\"$T/agents/claude\" 600; true'")
+    pane_pid=$(tmux display-message -t "$pane" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"claude\"' | grep -q ." 30 || true
+    dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"; mkdir -p "$dir"
+    jq -n --arg p "$pane" --arg sid "$2" --arg st "$3" --arg s "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: $sid, pane_id: $p, status: $st, status_since: $s, current_tool: null}' > "$dir/$2.json"
+    echo "$pane"
+}
+
+scenario_a_moved_window_takes_its_dot_along() {
+    echo "Scenario: an agent's turn ends (unread) in window 1, the window moves to 5, another agent's window opens as 1: the gold dot is on window 5, none on window 1"
+
+    # given: an agent in window 1 whose turn ended (agent-state's Stop marks it), seen by the bar
+    fresh
+    private_tmux_reset
+    tmux new-session -d -s main -x 120 -y 30
+    local moved
+    moved=$(agent_window 1 moved working)
+    env -u TMUX HOME="$T/home" TMUX_PANE="$moved" "$BIN_DIR/agent-state" stop <<< '{"session_id": "moved"}'
+    rm -rf "/tmp/agent-state-$USER/moved"
+    bar_with_clients
+    check "before the move: window 1 gold" '[ "$(dot main:1)" = gold ]'
+
+    # when: window 1 moves to 5; another agent (idle, nothing unread) opens as window 1
+    tmux move-window -s main:1 -t main:5
+    agent_window 1 newcomer waiting >/dev/null
+    bar_with_clients
+
+    # then
+    check "the mark is the moved pane's ($moved)" '[ "$(unread)" = "$(sorted_json "$moved")" ]'
+    check "window 5 gold (got $(dot main:5))" '[ "$(dot main:5)" = gold ]'
+    check "window 1 no dot (got $(dot main:1))" '[ "$(dot main:1)" = none ]'
+}
+
+# ── the guard ───────────────────────────────────────────────────────────────
+
+scenario_no_reader_or_writer_bypasses_the_helpers() {
+    echo "Scenario: no tool writes unread.json or unread-protected.json itself, or reads them: each goes through the helpers (they convert a file from before), and none looks a position up in the marks"
+
+    # given / when
+    local b="$BIN_DIR"
+
+    # then
+    check "agent-state" '! grep -qE ">+ *\"\\\$UNREAD_FILE\"" "$b/agent-state"'
+    check "agent-sessions-mark-unread" '! grep -qE ">+ *\"\\\$UNREAD_FILE\"" "$b/agent-sessions-mark-unread"'
+    check "agent-thaw" '! grep -qE ">+ *\"\\\$UNREAD_FILE\"" "$b/agent-thaw"'
+    check "agent-status-bar" '! grep -q "save_json(UNREAD_FILE" "$b/agent-status-bar"'
+    check "agent-sessions-tui" '! grep -q "_UNREAD_FILE.write_text" "$b/agent-sessions-tui"'
+    check "unread-protected.json: agent-sessions-mark-unread" '! grep -qE ">+ *\"\\\$PROTECTED_FILE\"" "$b/agent-sessions-mark-unread"'
+    check "unread-protected.json: agent-status-bar" '! grep -q "save_json(UNREAD_PROTECTED_FILE" "$b/agent-status-bar"'
+    check "the status bar and the TUI import update_unread" \
+        'grep -qE "^from agent_sessions_common import .*\bupdate_unread\b" "$b/agent-status-bar" &&
+         grep -qE "^from agent_sessions_common import .*\bupdate_unread\b" "$b/agent-sessions-tui"'
+
+    # the readers: the files' paths only in the helpers; marks are pane ids, never a target
+    local tool readers="agent-state agent-sessions-mark-unread agent-thaw agent-status-bar agent-sessions-tui agent-next agent-notify agent-freeze swarm-sessions agent-doctor"
+    for tool in $readers; do
+        check "$tool names neither file (it reads them through unread_panes / unread_marks)" \
+            '! grep -qE "(/|\")unread(-protected)?\.json\"|\b_?UNREAD_FILE\b|load_json\(UNREAD_PROTECTED_FILE" "$b/$tool"'
+        check "$tool looks no target up in the marks" \
+            '! grep -qE -- "--arg t \"\\\$(tmux_)?target\"|\btarget\)? in [A-Za-z_.]*unread" "$b/$tool"'
+    done
+}
+
+run_suite "agent-unread tests" "$@"

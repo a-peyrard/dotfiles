@@ -1,0 +1,396 @@
+# agent-test-lib — shared harness for the agent-tooling test suites (F0). Sourced, not run:
+#
+#   BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+#   . "$BIN_DIR/agent-test-lib"
+#   scenario_it_does_x() { ...; check "desc" '<expr>'; }
+#   run_suite "x tests" "$@"
+#
+# Provides:
+#   SWARM_ROOT, LEGACY_SWARM_ROOT  exported: swarm state roots of the suite's own (temp, removed
+#                         on exit), so no suite touches ~/.cache/agent-sessions/swarm or /tmp/swarm
+#   pass / fail / check <desc> <expr>   count results (<expr> is eval'ed, output hidden);
+#                         the ✓/✗ are green/red on a terminal, or when the runner asks
+#                         (AGENT_TEST_COLOR=1, then unset: what the suite runs stays plain),
+#                         never with NO_COLOR. Summary lines start plain (the runner parses them).
+#   wait_for <expr> [tries=20] [interval=0.3]   true once <expr> holds
+#   tty_run <command> [args...]   run it on a terminal (script's pty), its output on stdout:
+#                         GNU script -qec on Linux, BSD script -q /dev/null on macOS (no -c,
+#                         and the ^D it echoes first dropped); script's exit code
+#   under_init <pid>      true when init adopted <pid>: its parent is PID 1 or a systemd
+#                         (swarm-reap's rule). systemd --user is a subreaper: under
+#                         tmux.service, what leaves a pane goes to it, not to PID 1 (R2).
+#   jqe [--arg n v | --argjson n v]... <filter> [file...]   jq -e on the last JSON value of
+#                         the input, but empty input fails (jq 1.6's -e exits 0 on it, so a
+#                         writer leaving an empty file passed every check). Use it, not jq -e.
+#   private_tmux <name>   PATH shim: bare `tmux` (in the suite and in every tool it runs)
+#                         talks to a private server `tmux -L <name>-<pid> -f /dev/null`,
+#                         never to yours, and without your ~/.tmux.conf. The real binary
+#                         stays in REAL_TMUX; the socket name in TEST_TMUX_SOCK. On exit
+#                         every pane's process tree is killed, then what left those trees
+#                         (its environment still names this server), then the server.
+#                         Inside panes, tmux reaches the private server through $TMUX, and
+#                         zsh startup rewrites PATH: a PATH-based fake doesn't reach what a
+#                         pane runs (export it in a running shell, or run a command pane).
+#   private_tmux_reset    kill the private server mid-suite and wait until the next tmux call
+#                         starts a fresh one: its pid gone, its socket removed (on a dev server a
+#                         stale socket makes the next server exit at once: "server exited
+#                         unexpectedly")
+#   fake_clients <dir> [<epoch>...]   <dir>/tmux: the private tmux, except that list-clients
+#                         prints one given client_activity per line (none: no client attached),
+#                         whatever its -F. Put <dir> first on PATH for the tool under test.
+#   fake_remote <alias>   a second devserver, after private_tmux: FAR_ROOT/bin/tmux-remote
+#                         routes <alias> to its own tmux server (FAR_TMUX runs it, with a
+#                         session "main"); what runs there (exec, and every pane of that
+#                         server) has its own swarm roots, SWARM_ROOT=FAR_ROOT/swarm and
+#                         LEGACY_SWARM_ROOT=FAR_ROOT/legacy, and sees FAR_ROOT/stray as /tmp/swarm
+#                         (a mount namespace, `unshare -rm`: a tool still naming /tmp/swarm writes
+#                         where no test looks; the macOS laptop has no unshare: the roots alone). Like ssh, a call to <alias> reads all of its stdin,
+#                         and exec forwards it. Any other alias is this host. Put
+#                         FAR_ROOT/bin first on PATH for the tool under test. Torn down on exit.
+#   fake_macos_ps <dir>   <dir>/ps: the real ps, its comm column reprinted the way macOS's ps
+#                         prints it: the executable's full path (/usr/local/bin/<name>), and
+#                         the tmux server without its "tmux: server" title (/usr/local/bin/
+#                         tmux). Handles -o lists ending in comm (-eo pid=,ppid=,comm=,
+#                         -o ppid=,comm= -p N, -o comm= -p N). Put <dir> first on PATH.
+#   record_worker <panes.txt> <id> <name> <server> <pane> [<tmux>]   swarm-spawn's record of a
+#                         worker, for a stand-in pane: its line in panes.txt, and the pane tagged
+#                         @swarm_worker <id>/<name> on that host's tmux (<tmux>, default this
+#                         one's), which the tools check before acting on a pane panes.txt names
+#   run_suite <title> "$@"   the runner: no args = every scenario_* (live_* ones only with
+#                            AGENT_TEST_LIVE=1, so don't start other names with live_),
+#                            <name>... = those scenarios in that order (an unknown one exits 1
+#                            before any runs), --list, --help (prints the suite's header
+#                            comment), --check-host (can this host run it? see
+#                            suite_check_host). One summary; exit code = failed checks.
+#   suite_check_host      optional, define it in the suite: for --check-host, print
+#                         "ready", or what's missing on stderr and return 1. Without it,
+#                         --check-host prints "ready". agent-sessions-test asks local
+#                         suites before running them.
+#   suite_setup           optional, define it in the suite: runs once, before the first
+#                         scenario (not for --list, --help or an unknown name). A failing
+#                         command in it aborts the suite (suites run under set -e).
+#   suite_teardown        optional, define it in the suite: runs on every exit (--list and
+#                         --help too, so guard on what suite_setup made), before the private
+#                         server is killed.
+#
+# Sourcing it also unsets a swarm worker's SWARM_ID, SWARM_NAME, SWARM_DIR, SWARM_LAUNCHER and
+# SWARM_QUIET: a suite run from a worker stays out of its swarm. And it puts its own dir (the
+# suite's bin) first on PATH: a worktree's suite calls that worktree's tools by name, not
+# ~/.local/bin's (shims the suite adds later still come first; a pane's zsh puts
+# ~/.local/bin back first for what it runs).
+
+PASSED=0
+FAILED=0
+ERRORS=""
+
+# Run from a swarm worker, a suite would hand the worker's identity to the hooks it tests
+# (swarm-hook-session-end would signal the real master, or bail as the launcher's)
+unset SWARM_ID SWARM_NAME SWARM_DIR SWARM_LAUNCHER SWARM_QUIET
+
+# The tools beside the lib come first: run as <worktree>/bin/swarm-test, a suite that calls
+# swarm-wait by name had tested the live copy (2026-10-29)
+PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd):$PATH"
+
+if [ -z "${NO_COLOR:-}" ] && { [ -t 1 ] || [ "${AGENT_TEST_COLOR:-}" = 1 ]; }; then
+    _OK=$'\e[32m✓\e[0m' _KO=$'\e[31m✗\e[0m'
+else
+    _OK="✓" _KO="✗"
+fi
+unset AGENT_TEST_COLOR
+
+pass() { PASSED=$((PASSED + 1)); echo "  $_OK $1"; }
+fail() { FAILED=$((FAILED + 1)); ERRORS="${ERRORS}\n  $_KO $1"; echo "  $_KO $1"; }
+check() {
+    local desc="$1"; shift
+    if eval "$@" >/dev/null 2>&1; then pass "$desc"; else fail "$desc"; fi
+}
+
+jqe() {
+    local opts=()
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --arg|--argjson) opts+=("$1" "$2" "$3"); shift 3 ;;
+            *) break ;;
+        esac
+    done
+    local filter="$1"; shift
+    jq -se ${opts[@]+"${opts[@]}"} "length > 0 and (last | $filter)" "$@" >/dev/null
+}
+
+tty_run() {
+    # BSD script, its stdin not a terminal, reads EOF and passes a ^D into the pty, which echoes
+    # "^D" and two backspaces before the output: dropped (GNU script has none), its exit code kept
+    local bs; bs=$(printf '\b')
+    if [ "$(uname)" = Darwin ]; then
+        script -q /dev/null "$@"
+    else
+        script -qec "$(printf '%q ' "$@")" /dev/null
+    fi | LC_ALL=C sed "1s/^\^D$bs$bs//"
+    return "${PIPESTATUS[0]}"
+}
+
+wait_for() {
+    local cmd="$1" max="${2:-20}" interval="${3:-0.3}" attempts=0
+    while [ $attempts -lt $max ]; do
+        if eval "$cmd" >/dev/null 2>&1; then return 0; fi
+        sleep "$interval"
+        attempts=$((attempts + 1))
+    done
+    return 1
+}
+
+under_init() {
+    local ppid
+    ppid=$(ps -o ppid= -p "$1" 2>/dev/null | tr -d ' ')
+    [ "$ppid" = 1 ] || [ "$(ps -o comm= -p "$ppid" 2>/dev/null)" = systemd ]
+}
+
+REAL_TMUX=""
+TEST_TMUX_SOCK=""
+TEST_TMUX_BIN=""
+
+private_tmux() {
+    REAL_TMUX="$(command -v tmux)"
+    TEST_TMUX_SOCK="$1-$$"
+    TEST_TMUX_BIN="$(mktemp -d)"
+    printf '#!/bin/bash\nexec %q -L %q -f /dev/null "$@"\n' "$REAL_TMUX" "$TEST_TMUX_SOCK" > "$TEST_TMUX_BIN/tmux"
+    chmod +x "$TEST_TMUX_BIN/tmux"
+    export PATH="$TEST_TMUX_BIN:$PATH"
+}
+
+private_tmux_reset() {
+    local pid
+    pid=$(tmux display-message -p '#{pid}' 2>/dev/null || true)
+    tmux kill-server 2>/dev/null || true
+    if [ -n "$pid" ]; then wait_for "[ ! -e /proc/$pid ]" 100 0.1 || true; fi
+    rm -f "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$TEST_TMUX_SOCK"
+}
+
+fake_clients() {
+    local dir="$1"; shift
+    mkdir -p "$dir"
+    : > "$dir/clients"
+    if [ $# -gt 0 ]; then printf '%s\n' "$@" > "$dir/clients"; fi
+    printf '#!/bin/bash\nif [ "$1" = list-clients ]; then cat %q; exit 0; fi\nexec %q "$@"\n' \
+        "$dir/clients" "$TEST_TMUX_BIN/tmux" > "$dir/tmux"
+    chmod +x "$dir/tmux"
+}
+
+# fake_meminfo <file> <percent|none> — a /proc/meminfo whose swap is <percent> used (none: no
+# swap at all), for AGENT_SWAP_MEMINFO (agent_swap.py); written whole, then renamed in
+fake_meminfo() {
+    local total=1000000 used="$2"
+    if [ "$used" = none ]; then total=0 used=0; fi
+    printf 'MemTotal:       65536000 kB\nMemAvailable:   32768000 kB\nSwapCached:            0 kB\nSwapTotal:      %8d kB\nSwapFree:       %8d kB\n' \
+        "$total" $(( total * (100 - used) / 100 )) > "$1.new"
+    mv "$1.new" "$1"
+}
+
+FAR_ROOT=""
+FAR_TMUX=""
+
+fake_macos_ps() {
+    mkdir -p "$1"
+    { printf '#!/usr/bin/env python3\nREAL = "%s"\n' "$(command -v ps)"; cat <<'MACPS'; } > "$1/ps"
+# A fake ps (agent-test-lib's fake_macos_ps): comm as macOS prints it, a full path; the tmux
+# server untitled.
+import subprocess, sys
+args = sys.argv[1:]
+spec = next((args[i + 1] for i, a in enumerate(args[:-1]) if a in ("-o", "-eo")), "")
+fields = [f.rstrip("=") for f in spec.split(",") if f]
+p = subprocess.run([REAL] + args, capture_output=True, text=True)
+if not fields or fields[-1] != "comm":
+    sys.stdout.write(p.stdout); sys.exit(p.returncode)
+n = len(fields) - 1
+for line in p.stdout.splitlines():
+    parts = line.split(None, n)
+    if len(parts) <= n:
+        print(line); continue
+    comm = parts[n].strip()
+    comm = "tmux" if comm == "tmux: server" else comm
+    print(" ".join(parts[:n] + [comm if comm.startswith("/") else "/usr/local/bin/" + comm]))
+sys.exit(p.returncode)
+MACPS
+    chmod +x "$1/ps"
+}
+
+fake_remote() {
+    local alias="$1"
+    FAR_ROOT="$(mktemp -d)"
+    FAR_TMUX="$FAR_ROOT/far-bin/tmux"
+    mkdir -p "$FAR_ROOT/swarm" "$FAR_ROOT/legacy" "$FAR_ROOT/stray" "$FAR_ROOT/far-bin" "$FAR_ROOT/bin" /tmp/swarm
+    # Its tmux: an explicit socket (-L would pick another dir inside the namespace, uid 0 there)
+    printf '#!/bin/bash\nexec %q -S %q -f /dev/null "$@"\n' "$REAL_TMUX" "$FAR_ROOT/tmux.sock" > "$FAR_TMUX"
+    # on-far <cmd>…: run a command there, its tmux first on PATH, its swarm roots its own
+    # (FAR_ROOT/swarm, FAR_ROOT/legacy); its /tmp/swarm is FAR_ROOT/stray, where nothing looks,
+    # so a tool still naming /tmp/swarm fails its test
+    # (without unshare, on the macOS laptop: its roots alone, no namespace: there the stray guard
+    # is the devservers' runs' to keep)
+    printf '#!/bin/bash\nexport PATH=%q:"$PATH" SWARM_ROOT=%q LEGACY_SWARM_ROOT=%q\ncommand -v unshare >/dev/null || exec "$@"\nexec unshare -rm bash -c %q %q "$@"\n' \
+        "$FAR_ROOT/far-bin" "$FAR_ROOT/swarm" "$FAR_ROOT/legacy" 'mount --bind "$0" /tmp/swarm && exec "$@"' "$FAR_ROOT/stray" \
+        > "$FAR_ROOT/far-bin/on-far"
+    { printf '#!/bin/bash\nfar=%q root=%q\n' "$alias" "$FAR_ROOT"; cat <<'EOF'; } > "$FAR_ROOT/bin/tmux-remote"
+# A fake tmux-remote (agent-test-lib's fake_remote): $far is another host.
+spool() { local f; f=$(mktemp); [ -t 0 ] || timeout 0.2 cat > "$f"; echo "$f"; }  # ssh reads its stdin
+while [ "${1:-}" = --timeout ]; do shift 2; done
+case "${1:-}" in
+    --server)
+        if [ "$2" = "$far" ]; then rm -f "$(spool)"; shift 2; exec "$root/far-bin/tmux" "$@"; fi
+        shift 2; exec tmux "$@" ;;
+    exec)
+        if [ "$2" = "$far" ]; then
+            in=$(spool); rc=0
+            "$root/far-bin/on-far" bash -c "$3" < "$in" || rc=$?
+            rm -f "$in"; exit $rc
+        fi
+        exec bash -c "$3" ;;
+    resolve-pane)
+        if [ "${2%%:*}" = "$far" ]; then printf '%s\tfar.host\t%s\n' "$far" "${2#*:}"
+        else printf 'local\tthis.host\t%s\n' "${2#*:}"; fi ;;
+    *) exec tmux "$@" ;;
+esac
+EOF
+    chmod +x "$FAR_TMUX" "$FAR_ROOT/far-bin/on-far" "$FAR_ROOT/bin/tmux-remote"
+    # Started there, the server's panes are there too
+    "$FAR_ROOT/far-bin/on-far" tmux new-session -d -s main -x 150 -y 40
+}
+
+record_worker() {
+    echo "$3:$4:$5" >> "$1"
+    "${6:-tmux}" set -p -t "$5" @swarm_worker "$2/$3"
+}
+
+# _kill_tree <pid> — SIGKILL a process and all its descendants.
+_kill_tree() {
+    local all="$1" frontier="$1" next pid
+    while [ -n "$frontier" ]; do
+        next=""
+        for pid in $frontier; do
+            next+=" $(ps -eo pid=,ppid= | awk -v p="$pid" '$2 == p { print $1 }')"
+        done
+        frontier=$(echo $next)
+        all+=" $frontier"
+    done
+    kill -KILL $all 2>/dev/null || true
+}
+
+# _kill_strays <socket> — SIGKILL what a private server started that left its panes' trees:
+# a process init adopted (an nvim server whose TUI quit, an agent that ignored SIGHUP) is
+# no pane's descendant, but its environment still has TMUX=<this server's socket>,…
+_kill_strays() {
+    local sock="$1" f pids=""
+    for f in $(grep -lzs -- "^TMUX=${sock//./\\.}," /proc/[0-9]*/environ 2>/dev/null); do
+        f="${f#/proc/}"; pids+=" ${f%/environ}"
+    done
+    if [ -n "$pids" ]; then kill -KILL $pids 2>/dev/null || true; fi
+}
+
+_IN_SETUP=0
+
+# Swarm state (agent-hooks-lib's swarm_dir): a root and a legacy root of the suite's own, never
+# the user's ~/.cache/agent-sessions/swarm or /tmp/swarm; exported before any tmux server, so
+# every pane has them
+TEST_SWARM_HOME="$(mktemp -d)"
+export SWARM_ROOT="$TEST_SWARM_HOME/root" LEGACY_SWARM_ROOT="$TEST_SWARM_HOME/legacy"
+
+_test_exit() {
+    [ "$_IN_SETUP" = 1 ] && echo "suite_setup failed: no scenario ran" >&2
+    if declare -F suite_teardown >/dev/null; then suite_teardown || true; fi
+    rm -rf "$TEST_SWARM_HOME"
+    # kill-server only SIGHUPs the panes; claude and muse ignore that and
+    # would keep running, detached (N18). Kill every pane's tree first.
+    local pane_pid
+    if [ -n "$FAR_ROOT" ]; then
+        for pane_pid in $("$FAR_TMUX" list-panes -a -F '#{pane_pid}' 2>/dev/null); do
+            _kill_tree "$pane_pid"
+        done
+        _kill_strays "$FAR_ROOT/tmux.sock"
+        "$FAR_TMUX" kill-server 2>/dev/null || true
+        rm -rf "$FAR_ROOT"
+    fi
+    if [ -n "$TEST_TMUX_SOCK" ]; then
+        for pane_pid in $("$REAL_TMUX" -L "$TEST_TMUX_SOCK" list-panes -a -F '#{pane_pid}' 2>/dev/null); do
+            _kill_tree "$pane_pid"
+        done
+        _kill_strays "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$TEST_TMUX_SOCK"
+        "$REAL_TMUX" -L "$TEST_TMUX_SOCK" kill-server 2>/dev/null || true
+        rm -f "${TMUX_TMPDIR:-/tmp}/tmux-$(id -u)/$TEST_TMUX_SOCK"
+        rm -rf "$TEST_TMUX_BIN"
+    fi
+}
+trap _test_exit EXIT
+
+_scenarios() { declare -F | awk '$3 ~ /^scenario_/ { print substr($3, 10) }'; }
+
+list_scenarios() {
+    echo "Available scenarios:"
+    _scenarios | sed 's/^/  /'
+}
+
+_known_or_exit() {
+    local name
+    for name in "$@"; do
+        declare -F "scenario_$name" >/dev/null && continue
+        echo "Unknown scenario: $name" >&2
+        list_scenarios >&2
+        exit 1
+    done
+}
+
+run_scenario() {
+    _known_or_exit "$1"
+    echo ""
+    "scenario_$1"
+}
+
+_suite_setup() {
+    declare -F suite_setup >/dev/null || return 0
+    _IN_SETUP=1
+    suite_setup
+    _IN_SETUP=0
+}
+
+run_suite() {
+    local title="$1"; shift
+    case "${1:-}" in
+        -h|--help) sed -n '2,/^$/{/^$/d;s/^# \{0,1\}//;p}' "$0"; exit 0 ;;
+        --check-host)
+            if declare -F suite_check_host >/dev/null; then suite_check_host; exit; fi
+            echo ready; exit 0 ;;
+    esac
+
+    echo "$title"
+    echo "${title//?/=}"
+
+    if [ "${1:-}" = "--list" ]; then
+        list_scenarios
+        exit 0
+    fi
+
+    if [ $# -gt 0 ]; then
+        _known_or_exit "$@"
+        _suite_setup
+        local name
+        for name in "$@"; do run_scenario "$name"; done
+    else
+        _suite_setup
+        local s skipped=0
+        for s in $(_scenarios); do
+            if [[ "$s" == live_* ]] && [ "${AGENT_TEST_LIVE:-}" != 1 ]; then
+                skipped=$((skipped + 1)); continue
+            fi
+            run_scenario "$s"
+        done
+        [ $skipped -gt 0 ] && { echo ""; echo "Skipped $skipped live scenario(s): they run real agents. Run with AGENT_TEST_LIVE=1."; }
+    fi
+
+    echo ""
+    local total=$((PASSED + FAILED))
+    if [ $FAILED -eq 0 ]; then
+        echo "All $total tests passed $_OK"
+    else
+        echo "$PASSED/$total passed, $FAILED failed $_KO"
+        echo -e "$ERRORS"
+    fi
+    exit $FAILED
+}

@@ -1,0 +1,483 @@
+#!/bin/bash
+# para-status-test — tests for para-status (where each PARA project stands, from its Status block)
+#
+# Usage: para-status-test              Run all scenarios (seconds)
+#        para-status-test <name>...    Run those scenarios, in order
+#        para-status-test --list       List available scenarios
+#        para-status-test --help       This help
+#
+# Exit code = failed checks. Built on agent-test-lib. Each scenario builds its projects in a
+# sandbox root (PARA_STATUS_ROOT): the real ~/gdrive is never read. A real zsh's Tab on project
+# names is tested by agent-completions-test (para_status_completes_project_names).
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+
+COMP_DIR="${AGENT_COMPLETIONS_DIR:-$BIN_DIR/completions}"
+
+suite_setup() { RUN_DIR=$(mktemp -d /tmp/para-status-test-XXXXXX); }
+
+# Runs on every exit, --list and --help too: only undo what suite_setup did
+suite_teardown() {
+    if [ -n "${RUN_DIR:-}" ]; then chmod -R u+w "$RUN_DIR" 2>/dev/null || true; rm -rf "$RUN_DIR"; fi
+}
+
+# new_root — an empty projects root for one scenario, in ROOT
+new_root() { ROOT=$(mktemp -d "$RUN_DIR/root-XXXXXX"); }
+
+days_ago() { date -d "-$1 days" +%F; }
+
+# project <name> — a project folder whose CLAUDE.md is stdin
+project() { mkdir -p "$ROOT/$1"; cat > "$ROOT/$1/CLAUDE.md"; }
+
+# The italic note line under every block's heading (para-status --template's)
+NOTE='_Update this block whenever the phase, next step or what we'"'"'re waiting on changes (a decision, a milestone, a new plan, a handoff, a new blocker), and before a session ends. Template: `para-status --template`._'
+
+# block <date> [phase] — a Status block in the convention's fixed shape, note line included
+block() {
+    printf '## Status (%s)\n%s\n- Phase: %s\n- Last session: %s (handoff-%s.md)\n- Next: the next step\n- Waiting on: nothing\n' \
+        "$1" "$NOTE" "${2:-analysis}" "$1" "$1"
+}
+
+# ps_run [args...] — para-status on ROOT; OUT: stdout+stderr, RC: exit code
+OUT="" RC=0
+ps_run() {
+    RC=0
+    OUT=$(PARA_STATUS_ROOT="$ROOT" "$BIN_DIR/para-status" "$@" 2>&1) || RC=$?
+}
+
+# line_of <text> — the output line holding <text> (fixed string)
+line_of() { grep -F -- "$1" <<<"$OUT" | head -1; }
+
+# ============================================================================
+# Scenarios
+# ============================================================================
+
+scenario_prints_each_block_with_its_date_and_age() {
+    echo "Scenario: every project's Status block, under a line with its name, date and age in days"
+
+    # given
+    new_root
+    local d2; d2=$(days_ago 2)
+    { echo "# Alpha"; echo; echo "Intro."; echo; block "$d2" "drafting the plan"; echo; echo "## Rest"; } | project alpha
+    { echo "# Beta"; echo; block "$(days_ago 0)"; } | project beta
+
+    # when
+    ps_run
+
+    # then
+    check "exit 0 (got $RC)" '[ "$RC" = 0 ]'
+    check "alpha's line: name, date, age (got: $(line_of alpha))" \
+        '[[ "$(line_of alpha)" == *"alpha  $d2 (2d)"* ]]'
+    check "a fresh block has no ⚠" '[[ "$(line_of alpha)" != *"⚠"* ]]'
+    check "the block's bullets follow, indented" 'grep -qx "    - Phase: drafting the plan" <<<"$OUT"'
+    check "all four bullets" '[ "$(grep -c "^    - " <<<"$OUT")" = 8 ]'
+    check "what follows the block isn't printed" '! grep -q "Rest" <<<"$OUT"'
+    check "beta too, 0d" '[[ "$(line_of beta)" == *"(0d)"* ]]'
+    check "alpha before beta" '[ "$(grep -n alpha <<<"$OUT" | head -1 | cut -d: -f1)" -lt "$(grep -n beta <<<"$OUT" | head -1 | cut -d: -f1)" ]'
+}
+
+scenario_flags_a_block_older_than_7_days() {
+    echo "Scenario: a block older than 7 days gets a ⚠; one of exactly 7 days doesn't"
+
+    # given
+    new_root
+    block "$(days_ago 8)" | project old
+    block "$(days_ago 7)" | project week
+
+    # when
+    ps_run
+
+    # then
+    check "8 days: ⚠ (got: $(line_of old))" '[[ "$(line_of old)" == "⚠ old  "*"(8d)"* ]]'
+    check "7 days: no ⚠ (got: $(line_of week))" '[[ "$(line_of week)" == "  week  "*"(7d)"* ]]'
+    check "the summary counts it" 'grep -q "2 projects: 1 stale, 0 without a Status block" <<<"$OUT"'
+}
+
+scenario_flags_a_project_without_a_block() {
+    echo "Scenario: a project with no Status block gets a ⚠: an old-style '## Status' section, no note (AGENTS.md or CLAUDE.md), a fenced example, a heading without a date"
+
+    # given
+    new_root
+    printf '# Old\n\n## Status\nACTIVE: v1 shipped\n' | project old-style
+    mkdir -p "$ROOT/no-claude-md"
+    { echo "# Docs"; echo; echo '```'; block 2026-10-21; echo '```'; } | project fenced
+    printf '# Undated\n\n## Status: Working\n- Phase: x\n' | project undated
+
+    # when
+    ps_run
+
+    # then
+    local p
+    for p in old-style no-claude-md fenced undated; do
+        check "$p: ⚠ no Status block (got: $(line_of "$p"))" '[ "$(line_of "$p  ")" = "⚠ $p  no Status block" ]'
+    done
+    check "nothing of theirs printed" '! grep -q "Phase\|ACTIVE" <<<"$OUT"'
+    check "exit 0 (got $RC)" '[ "$RC" = 0 ]'
+}
+
+scenario_it_reads_agents_md_first_then_claude_md() {
+    echo "Scenario: a project's note is its AGENTS.md, else its CLAUDE.md (the PARA notes' rename, 2026-11-09): only AGENTS.md, only CLAUDE.md, both (AGENTS.md wins); --full's Start here comes from the same note"
+
+    # given
+    new_root
+    mkdir -p "$ROOT/agents-only" "$ROOT/both"
+    { block "$(days_ago 1)" "from AGENTS.md"; echo; echo "Start here: agents handoff."; } > "$ROOT/agents-only/AGENTS.md"
+    block "$(days_ago 2)" "from CLAUDE.md" | project claude-only
+    { block "$(days_ago 1)" "both: AGENTS.md"; echo; echo "Start here: the AGENTS.md one."; } > "$ROOT/both/AGENTS.md"
+    { block "$(days_ago 30)" "both: CLAUDE.md"; echo; echo "Start here: the CLAUDE.md one."; } > "$ROOT/both/CLAUDE.md"
+
+    # when
+    ps_run --full
+
+    # then
+    check "exit 0 (got $RC)" '[ "$RC" = 0 ]'
+    check "only AGENTS.md: its block" 'grep -qx "    - Phase: from AGENTS.md" <<<"$OUT"'
+    check "only CLAUDE.md: its block" 'grep -qx "    - Phase: from CLAUDE.md" <<<"$OUT"'
+    check "both: AGENTS.md wins, fresh" 'grep -qx "    - Phase: both: AGENTS.md" <<<"$OUT" && ! grep -q "both: CLAUDE.md" <<<"$OUT" && [[ "$(line_of "  both  ")" == *"(1d)" ]]'
+    check "Start here from the same note" 'grep -qx "    Start here: agents handoff." <<<"$OUT" && grep -qx "    Start here: the AGENTS.md one." <<<"$OUT" && ! grep -q "the CLAUDE.md one" <<<"$OUT"'
+    check "the summary: 3 projects, nothing missing" 'tail -1 <<<"$OUT" | grep -q "^3 projects: 0 stale, 0 without a Status block"'
+}
+
+scenario_the_block_ends_at_its_first_blank_line() {
+    echo "Scenario: the block is its heading's lines up to the first blank line, so the paragraph right after it isn't part of it; a wrapped bullet keeps its continuation"
+
+    # given
+    new_root
+    {
+        echo "# Gamma"; echo; echo "Intro."; echo
+        echo "## Status ($(days_ago 1))"
+        echo "- Phase: a long phase that"
+        echo "  wraps onto a second line"
+        echo "- Next: x"
+        echo
+        echo "**Start here:** the handoff."
+    } | project gamma
+
+    # when
+    ps_run
+
+    # then
+    check "the continuation line is printed" 'grep -qx "      wraps onto a second line" <<<"$OUT"'
+    check "the paragraph after the blank line isn't" '! grep -q "Start here" <<<"$OUT"'
+}
+
+scenario_the_pattern_is_a_case_insensitive_regex_on_the_folder_name() {
+    echo "Scenario: para-status PATTERN shows only the folders whose name matches it (case-insensitive regex)"
+
+    # given
+    new_root
+    local p
+    for p in linnet plover nightjar; do block "$(days_ago 1)" | project "$p"; done
+
+    # when/then: a fixed string, case-insensitive
+    ps_run LINN
+    check "LINN: linnet (got: $(head -1 <<<"$OUT"))" '[ -n "$(line_of linnet)" ]'
+    check "LINN: not the others" '[ -z "$(line_of plover)" ] && [ -z "$(line_of nightjar)" ]'
+
+    # when/then: a regex
+    ps_run '^(p|n)'
+    check "^(p|n): plover and nightjar" '[ -n "$(line_of plover)" ] && [ -n "$(line_of nightjar)" ]'
+    check "^(p|n): not linnet" '[ -z "$(line_of linnet)" ]'
+
+    # when/then: no match
+    ps_run zzz
+    check "no match: exit 1 (got $RC)" '[ "$RC" = 1 ]'
+    check "no match: says so (got: $OUT)" 'grep -q "no project matches" <<<"$OUT"'
+
+    # when/then: not a regex
+    ps_run '('
+    check "invalid regex: exit 2 (got $RC)" '[ "$RC" = 2 ]'
+
+    # when/then: one match, one project
+    ps_run night
+    check "the summary says 1 project (got: $(tail -1 <<<"$OUT"))" '[ "$(tail -1 <<<"$OUT")" = "1 project: 0 stale, 0 without a Status block" ]'
+}
+
+scenario_stale_shows_only_stale_or_missing_blocks() {
+    echo "Scenario: --stale shows only the stale blocks and the projects without one"
+
+    # given
+    new_root
+    block "$(days_ago 1)" | project fresh
+    block "$(days_ago 30)" | project stale
+    printf '# Missing\n' | project missing
+
+    # when
+    ps_run --stale
+
+    # then
+    check "stale shown" '[ -n "$(line_of stale)" ]'
+    check "missing shown" '[ -n "$(line_of missing)" ]'
+    check "fresh not shown" '[ -z "$(line_of fresh)" ]'
+    check "with a pattern too: --stale st" 'ps_run --stale st && [ -n "$(line_of stale)" ] && [ -z "$(line_of missing)" ]'
+}
+
+scenario_recent_shows_only_blocks_updated_lately() {
+    echo "Scenario: --recent shows only the blocks dated today or yesterday; --recent 2d / 1w widen it; a pattern still applies; --recent with --stale is a usage error"
+
+    # given
+    new_root
+    block "$(days_ago 0)" | project today
+    block "$(days_ago 1)" | project yesterday
+    block "$(days_ago 2)" | project twodays
+    block "$(days_ago 10)" | project tendays
+    printf '# Missing\n' | project missing
+
+    # when/then: the default, one day
+    ps_run --recent
+    check "exit 0 (got $RC)" '[ "$RC" = 0 ]'
+    check "today and yesterday shown" '[ -n "$(line_of " today ")" ] && [ -n "$(line_of yesterday)" ]'
+    check "two days ago, ten days ago and no block: not shown" \
+        '[ -z "$(line_of twodays)" ] && [ -z "$(line_of tendays)" ] && [ -z "$(line_of missing)" ]'
+    check "the summary counts them (got: $(tail -1 <<<"$OUT"))" 'tail -1 <<<"$OUT" | grep -q "2 updated in the last 1d"'
+
+    # when/then: wider ranges
+    ps_run --recent 2d
+    check "--recent 2d: two days ago too" '[ -n "$(line_of twodays)" ] && [ -z "$(line_of tendays)" ]'
+    ps_run --recent 1w
+    check "--recent 1w: up to seven days" '[ -n "$(line_of twodays)" ] && [ -z "$(line_of tendays)" ] && tail -1 <<<"$OUT" | grep -q "3 updated in the last 1w"'
+
+    # when/then: a pattern after it, and the clash with --stale
+    ps_run --recent yest
+    check "--recent yest: the pattern applies" '[ -n "$(line_of yesterday)" ] && [ -z "$(line_of " today ")" ]'
+    ps_run --recent --stale
+    check "--recent --stale: exit 2 (got $RC)" '[ "$RC" = 2 ]'
+}
+
+scenario_colour_on_a_terminal_only() {
+    echo "Scenario: colour only on a terminal (PARA_STATUS_COLOR=1 stands in for one), never piped or with NO_COLOR: the project name bold yellow, a stale or missing project's ⚠ rose, the labels coloured; without its colour codes the text is the plain output"
+
+    # given
+    new_root
+    block "$(days_ago 1)" | project fresh
+    block "$(days_ago 30)" | project stale
+    printf '# Missing\n' | project missing
+    local esc=$'\e' plain coloured
+
+    # when
+    ps_run; plain="$OUT"
+    OUT=$(PARA_STATUS_ROOT="$ROOT" PARA_STATUS_COLOR=1 "$BIN_DIR/para-status" 2>&1); coloured="$OUT"
+
+    # then
+    check "piped: no colour codes" '! grep -q "$esc" <<<"$plain"'
+    check "a terminal: colour codes" 'grep -q "$esc" <<<"$coloured"'
+    check "the project name bold yellow" 'grep -qF "${esc}[1;38;2;229;192;123mfresh" <<<"$coloured"'
+    check "a stale project's ⚠ rose" 'grep -F "stale" <<<"$coloured" | grep -qF "${esc}[38;2;192;112;136m⚠"'
+    check "a missing block's ⚠ rose" 'grep -F "missing" <<<"$coloured" | grep -qF "${esc}[38;2;192;112;136m⚠"'
+    check "\"Waiting on\" gold" 'grep -qF "${esc}[38;2;212;160;96mWaiting on:" <<<"$coloured"'
+    check "without its colour codes, the plain output" '[ "$(sed "s/${esc}\[[0-9;]*m//g" <<<"$coloured")" = "$plain" ]'
+    local no_colour; no_colour=$(PARA_STATUS_ROOT="$ROOT" PARA_STATUS_COLOR=1 NO_COLOR=1 "$BIN_DIR/para-status" 2>&1)
+    check "NO_COLOR wins over PARA_STATUS_COLOR" '! grep -q "$esc" <<<"$no_colour"'
+}
+
+scenario_full_adds_the_start_here_paragraph() {
+    echo "Scenario: --full also prints the 'Start here' line with its wrapped continuation, up to the next list item, blank line or heading; a project without one says so"
+
+    # given: a bullet form with a continuation, then another bullet
+    new_root
+    {
+        echo "# Delta"; echo; echo "Intro."; echo; block "$(days_ago 1)"; echo
+        echo "- **Status:** old status"
+        echo "- **Start here:** \`plan.md\` (TL;DR at top). It"
+        echo "  continues here."
+        echo "- **Other:** not this"
+    } | project delta
+    # and a paragraph form, without a block
+    { echo "# Eps"; echo; echo "Start here: [handoff.md](handoff.md) (status,"; echo "live state)."; echo; echo "More."; } | project eps
+    # and none at all
+    block "$(days_ago 1)" | project zeta
+
+    # when
+    ps_run --full
+
+    # then
+    check "delta's Start here line" 'grep -qxF "    - **Start here:** \`plan.md\` (TL;DR at top). It" <<<"$OUT"'
+    check "with its continuation" 'grep -qxF "      continues here." <<<"$OUT"'
+    check "not the next bullet" '! grep -q "Other" <<<"$OUT"'
+    check "eps: paragraph form, both lines" 'grep -qxF "    Start here: [handoff.md](handoff.md) (status," <<<"$OUT" && grep -qxF "    live state)." <<<"$OUT"'
+    check "eps: not the next paragraph" '! grep -q "More" <<<"$OUT"'
+    check "zeta: says there is none" 'grep -qF "(no \"Start here\" line)" <<<"$OUT"'
+    check "without --full: no Start here" 'ps_run && ! grep -q "Start here" <<<"$OUT"'
+}
+
+scenario_it_never_writes() {
+    echo "Scenario: para-status is read-only: it works on a read-only tree and leaves it unchanged"
+
+    # given
+    new_root
+    block "$(days_ago 3)" | project ro
+    printf '# Missing\n' | project missing
+    local before after
+    before=$(cd "$ROOT" && find . -printf '%p %s %T@\n' | sort)
+    chmod -R a-w "$ROOT"
+
+    # when
+    ps_run --full
+
+    # then
+    after=$(cd "$ROOT" && find . -printf '%p %s %T@\n' | sort)
+    check "exit 0 on a read-only tree (got $RC)" '[ "$RC" = 0 ]'
+    check "nothing added, changed or touched" '[ "$before" = "$after" ]'
+    chmod -R u+w "$ROOT"
+}
+
+scenario_it_runs_on_the_mac() {
+    echo "Scenario: on the Mac, where /bin/bash is 3.2 (no mapfile): it runs under the bash PATH finds (#!/usr/bin/env bash, like the agent tooling), and needs no bash-4 builtin ('better sync' on the Mac: 'line 139: mapfile: command not found', 2026-10-30)"
+
+    # given: two projects; a bash first on PATH that logs each run, then runs the real one
+    new_root
+    block "$(days_ago 1)" "on the Mac" | project mac
+    printf '# Missing\n' | project missing
+    local fake="$RUN_DIR/fake-bash" out rc=0
+    mkdir -p "$fake"
+    printf '#!/bin/sh\necho ran >> %q\nexec %q "$@"\n' "$RUN_DIR/bash-ran" "$(command -v bash)" > "$fake/bash"
+    chmod +x "$fake/bash"
+
+    # when: run as a command, PATH's bash first
+    PATH="$fake:$PATH" PARA_STATUS_ROOT="$ROOT" "$BIN_DIR/para-status" >/dev/null 2>&1 || true
+
+    # then
+    check "PATH's bash ran it" '[ -s "$RUN_DIR/bash-ran" ]'
+
+    # when: in a bash without mapfile and readarray, as macOS's 3.2
+    out=$(PARA_STATUS_ROOT="$ROOT" bash -c 'enable -n mapfile readarray; source "$0"' "$BIN_DIR/para-status" 2>&1) || rc=$?
+
+    # then
+    check "exit 0, no 'command not found' (got $rc: $(grep -m1 "not found" <<<"$out"))" \
+        '[ "$rc" = 0 ] && ! grep -q "command not found" <<<"$out"'
+    check "the block is printed" 'grep -qx "    - Phase: on the Mac" <<<"$out"'
+    check "the project without one is flagged" 'grep -q "missing.*no Status block" <<<"$out"'
+}
+
+scenario_template_prints_the_empty_block_dated_today() {
+    echo "Scenario: --template prints the empty Status block, dated today, with its italic note line"
+
+    # given
+    new_root
+    local expected
+    expected=$(printf '## Status (%s)\n%s\n- Now: …\n- Phase: …\n- Last session: …\n- Next: …\n- Waiting on: …' "$(date +%F)" "$NOTE")
+
+    # when
+    ps_run --template
+
+    # then
+    check "exit 0 (got $RC)" '[ "$RC" = 0 ]'
+    check "exactly the template (got: $(head -1 <<<"$OUT"))" '[ "$OUT" = "$expected" ]'
+}
+
+# priorities <file> — a priorities file (stdin): the board's order
+priorities() { cat > "$1"; }
+
+scenario_board_lists_your_ranked_projects_one_line_each() {
+    echo "Scenario: --board prints the projects of the priorities file in its order, one line each: rank, name, the block's date and age, its Now line (else its first bullet); a line without a folder says so; the projects updated lately but not ranked come after"
+
+    # given: alpha with a Now line (1d), beta without one (10d, stale), gamma without a block, delta
+    # updated today but not ranked; the order: beta, alpha, kestrel (no folder), gamma
+    new_root
+    local d1 d10 order="$RUN_DIR/priorities-$$.md"
+    d1=$(days_ago 1); d10=$(days_ago 10)
+    { echo "# Alpha"; echo; printf '## Status (%s)\n%s\n- Now: shadow at 1 %%, next ramp ~12-03\n  (after the soak)\n- Phase: ramping\n' "$d1" "$NOTE"; } | project alpha
+    { echo "# Beta"; echo; block "$d10" "drafting the plan with a long phase that goes on well past what one board line holds, and more words after that"; } | project beta
+    { echo "# Gamma"; echo; echo "No block."; } | project gamma
+    { echo "# Delta"; echo; block "$(days_ago 0)"; } | project delta
+    priorities "$order" <<'ORDER'
+# My priorities
+
+1. beta — the deploy first
+2. alpha
+3. kestrel
+4. gamma
+ORDER
+
+    # when
+    RC=0; OUT=$(PARA_STATUS_ROOT="$ROOT" PARA_PRIORITIES="$order" "$BIN_DIR/para-status" --board 2>&1) || RC=$?
+
+    # then
+    check "exit 0 (got $RC: $OUT)" '[ "$RC" = 0 ]'
+    check "in the file's order" \
+        '[ "$(grep -oE "^ *[0-9]+ . [a-z]+" <<<"$OUT" | awk "{print \$NF}" | tr "\n" " ")" = "beta alpha kestrel gamma " ]'
+    check "alpha: its date, age and whole Now line (got: $(line_of alpha))" \
+        '[[ "$(line_of alpha)" == *"$d1 (1d)"*"shadow at 1 %, next ramp ~12-03 (after the soak)"* ]]'
+    check "beta: ⚠, its age, its first bullet cut short (got: $(line_of beta))" \
+        '[[ "$(line_of beta)" == *"⚠"*"(10d)"*"Phase: drafting the plan"*"…" ]] && [[ "$(line_of beta)" != *"more words after that"* ]]'
+    check "kestrel: no PARA project" '[[ "$(line_of kestrel)" == *"no PARA project"* ]]'
+    check "gamma: ⚠ no Status block" '[[ "$(line_of gamma)" == *"⚠"*"no Status block"* ]]'
+    check "delta: not ranked, updated lately (got: $(tail -1 <<<"$OUT"))" \
+        '[ "$(tail -1 <<<"$OUT")" = "Not ranked, updated in the last 7 days: delta" ]'
+}
+
+scenario_board_without_a_priorities_file_says_where_to_make_it() {
+    echo "Scenario: --board without its priorities file exits 1 and names the file to create and its format"
+
+    # given
+    new_root
+    { echo "# Alpha"; echo; block "$(days_ago 0)"; } | project alpha
+
+    # when
+    RC=0; OUT=$(PARA_STATUS_ROOT="$ROOT" PARA_PRIORITIES="$RUN_DIR/none.md" "$BIN_DIR/para-status" --board 2>&1) || RC=$?
+
+    # then
+    check "exit 1 (got $RC)" '[ "$RC" = 1 ]'
+    check "names the file and its format (got: $OUT)" '[[ "$OUT" == *"$RUN_DIR/none.md"*"1. <project folder>"* ]]'
+}
+
+scenario_the_note_line_is_not_printed() {
+    echo "Scenario: the block's italic note isn't printed, on one line or wrapped onto two; --stale still keys on the heading's date"
+
+    # given: a block made from the template, and an old one whose note is wrapped
+    new_root
+    "$BIN_DIR/para-status" --template | sed 's/^- Phase: …$/- Phase: filled in/' | project from-template
+    {
+        echo "## Status ($(days_ago 9))"
+        echo "_Update this block whenever the phase changes,"
+        echo "and before a session ends._"
+        echo "- Phase: wrapped note"
+    } | project wrapped
+
+    # when
+    ps_run
+
+    # then
+    check "no note line printed" '! grep -q "Update this block\|before a session ends" <<<"$OUT"'
+    check "the bullets are" 'grep -qx "    - Phase: filled in" <<<"$OUT" && grep -qx "    - Phase: wrapped note" <<<"$OUT"'
+    check "the template's block is fresh (got: $(line_of from-template))" '[[ "$(line_of from-template)" == "  from-template  "*"(0d)" ]]'
+    check "--stale: the old one only" 'ps_run --stale && [ -n "$(line_of wrapped)" ] && [ -z "$(line_of from-template)" ]'
+}
+
+scenario_usage_errors() {
+    echo "Scenario: --help prints the usage (exit 0); an unknown flag or a second pattern is a usage error (exit 2); a missing root exits 1"
+
+    # given
+    new_root
+
+    # when/then
+    ps_run --help
+    check "--help: exit 0 (got $RC)" '[ "$RC" = 0 ]'
+    check "--help: usage" 'grep -q "^Usage: para-status" <<<"$OUT"'
+    ps_run --bogus
+    check "--bogus: exit 2 (got $RC)" '[ "$RC" = 2 ]'
+    ps_run a b
+    check "two patterns: exit 2 (got $RC)" '[ "$RC" = 2 ]'
+    ROOT="$RUN_DIR/nowhere" ps_run
+    check "missing root: exit 1 (got $RC: $OUT)" '[ "$RC" = 1 ]'
+}
+
+scenario_completion_matches_help() {
+    echo "Scenario: para-status and para-status-test ship a zsh completion in completions/, offering only flags their --help lists"
+
+    local tool comp flag
+    for tool in para-status para-status-test; do
+        comp="$COMP_DIR/_$tool"
+        check "_$tool exists, #compdef $tool" '[ "$(head -1 "$comp" 2>/dev/null)" = "#compdef $tool" ]'
+        for flag in $(grep -o -- "--[a-z-]*" "$comp" 2>/dev/null | sort -u); do
+            check "$tool --help lists $flag" '"$BIN_DIR/$tool" --help | grep -q -- "$flag"'
+        done
+    done
+    check "_para-status completes project names" 'grep -q "01_projects" "$COMP_DIR/_para-status"'
+    check "_para-status offers --board" 'grep -q -- "--board" "$COMP_DIR/_para-status"'
+}
+
+run_suite "para-status tests" "$@"

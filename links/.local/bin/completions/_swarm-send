@@ -1,0 +1,10 @@
+#compdef swarm-send
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '(--pane --server)--id[the swarm]:swarm id:_agent_swarm_ids' \
+    '(--pane --server)--name[the worker]:name:_agent_swarm_names' \
+    '(--id --name)--pane[a pane id (or server:%N)]:pane:_agent_panes' \
+    '(--id --name)--server[the pane'"'"'s server]:server:_agent_servers' \
+    '--lane[how the prompt goes in]:lane:((auto\:"its own inbox where a post is a prompt there" paste\:"paste into its composer"))' \
+    '1:prompt file:_files'

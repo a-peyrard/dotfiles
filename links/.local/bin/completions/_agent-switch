@@ -1,0 +1,5 @@
+#compdef agent-switch
+
+_arguments '(- *)'{-h,--help}'[show the help]' \
+    '(- *)--list[the ranked lines fzf gets (how, target, session, shown part)]' \
+    || _message 'no arguments: the switcher (fzf)'

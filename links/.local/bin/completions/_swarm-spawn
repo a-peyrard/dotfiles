@@ -1,0 +1,25 @@
+#compdef swarm-spawn
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--id[the swarm]:swarm id:_agent_swarm_ids' \
+    '--name[the worker name, unique in the swarm]:name:' \
+    '--runtime[the agent engine]:engine:(claude muse codex)' \
+    '--server[spawn on a remote devserver]:server:_agent_servers' \
+    '(--window-from --window-max --target --new-session --workspace --main-session)--window[a new window, or split into window N]::window index:' \
+    '(--window --target --new-session --main-session --server)--window-from[a new window at the first free index from N]:first window index:' \
+    '(--window --target --new-session --main-session --server)--window-max[with --window-from: the last index it may take]:last window index:' \
+    '(--window --window-from --window-max --new-session --workspace --main-session)--target[an existing pane]:pane:_agent_panes' \
+    '(--window --window-from --window-max --target --workspace --main-session)--new-session[a new detached workspace, a tmux session]:workspace name:' \
+    '(--window --target --new-session --main-session)--workspace[a new window in that workspace, made if needed]:workspace:_agent_tmux_sessions' \
+    '(--window --window-from --window-max --target --new-session --workspace)--main-session[a new window in the main workspace]' \
+    '(--prompt)--prompt-file[the initial prompt, from a file]:file:_files' \
+    '(--prompt-file)--prompt[the initial prompt]:prompt:' \
+    '--agent[pass --agent to claude]:agent:' \
+    '--cwd[the working directory]:dir:_directories' \
+    '--todo[the worker'"'"'s TODO card: sets its pane'"'"'s @todo]:card:_files' \
+    '(--loud)--quiet[no pings (the default split into an existing window)]' \
+    '(--quiet)--loud[its pings kept (the default in a window of its own)]' \
+    '--yolo[unattended: bypass permission and trust prompts]' \
+    '--sensitive[claude in its sensitive mode (the site flag, agent-site-lib)]' \
+    '--wait-boot[block until the first turn ends]'

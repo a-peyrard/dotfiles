@@ -1,5 +1,5 @@
-#!/bin/bash
-# swarm-spawn — Create a new Claude Code session in a tmux pane or window
+#!/usr/bin/env bash
+# swarm-spawn — Create a new agent session (claude, muse or codex) in a tmux pane or window
 #
 # Usage: swarm-spawn --id <swarm-id> --name <name> [options]
 #
@@ -11,35 +11,105 @@
 # Options:
 #   --prompt-file <path>   File with initial prompt (read and passed as CLI arg)
 #   --prompt <string>      Inline prompt text (written to temp file internally)
-#   --agent <name>         Pass --agent to claude CLI
+#   --agent <name>         Pass --agent to claude CLI (muse and codex: ignored, with a warning)
 #   --cwd <path>           Working directory for the session
 
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
 set -euo pipefail
 
 if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
     cat << 'HELP'
 Usage: swarm-spawn --id <swarm-id> --name <name> [options]
 
-Create a new Claude Code session in a tmux pane or window.
+Create a new agent session (claude, muse or codex) in a tmux pane or window.
 
 Options:
   --id <string>          Swarm identifier (groups related sessions)
   --name <string>        Session name (must be unique within swarm)
+  --runtime <engine>     Agent engine: claude (default), muse or codex. muse and
+                         codex are named (/name, /rename) before they get their
+                         prompt. codex runs with its launcher's default permissions (full
+                         access, approvals auto-reviewed); it stops at boot in a
+                         folder it doesn't trust (swarm-trust --runtime codex <dir>
+                         first) and while its hooks wait for review (trust them
+                         once per host: codex, then /hooks): the worker fails fast
+                         (swarm-wait exit 1, with the fix). A claude worker in a
+                         folder claude doesn't trust is refused before it starts
+                         (exit 1: swarm-trust <dir> first, or --yolo)
+  --server <alias>       Spawn on a remote devserver (tmux-remote alias).
+                         Delegates over SSH; lands in the remote host's main
+                         session (see --main-session). The laptop: through its
+                         inbox (claude, muse or codex).
   --window [N]           Create new window (auto-index) or split into window N
+  --window-from <N>      Create a new window at the first free index >= N, never
+                         inside a window that's there: for orchestrators that keep
+                         their workers in a range (e.g. 51-60). Says the index on
+                         stderr. With --workspace, that workspace's range. Not
+                         with --server.
+  --window-max <M>       With --window-from: refuse (exit 1) when N..M are all
+                         taken, instead of going past M
   --target <tmux-target> Launch in existing pane (%id, session:window.pane)
+  --new-session <name>   Spawn in a new detached workspace (tmux session; no
+                         TMUX_PANE)
+  --workspace <name>     Spawn as a new window in the tmux session <name> (a
+                         workspace; made if it isn't there); with --server, that
+                         session on that host. No TMUX_PANE needed. Not for the
+                         laptop yet.
+  --main-session         Spawn as a new window in the host's main workspace: the one
+                         named main ($SWARM_MAIN_SESSION); with none of that name, an
+                         interactive one (skips automation: scheduler/para*/swarm-*;
+                         attached first, then the latest); creates main if there's
+                         none. No TMUX_PANE needed.
   --prompt-file <path>   File with initial prompt
   --prompt <string>      Inline prompt (written to temp file internally)
-  --agent <name>         Pass --agent to claude CLI
+  --agent <name>         Pass --agent to claude CLI (muse, codex: ignored)
   --cwd <path>           Working directory for the session
-  --wait-boot            Block until session finishes initial prompt (handshake)
+  --todo <path>          The worker's TODO card (the /todolist skill): sets its pane's
+                         @todo, where agent-tower finds the card. An absolute path as
+                         given; ~/ is the worker's host's home; any other path is in
+                         the swarm's folder there (TODO-<name>.md). The worker writes
+                         the file. Not for the laptop yet.
+  --quiet                Mark as a managed sub-session: suppress its pings
+                         (agent-notify) (sets SWARM_QUIET=1 and the pane's
+                         @swarm_quiet, which muse's hooks read). The default
+                         for a worker split into an existing window (beside
+                         its master, or --window N that exists): it reports to
+                         whoever runs that window.
+  --loud                 Keep its pings: the default for a worker in a window of
+                         its own (a lead, a session the user takes over), or
+                         on another host
+  --yolo                 Unattended mode: bypass permission/trust prompts. For
+                         claude → --dangerously-skip-permissions (needs bypass
+                         mode accepted once per host) and other sessions'
+                         posts taken (swarm-tell); muse is always
+                         --yolo; codex → codex --yolo (approvals never asked,
+                         full access: only when asked for).
+  --sensitive            claude in its sensitive mode (the site's flag, from
+                         agent-site-lib: for data only that mode may read, when
+                         the user may); refused where the site has none; muse,
+                         codex: ignored, with a warning. Not for the laptop yet.
+                         Use for batch/eval workers in fresh (untrusted) cwds.
+  --wait-boot            Block until the worker's first turn (its initial prompt)
+                         ends: swarm-wait-boot, any runtime. Exits with its code
+                         (1 worker died, 2 timed out), after printing the pane.
 
 Spawn modes (mutually exclusive):
-  (default)    Split current window (requires TMUX_PANE)
-  --window     New/existing tmux window
-  --target     Existing pane
+  (default)        Split current window (requires TMUX_PANE)
+  --window         New/existing tmux window
+  --window-from    New window at the first free index >= N (with --workspace: there)
+  --target         Existing pane
+  --new-session    New detached workspace
+  --workspace      New window in that workspace (made if needed)
+  --main-session   New window in the host's main workspace (default for --server)
 
 Env: TMUX_PANE must be set for pane/window modes.
-Files: /tmp/swarm/<id>/panes.txt, meta.txt, launch-<name>.sh
+     SWARM_MAIN_EXCLUDE  awk ERE of workspace (tmux session) names to skip (default: ^swarm-|scheduler|^para)
+     SWARM_MAIN_SESSION  the main workspace's name: --main-session takes it, or makes it (default: main)
+     SWARM_DEFAULT_CWD   cwd for fresh sessions when no --cwd given (default: ~/workstreams)
+     SWARM_BOOT_TIMEOUT  seconds --wait-boot waits for the ready handshake (default: 60)
+Files: the swarm's folder, ~/.cache/agent-sessions/swarm/<id>/ (SWARM_ROOT overrides the root; a
+       swarm begun under /tmp/swarm/<id> keeps it): panes.txt, meta.txt, launch-<name>.sh,
+       .turnstart-<name> (when the worker's turn began, for swarm-wait-boot)
 HELP
     exit 0
 fi
@@ -48,17 +118,36 @@ id=""
 name=""
 window_mode=false
 window_index=""
+window_from=""
+window_max=""
+window_flag="--window"   # the window mode's flag, as the errors name it
 target=""
 prompt_file=""
 prompt_text=""
 agent=""
 cwd=""
+cwd_given=""   # --cwd as given (cwd may be defaulted below): what goes to the laptop
 wait_boot=false
+runtime="claude"
+server="local"
+new_session_name=""
+workspace=""   # --workspace: a tmux session, there or made
+main_session_mode=false
+quiet=false
+loud=false
+yolo=false
+sensitive=false
+todo=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --id) id="$2"; shift 2 ;;
         --name) name="$2"; shift 2 ;;
+        --runtime) runtime="$2"; shift 2 ;;
+        --server) server="$2"; shift 2 ;;
+        --new-session) new_session_name="$2"; shift 2 ;;
+        --workspace) workspace="$2"; shift 2 ;;
+        --main-session) main_session_mode=true; shift ;;
         --window)
             window_mode=true
             if [ $# -gt 1 ] && [[ "${2:-}" =~ ^[0-9]+$ ]]; then
@@ -67,11 +156,18 @@ while [ $# -gt 0 ]; do
                 shift
             fi
             ;;
+        --window-from) window_from="$2"; shift 2 ;;
+        --window-max) window_max="$2"; shift 2 ;;
         --target) target="$2"; shift 2 ;;
         --prompt-file) prompt_file="$2"; shift 2 ;;
         --prompt) prompt_text="$2"; shift 2 ;;
         --agent) agent="$2"; shift 2 ;;
-        --cwd) cwd="$2"; shift 2 ;;
+        --cwd) cwd="$2"; cwd_given="$2"; shift 2 ;;
+        --todo) todo="$2"; shift 2 ;;
+        --quiet) quiet=true; shift ;;
+        --loud) loud=true; shift ;;
+        --yolo) yolo=true; shift ;;
+        --sensitive) sensitive=true; shift ;;
         --wait-boot) wait_boot=true; shift ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
@@ -82,17 +178,327 @@ if [ -z "$id" ] || [ -z "$name" ]; then
     exit 1
 fi
 
-if [ -n "$target" ] && $window_mode; then
-    echo "ERROR: --target and --window are mutually exclusive" >&2
+if $quiet && $loud; then
+    echo "ERROR: --quiet and --loud are mutually exclusive" >&2
     exit 1
 fi
 
-swarm_dir="/tmp/swarm/${id}"
+case "$runtime" in
+    claude|muse|codex) ;;
+    *) echo "ERROR: --runtime must be 'claude', 'muse' or 'codex' (got '$runtime')" >&2; exit 1 ;;
+esac
+
+# --window-from N [--window-max M]: the window mode, at the first free index from N
+if [ -n "$window_from$window_max" ]; then
+    if [ -z "$window_from" ]; then
+        echo "ERROR: --window-max needs --window-from" >&2
+        exit 1
+    fi
+    if ! [[ "$window_from" =~ ^[0-9]+$ ]] || ! [[ "${window_max:-0}" =~ ^[0-9]+$ ]]; then
+        echo "ERROR: --window-from and --window-max take window indexes (got '$window_from'${window_max:+ and '$window_max'})" >&2
+        exit 1
+    fi
+    if [ -n "$window_max" ] && [ "$window_max" -lt "$window_from" ]; then
+        echo "ERROR: --window-max $window_max is below --window-from $window_from" >&2
+        exit 1
+    fi
+    if $window_mode; then
+        echo "ERROR: --window-from and --window are mutually exclusive" >&2
+        exit 1
+    fi
+    if [ "$server" != local ]; then
+        echo "ERROR: --window-from places the worker in this session's windows; --server spawns in the remote's own session" >&2
+        exit 1
+    fi
+    # with --workspace, the range is that workspace's; else the window mode's, this session's
+    if [ -z "$workspace" ]; then
+        window_mode=true
+        window_flag="--window-from"
+    fi
+fi
+
+if [ -n "$target" ] && $window_mode; then
+    echo "ERROR: --target and $window_flag are mutually exclusive" >&2
+    exit 1
+fi
+
+if [ -n "$new_session_name" ] && { [ -n "$target" ] || $window_mode; }; then
+    echo "ERROR: --new-session is mutually exclusive with --target/$window_flag" >&2
+    exit 1
+fi
+
+if $main_session_mode && { [ -n "$target" ] || $window_mode || [ -n "$new_session_name" ]; }; then
+    echo "ERROR: --main-session is mutually exclusive with --target/$window_flag/--new-session" >&2
+    exit 1
+fi
+
+if [ -n "$workspace" ] && { [ -n "$target" ] || $window_mode || [ -n "$new_session_name" ] || $main_session_mode; }; then
+    echo "ERROR: --workspace is mutually exclusive with --target/$window_flag/--new-session/--main-session" >&2
+    exit 1
+fi
+
+# pick_main_session — print the host's "main" interactive tmux session: the one named
+# $SWARM_MAIN_SESSION (main), whatever session the user views (2026-11-18: an oncall session
+# he viewed took another host's workers). With none of that name, a guess: the sessions that
+# are NOT automation/worker ones (scheduler/para*/swarm-* excluded; override via
+# $SWARM_MAIN_EXCLUDE, an awk ERE matched on the session name), an attached one first, then
+# the most recently active. Prints nothing if there is no suitable session.
+pick_main_session() {
+    local exclude="${SWARM_MAIN_EXCLUDE:-^swarm-|scheduler|^para}" main="${SWARM_MAIN_SESSION:-main}"
+    if tmux has-session -t "=$main" 2>/dev/null; then
+        echo "$main"
+        return
+    fi
+    tmux list-sessions -F '#{?session_attached,1,0}|#{session_activity}|#{session_name}' 2>/dev/null \
+        | awk -F'|' -v ex="$exclude" '$3 !~ ex' \
+        | sort -t'|' -k1,1nr -k2,2nr \
+        | head -1 \
+        | awk -F'|' '{print $3}'
+}
+
+# new_window_from <session> <from> <max> <name> <cmd> — open the worker's window at the first
+# free index >= from in session, up to max (empty: no limit); print its pane id and say the
+# index on stderr. Never splits a window that's there: tmux refuses an index in use, so when a
+# parallel spawn takes the free index first, this one moves on to the next.
+new_window_from() {
+    local session="$1" idx="$2" max="$3" name="$4" cmd="$5" taken out
+    taken=" $(tmux list-windows -t "$session" -F '#{window_index}' | tr '\n' ' ') "
+
+    while [ -z "$max" ] || [ "$idx" -le "$max" ]; do
+        if [[ "$taken" != *" $idx "* ]]; then
+            if out=$(tmux new-window -d -t "${session}:${idx}" -n "$name" -P -F '#{pane_id}' "$cmd" 2>&1); then
+                echo "swarm-spawn: $name in window $idx of session $session" >&2
+                echo "$out"
+                return 0
+            fi
+            if [[ "$out" != *"in use"* ]]; then
+                echo "ERROR: could not open window $idx in session $session: $out" >&2
+                return 1
+            fi
+        fi
+        idx=$((idx + 1))
+    done
+
+    echo "ERROR: windows $2-$max of session $session are all taken" >&2
+    return 1
+}
+
+# Default working dir for fresh sessions (new-session / main-session) that have no
+# master pane to inherit a repo cwd from: land in the workstreams root so the worker
+# opens in a trusted, allowlisted, LOCAL folder instead of bare $HOME (which trips
+# Claude's "trust this folder?" prompt) or ~/gdrive (a network mount → slow boots).
+# ~/workstreams resolves to /data/users/$USER/workstreams, which is trust-accepted and
+# in the settings.json permissions allowlist on every host. Override with --cwd or
+# $SWARM_DEFAULT_CWD. (Local pane/window splits are untouched — they inherit the
+# master pane's cwd.)
+if [ -z "$cwd" ] && { [ -n "$new_session_name" ] || [ -n "$workspace" ] || $main_session_mode; }; then
+    default_cwd="${SWARM_DEFAULT_CWD:-$HOME/workstreams}"
+    [ -d "$default_cwd" ] && cwd="$default_cwd"
+fi
+
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # agent_servers, swarm_dir, swarm_server_here
+. "${AGENT_SITE_LIB:-${BASH_SOURCE[0]%/*}/agent-site-lib}" 2>/dev/null || true   # the site's flag, its hint
+swarm_dir="$(swarm_dir "$id")"
+# --server <this host's alias> spawns here, recorded local: the tools take an alias for another host
+swarm_server_here "$server" && server=local
+
+# --sensitive is the site's own flag (agent-site-lib): a local claude worker without it would run
+# outside the mode asked for. A remote spawn passes --sensitive on: its host checks.
+sensitive_flag=""
+if $sensitive && [ "$runtime" = claude ] && [ "$server" = local ]; then
+    sensitive_flag=$(site_claude_sensitive_flag 2>/dev/null) || sensitive_flag=""
+    if [ -z "$sensitive_flag" ]; then
+        echo "ERROR: --sensitive: this site gives claude no sensitive-mode flag (agent-site-lib's site_claude_sensitive_flag)" >&2
+        exit 1
+    fi
+fi
 panes_file="${swarm_dir}/panes.txt"
 meta_file="${swarm_dir}/meta.txt"
 master_pane="${TMUX_PANE:-}"
 
 mkdir -p "$swarm_dir"
+
+# --wait-boot: block until the worker's first turn ends, from its pane's agent-state
+# (swarm-wait-boot: every runtime, local or remote). Its exit code becomes ours.
+boot_wait() {
+    if $wait_boot; then exec swarm-wait-boot --id "$id" --name "$name" --timeout "${SWARM_BOOT_TIMEOUT:-60}"; fi
+}
+
+# ---------------------------------------------------------------------------
+# A worker on the laptop (servers.toml's laptop entry; only the laptop itself resolves its
+# alias): nothing reaches it from here, so its own swarm-spawn opens the worker, through the
+# inbox. agent-inbox spawn waits for the laptop's report (the pane, recorded as name:<laptop>:%NN)
+# or takes the request back; --wait-boot goes along (the laptop can read the worker's state).
+# ---------------------------------------------------------------------------
+if [ "$server" != "local" ]; then
+    if [ "$server" = "$(agent_servers --laptop)" ]; then
+        if [ -n "$workspace" ]; then
+            echo "ERROR: --workspace isn't supported for the laptop yet (its inbox spawns into its main session)" >&2
+            exit 1
+        fi
+        if [ -n "$todo" ]; then
+            echo "ERROR: --todo isn't supported for the laptop yet (its inbox spawn doesn't carry it)" >&2
+            exit 1
+        fi
+        if [ -n "$prompt_text" ] && [ -z "$prompt_file" ]; then
+            prompt_file="${swarm_dir}/prompt-${name}.txt"
+            printf '%s' "$prompt_text" > "$prompt_file"
+        fi
+        if [ -z "$prompt_file" ] || [ ! -f "$prompt_file" ]; then
+            echo "ERROR: --server requires --prompt or --prompt-file" >&2
+            exit 1
+        fi
+        (
+            flock -x 200
+            if [ -f "$panes_file" ] && grep -q "^${name}:" "$panes_file" 2>/dev/null; then
+                echo "ERROR: Name '${name}' already exists in swarm '${id}'" >&2
+                exit 1
+            fi
+            if $sensitive; then
+                echo "ERROR: --sensitive isn't supported for the laptop yet (its inbox spawns without it)" >&2
+                exit 1
+            fi
+            flags=(--runtime "$runtime")
+            $quiet && flags+=(--quiet)
+            $yolo && flags+=(--yolo)
+            $wait_boot && flags+=(--wait-boot)
+            [ -n "$cwd_given" ] && flags+=(--cwd "$cwd_given")
+            [ -n "$agent" ] && flags+=(--agent "$agent")
+            pane=$(agent-inbox spawn --to "$server" --id "$id" --name "$name" "${flags[@]}" "$prompt_file") || exit 1
+            echo "${name}:${server}:${pane}" >> "$panes_file"
+            echo "$pane"
+        ) 200>"${swarm_dir}/.panes.lock"
+        exit $?
+    fi
+fi
+
+# ---------------------------------------------------------------------------
+# Remote spawn (--server): delegate to the host's own swarm-spawn over SSH.
+# The prompt is piped via stdin; the remote uses --main-session (lands the worker
+# as a new window in the remote host's main session) and the SAME swarm id so both
+# sides have a folder of that swarm (swarm_dir, each on its own host). We record the remote
+# pane id as name:server:%NN.
+# ---------------------------------------------------------------------------
+if [ "$server" != "local" ]; then
+    # Materialize an inline prompt to a file so we can stream it over stdin.
+    if [ -n "$prompt_text" ] && [ -z "$prompt_file" ]; then
+        prompt_file="${swarm_dir}/prompt-${name}.txt"
+        printf '%s' "$prompt_text" > "$prompt_file"
+    fi
+    if [ -z "$prompt_file" ] || [ ! -f "$prompt_file" ]; then
+        echo "ERROR: --server requires --prompt or --prompt-file" >&2
+        exit 1
+    fi
+
+    (
+        flock -x 200
+
+        if [ -f "$panes_file" ] && grep -q "^${name}:" "$panes_file" 2>/dev/null; then
+            echo "ERROR: Name '${name}' already exists in swarm '${id}'" >&2
+            exit 1
+        fi
+
+        remote_args="--id $(printf '%q' "$id") --name $(printf '%q' "$name")"
+        # Honor --new-session over --server: spawn into a named (dedicated) session
+        # on the worker instead of its main interactive one. Otherwise default to
+        # --main-session. (Previously --new-session was silently dropped here.)
+        if [ -n "$new_session_name" ]; then
+            remote_args="$remote_args --new-session $(printf '%q' "$new_session_name")"
+        elif [ -n "$workspace" ]; then
+            remote_args="$remote_args --workspace $(printf '%q' "$workspace")"
+        else
+            remote_args="$remote_args --main-session"
+        fi
+        remote_args="$remote_args --prompt-file \$f"
+        [ -n "$cwd" ]   && remote_args="$remote_args --cwd $(printf '%q' "$cwd")"
+        [ -n "$agent" ] && remote_args="$remote_args --agent $(printf '%q' "$agent")"
+        [ "$runtime" != "claude" ] && remote_args="$remote_args --runtime $(printf '%q' "$runtime")"
+        $quiet && remote_args="$remote_args --quiet"
+        $yolo && remote_args="$remote_args --yolo"
+        $sensitive && remote_args="$remote_args --sensitive"
+        [ -n "$todo" ] && remote_args="$remote_args --todo $(printf '%q' "$todo")"
+
+        # Single SSH call: spool stdin to a remote temp file, spawn, clean up.
+        # Generous timeout — remote tmux/Claude boot can lag on a cold host.
+        remote_pane=$(tmux-remote --timeout 30 exec "$server" \
+            "f=\$(mktemp) && cat > \$f && swarm-spawn $remote_args; rc=\$?; rm -f \$f; exit \$rc" \
+            < "$prompt_file" | tail -1) || remote_pane=""
+
+        if [ -z "$remote_pane" ]; then
+            echo "ERROR: remote swarm-spawn on '$server' returned no pane id" >&2
+            exit 1
+        fi
+
+        echo "${name}:${server}:${remote_pane}" >> "$panes_file"
+        echo "$remote_pane"
+
+    ) 200>"${swarm_dir}/.panes.lock"
+    boot_wait
+    exit 0
+fi
+
+# Quiet by placement (Augustin, 2026-12-01): a worker split into an existing window (beside its
+# master, or --window N that exists) reports to whoever runs that window, so it pings nobody; one
+# in a window of its own is a lead, and stays loud. --quiet and --loud decide instead. A remote
+# spawn was decided on its host (a window of its own there).
+if ! $quiet && ! $loud && [ -z "$target$new_session_name$workspace$window_from" ] && ! $main_session_mode; then
+    if ! $window_mode; then
+        quiet=true
+    elif [ -n "$window_index" ] && [ -n "$master_pane" ] &&
+        tmux list-windows -t "$(tmux display-message -t "$master_pane" -p '#{session_name}')" \
+            -F '#{window_index}' 2>/dev/null | grep -qx "$window_index"; then
+        quiet=true
+    fi
+fi
+
+# Agent preflight (claude): a user or project agent file that is a dangling
+# symlink makes the worker exit at boot, before any hook fires (N12/N13). Refuse
+# it here with the reason. Anything else is left to claude, which also resolves
+# built-in and plugin agents; if it can't, the launcher records its error.
+if [ -n "$agent" ] && [ "$runtime" = "claude" ]; then
+    for agent_file in "$HOME/.claude/agents/${agent}.md" "${cwd:-$PWD}/.claude/agents/${agent}.md"; do
+        if [ -L "$agent_file" ] && [ ! -e "$agent_file" ]; then
+            echo "ERROR: --agent '${agent}': ${agent_file} is a broken symlink to $(readlink "$agent_file")" >&2
+            hint=$(site_agent_reinstall "$agent" 2>/dev/null) || hint=""
+            echo "       Reinstall the agent${hint:+ ($hint)} or drop --agent." >&2
+            exit 1
+        fi
+    done
+fi
+
+# A claude worker in a folder claude doesn't trust stops at "Is this a project you trust?",
+# whose first choice is "No, exit": the next Enter (a swarm-send's) quits it (a swarm master,
+# a dev server, 2026-11-12). Refuse it here with the fix. Claude records the acceptance per folder
+# in ~/.claude.json (projects[<dir>].hasTrustDialogAccepted, what swarm-trust writes), a parent's
+# covering its subfolders, and looks up the real path (its keys never go through a link:
+# ~/workstreams is recorded as /data/users/$USER/workstreams; macOS's /var as /private/var);
+# --yolo skips the dialog.
+# $SWARM_CLAUDE_JSON: another file (the tests)
+claude_trusts() {
+    python3 - "${SWARM_CLAUDE_JSON:-$HOME/.claude.json}" "$1" <<'PYTRUST'
+import json, os, sys
+try:
+    projects = json.load(open(sys.argv[1])).get("projects") or {}
+except (OSError, ValueError):
+    sys.exit(1)
+trusted = {k for k, v in projects.items() if isinstance(v, dict) and v.get("hasTrustDialogAccepted")}
+path = os.path.realpath(sys.argv[2])
+while True:
+    if path in trusted:
+        sys.exit(0)
+    if path == "/":
+        sys.exit(1)
+    path = os.path.dirname(path)
+PYTRUST
+}
+if [ "$runtime" = "claude" ] && ! $yolo; then
+    trust_dir="${cwd:-$PWD}"
+    if ! claude_trusts "$trust_dir"; then
+        echo "ERROR: claude doesn't trust ${trust_dir} yet: the worker would stop at \"Is this a project you trust?\" (an Enter there picks \"No, exit\")." >&2
+        echo "       Trust it first: swarm-trust $(printf '%q' "$trust_dir")   (or spawn with --yolo)" >&2
+        exit 1
+    fi
+fi
 
 # Write meta.txt on first spawn
 if [ ! -f "$meta_file" ]; then
@@ -117,31 +523,35 @@ fi
         printf '%s' "$prompt_text" > "$prompt_file"
     fi
 
-    # Build the claude command
-    claude_cmd="claude --name '${name}'"
-    [ -n "$agent" ] && claude_cmd="$claude_cmd --agent '$agent'"
-
-    # Add prompt as positional arg
-    if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
-        prompt_content=$(cat "$prompt_file")
-        claude_cmd="$claude_cmd \"\$SWARM_PROMPT\""
-    fi
-
-    # Build launcher script
+    # Build launcher script (env header — shared by every engine)
     launcher="${swarm_dir}/launch-${name}.sh"
     cat > "$launcher" << LAUNCHEOF
-#!/bin/bash
+#!/usr/bin/env bash
 export SWARM_ID="${id}"
 export SWARM_NAME="${name}"
+export SWARM_DIR="${swarm_dir}"
+export SWARM_LAUNCHER=1
 LAUNCHEOF
+    # Managed sub-sessions opt out of pings; agent-notify gates on
+    # SWARM_QUIET (inherited by hooks from the Claude process env).
+    $quiet && echo 'export SWARM_QUIET=1' >> "$launcher"
+    # The worker's helpers' timing knobs (swarm-name, agent-inject), when set here: a pane starts
+    # from tmux's environment, not this one's, so they'd never reach them otherwise
+    for knob in SWARM_NAME_BOOT_TIMEOUT SWARM_NAME_TIMEOUT AGENT_INJECT_SUBMIT_TIMEOUT; do
+        if [ -n "${!knob:-}" ]; then printf 'export %s=%q\n' "$knob" "${!knob}" >> "$launcher"; fi
+    done
 
     if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
-        # Embed prompt in a heredoc with swarm protocol preamble
+        # Embed prompt in a heredoc with swarm protocol preamble.
+        # claude takes the prompt as a CLI arg (single command):
+        #   claude "$SWARM_PROMPT"
+        # muse and codex get it from swarm-name, once named (see below).
         cat >> "$launcher" << 'HEREDOC_START'
 SWARM_PROMPT=$(cat <<'SWARM_PROMPT_EOF'
 [Swarm sub-session protocol]
 You are a sub-session in a swarm. Messages from the master arrive as user input (pasted text). Do NOT poll for files, run loops, or check directories for incoming messages. Just wait — the next message will appear as text in your input.
-When you need to deliver a structured response, write it to a file and run swarm-respond as instructed below.
+
+IMPORTANT — how to COMPLETE a task: producing your answer in the chat is NOT enough. You are NOT done until you have (1) written your complete answer to the response file named in the task, and (2) run the `swarm-respond` command on that file. These two steps are mandatory — they are the ONLY way the master receives your result. Always finish EVERY task by writing the file and running swarm-respond, even if the answer is short or you already displayed it above. Do not end your turn before doing both.
 ---
 
 HEREDOC_START
@@ -158,25 +568,124 @@ HEREDOC_END
         echo "cd $(printf '%q' "$cwd")" >> "$launcher"
     fi
 
-    # Final exec line
-    local_cmd="exec claude --name $(printf '%q' "$name")"
-    [ -n "$agent" ] && local_cmd="$local_cmd --agent $(printf '%q' "$agent")"
-    if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
-        local_cmd="$local_cmd \"\$SWARM_PROMPT\""
+    # Agent command — engine-specific
+    if [ "$runtime" = "muse" ]; then
+        # Muse takes the prompt positionally like claude, but has no --name.
+        # Always --yolo: muse ships with the sandbox AND tool approval ON by
+        # default, so an unattended worker would block on the first approval and
+        # may not even be able to write its swarm folder or reach the tmux socket —
+        # i.e. it could never run swarm-respond.
+        # (--trust-workspace --disable-approval keeps the sandbox but has not
+        # been validated against swarm-respond; revisit if the blunt flag bites.)
+        local_cmd="muse --yolo"
+    elif [ "$runtime" = "codex" ]; then
+        # Codex: its launcher's default permissions, no flag (full access, its approvals
+        # reviewed by the launcher's auto-review: Q2); --yolo (approvals never asked) only when
+        # asked for.
+        local_cmd="codex"
+        $yolo && local_cmd="codex --yolo"
+    else
+        local_cmd="claude --name $(printf '%q' "$name")"
+        # --yolo → claude's permission/trust bypass (parity with muse --yolo).
+        # Unattended workers in fresh run dirs otherwise block on the per-folder
+        # "trust this folder?" dialog (and tool-permission prompts) and never run.
+        # Requires bypass mode accepted once per host (see SWARM setup). Such a claude holds
+        # every post from another session (swarm-tell) in an approval dialog ("the sender did
+        # not attest its permission mode"); crossSessionInbound: accept takes them (D3, option a,
+        # 2026-12-11). The installed claude launcher merges a caller's --settings keys into its own.
+        $yolo && local_cmd="$local_cmd --dangerously-skip-permissions --settings $(printf '%q' '{"crossSessionInbound":"accept"}')"
+        [ -n "$sensitive_flag" ] && local_cmd="$local_cmd $(printf '%q' "$sensitive_flag")"
+        [ -n "$agent" ] && local_cmd="$local_cmd --agent $(printf '%q' "$agent")"
+        if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
+            local_cmd="$local_cmd \"\$SWARM_PROMPT\""
+        fi
     fi
+    if [ "$runtime" != "claude" ]; then
+        # muse's --agents takes a JSON overlay, not a name, and codex has none: not mappable.
+        if [ -n "$agent" ]; then
+            echo "WARNING: --agent is ignored for runtime '$runtime' (no --agent flag)" >&2
+        fi
+        if $sensitive; then
+            echo "WARNING: --sensitive is ignored for runtime '$runtime' (claude's sensitive mode only)" >&2
+        fi
+        # No --name either: /name (muse) or /rename (codex) in its TUI names it (pane title
+        # + footer). So it starts without its prompt; swarm-name, in the background, waits
+        # for the composer, names it, then submits the prompt (verified). Its log goes to
+        # the swarm dir: the pane is the agent's.
+        if [ -n "$prompt_file" ] && [ -f "$prompt_file" ]; then
+            echo 'printf "%s" "$SWARM_PROMPT" | swarm-name --runtime '"$runtime"' "$TMUX_PANE" "$SWARM_NAME" >> "$SWARM_DIR/.name-$SWARM_NAME.log" 2>&1 &' >> "$launcher"
+        else
+            echo 'swarm-name --runtime '"$runtime"' "$TMUX_PANE" "$SWARM_NAME" < /dev/null >> "$SWARM_DIR/.name-$SWARM_NAME.log" 2>&1 &' >> "$launcher"
+        fi
+    fi
+    # The launcher runs the agent as a child, not exec: an agent that dies at boot
+    # (unknown --agent, bad flag) exits before any hook fires and its pane closes,
+    # leaving no trace (N13). On any exit with no response yet, record the exit
+    # code and the tail of the pane in error-<name>.md (atomically: remote
+    # swarm-wait polls with test -f) and wake swarm-wait. It is the one process
+    # that sees the worker exit, so swarm-hook-session-end defers to it
+    # (SWARM_LAUNCHER=1): claude also fires SessionEnd for short-lived side
+    # sessions, which used to mark live workers dead.
     echo "$local_cmd" >> "$launcher"
+    swarm_launcher_tail >> "$launcher"   # agent-hooks-lib
     chmod +x "$launcher"
 
-    # Spawn the pane/window
+    # tmux runs a pane's command with `default-shell -c`, which skips the shell's interactive
+    # startup (~/.zshrc and its ~/.env.d): workers missed 31 variables Augustin's panes have (the
+    # buck thread limits, STATUSLINE_DISABLE_DAILY_COST...). Start the launcher from an interactive
+    # shell, as his panes and --target mode do; exec keeps the launcher the pane's process.
+    shell=$(tmux show -gv default-shell 2>/dev/null) || true
+    pane_cmd="${shell:-${SHELL:-/bin/sh}} -ic $(printf '%q' "exec $(printf '%q' "$launcher")")"
+
+    # A name used before starts clean (its last answer kept aside, no old error or markers); the
+    # worker's turn begins now: swarm-wait-boot only counts a Stop after this.
+    (cd "$swarm_dir" && eval "$(swarm_new_round_sh "$name")")
+    date -u +%Y-%m-%dT%H:%M:%SZ > "${swarm_dir}/.turnstart-${name}"
+
+    # Spawn the pane/window. Windows open in the background (-d): a master spawning
+    # workers must not pull an attached user (or their keys) to the worker.
     pane_id=""
 
     if [ -n "$target" ]; then
-        # Target mode: launch Claude in an existing pane
+        # Target mode: the existing pane's shell execs the launcher, as the other modes
+        # run it: its env, cd, prompt (claude's argument, or swarm-name's naming then
+        # prompt for muse and codex, with codex's fail fast) and exit record.
         pane_id="$target"
-        if [ -n "$cwd" ]; then
-            tmux send-keys -t "$target" "cd $(printf '%q' "$cwd") && SWARM_ID='${id}' SWARM_NAME='${name}' $local_cmd" C-m
+        tmux send-keys -t "$target" "exec $(printf '%q' "$launcher")" C-m
+
+    elif [ -n "$new_session_name" ]; then
+        # New-session mode: detached tmux session, no master pane needed.
+        # Used for remote spawns (no TMUX_PANE over SSH). The worker runs in
+        # its own remote session; the file-based swarm protocol works whether
+        # or not anyone is attached. Attach later with `tmux attach -t <name>`.
+        pane_id=$(tmux new-session -d -s "$new_session_name" -P -F '#{pane_id}' "$pane_cmd")
+
+    elif [ -n "$workspace" ] && tmux has-session -t "=$workspace" 2>/dev/null; then
+        # Workspace mode: a new window in the tmux session named (tmux's exact match, =name);
+        # with --window-from, at the first free index of that range there
+        if [ -n "$window_from" ]; then
+            pane_id=$(new_window_from "=$workspace" "$window_from" "$window_max" "$name" "$pane_cmd")
         else
-            tmux send-keys -t "$target" "SWARM_ID='${id}' SWARM_NAME='${name}' $local_cmd" C-m
+            pane_id=$(tmux new-window -d -t "=${workspace}:" -n "$name" -P -F '#{pane_id}' "$pane_cmd")
+        fi
+
+    elif [ -n "$workspace" ]; then
+        # Workspace mode, the session not there yet: made, detached, the worker its window
+        pane_id=$(tmux new-session -d -s "$workspace" -n "$name" -P -F '#{pane_id}' "$pane_cmd")
+
+    elif $main_session_mode; then
+        # Main-session mode: put the worker as a new WINDOW in the host's main
+        # session (pick_main_session). No TMUX_PANE required,
+        # so it works for remote spawns over SSH. Falls back to creating a session
+        # ($SWARM_MAIN_SESSION, default "main") if there is no main one yet.
+        main_sess=$(pick_main_session)
+        if [ -n "$main_sess" ]; then
+            # Trailing ':' forces session interpretation — a bare numeric name
+            # (remotes 1/2, local 0) is otherwise parsed as a window index.
+            pane_id=$(tmux new-window -d -t "${main_sess}:" -n "$name" -P -F '#{pane_id}' "$pane_cmd")
+        else
+            main_sess="${SWARM_MAIN_SESSION:-main}"
+            pane_id=$(tmux new-session -d -s "$main_sess" -n "$name" -P -F '#{pane_id}' "$pane_cmd")
         fi
 
     elif $window_mode; then
@@ -191,20 +700,23 @@ HEREDOC_END
             exit 1
         fi
 
-        if [ -n "$window_index" ]; then
+        if [ -n "$window_from" ]; then
+            pane_id=$(new_window_from "$tmux_session" "$window_from" "$window_max" "$name" "$pane_cmd")
+        elif [ -n "$window_index" ]; then
             win_target="${tmux_session}:${window_index}"
 
             # Check if window exists
             if tmux list-windows -t "${tmux_session}" -F '#{window_index}' 2>/dev/null | grep -q "^${window_index}$"; then
                 # Window exists — split into it
-                pane_id=$(tmux split-window -t "$win_target" -P -F '#{pane_id}' "$launcher")
+                pane_id=$(tmux split-window -d -t "$win_target" -P -F '#{pane_id}' "$pane_cmd")
             else
                 # Window doesn't exist — create it
-                pane_id=$(tmux new-window -t "$win_target" -n "$name" -P -F '#{pane_id}' "$launcher")
+                pane_id=$(tmux new-window -d -t "$win_target" -n "$name" -P -F '#{pane_id}' "$pane_cmd")
             fi
         else
-            # Auto-assign window index
-            pane_id=$(tmux new-window -t "${tmux_session}" -n "$name" -P -F '#{pane_id}' "$launcher")
+            # Auto-assign window index. Trailing ':' forces session interpretation —
+            # a bare numeric session name is otherwise parsed as a window index.
+            pane_id=$(tmux new-window -d -t "${tmux_session}:" -n "$name" -P -F '#{pane_id}' "$pane_cmd")
         fi
 
     else
@@ -213,13 +725,37 @@ HEREDOC_END
             echo "ERROR: Pane mode requires TMUX_PANE to be set (no --window or --target specified)" >&2
             exit 1
         fi
-        pane_id=$(tmux split-window -t "$master_pane" -P -F '#{pane_id}' "$launcher")
+        pane_id=$(tmux split-window -t "$master_pane" -P -F '#{pane_id}' "$pane_cmd")
         master_window=$(tmux display-message -t "$master_pane" -p '#{window_id}')
         tmux select-layout -t "$master_window" tiled 2>/dev/null || true
     fi
 
-    # Record in panes.txt
-    echo "${name}:${pane_id}" >> "$panes_file"
+    # --quiet marks the pane too: muse scrubs its hooks' env, so SWARM_QUIET never
+    # reaches its agent-notify; the pane option does, and dies with the pane (in
+    # --target mode it stays on the pane after the worker).
+    if $quiet && [ -n "$pane_id" ]; then
+        tmux set -p -t "$pane_id" @swarm_quiet 1 2>/dev/null || true
+    fi
+
+    # The worker the pane runs, as <id>/<name>: the tools check it before acting on a pane that
+    # panes.txt names (swarm_worker_alive), since a tmux restart gives its number to another pane.
+    # tmux-resurrect doesn't restore pane options: a restored pane isn't taken for the worker.
+    if [ -n "$pane_id" ]; then
+        tmux set -p -t "$pane_id" @swarm_worker "$(swarm_worker_tag "$id" "$name")" 2>/dev/null || true
+    fi
+
+    # --todo: the worker's card, where agent-tower (and the worker's /todolist) find it
+    if [ -n "$todo" ] && [ -n "$pane_id" ]; then
+        case "$todo" in
+            /*) todo_path="$todo" ;;
+            "~/"*) todo_path="$HOME/${todo#"~/"}" ;;
+            *) todo_path="${swarm_dir}/${todo}" ;;
+        esac
+        tmux set -p -t "$pane_id" @todo "$todo_path" 2>/dev/null || true
+    fi
+
+    # Record in panes.txt (3-field: name:server:pane — "local" for this host)
+    echo "${name}:${server}:${pane_id}" >> "$panes_file"
 
     # Re-select master pane
     [ -n "$master_pane" ] && tmux select-pane -t "$master_pane" 2>/dev/null || true
@@ -228,13 +764,4 @@ HEREDOC_END
 
 ) 200>"${swarm_dir}/.panes.lock"
 
-# Wait for the sub-session to be ready (Stop hook fires "ready" signal after initial prompt)
-if $wait_boot; then
-    ready_channel="swarm-${id}-${name}-ready"
-    ready_timeout=60
-    timeout "$ready_timeout" tmux wait-for "$ready_channel" 2>/dev/null
-    rc=$?
-    if [ $rc -eq 124 ]; then
-        echo "WARNING: Timed out waiting for ${name} to be ready (${ready_timeout}s)" >&2
-    fi
-fi
+boot_wait

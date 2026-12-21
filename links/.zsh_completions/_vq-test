@@ -1,0 +1,16 @@
+#compdef vq-test
+
+_vq-test() {
+    _arguments \
+        '--list[List available scenarios]' \
+        '--help[Show help]' \
+        '*:scenario:_vq_test_scenarios'
+}
+
+_vq_test_scenarios() {
+    local -a scenarios
+    scenarios=(${(f)"$(vq-test --list 2>/dev/null | sed '1,3d; s/^  //')"})
+    _describe 'scenario' scenarios
+}
+
+_vq-test "$@"

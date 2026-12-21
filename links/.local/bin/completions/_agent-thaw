@@ -1,0 +1,9 @@
+#compdef agent-thaw
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--dry-run[show what would be resumed]' \
+    '--delay[seconds between launches]:seconds:' \
+    '--no-stagger[launch all at once]' \
+    '--from[thaw from this snapshot]:snapshot:_files -W ~/.cache/agent-sessions/snapshots -g "frozen_*.json"' \
+    '--list[list the snapshots, newest first]'

@@ -1,0 +1,7 @@
+#autoload
+# swarm ids: the dirs under the swarm root (~/.cache/agent-sessions/swarm, $SWARM_ROOT) and
+# under /tmp/swarm (swarms begun before the move), each once
+local -a ids
+ids=(${SWARM_ROOT:-$HOME/.cache/agent-sessions/swarm}/*(N/:t) ${LEGACY_SWARM_ROOT:-/tmp/swarm}/*(N/:t))
+ids=(${(u)ids})
+_describe -t swarms 'swarm id' ids

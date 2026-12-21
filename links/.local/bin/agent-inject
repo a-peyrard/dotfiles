@@ -1,0 +1,377 @@
+#!/usr/bin/env bash
+# agent-inject — Canonical text injection into an agent TUI pane (claude, muse, codex)
+#
+# Usage: agent-inject <pane-id> <file> [--no-submit] [--wait-ready] [--force]
+#        agent-inject <pane-id> -      [--no-submit] [--wait-ready] [--force]   # read stdin
+#        agent-inject <pane-id> --submit-only [--force]   # Enter on what's in the composer
+#        agent-inject <laptop>:<pane> <file|-> [--id <swarm id> --name <name>]
+#
+# The ONE place that implements: load-buffer → paste-buffer -p → C-m → verify.
+# Used by swarm-send, debate-send, nvc send.
+#
+# Pane addressing (resolved via `tmux-remote resolve-pane`):
+#   %42            local pane
+#   myserver:%42   remote pane — injection is forwarded over SSH to the remote
+#                  host's own agent-inject (single call, stdin piped)
+#   mac:%42        a pane on the laptop (servers.toml's laptop entry), which nothing
+#                  reaches: the prompt is queued here for the laptop's next check
+#                  (agent-inbox send; exit 0, "queued"); --id/--name: the swarm a
+#                  failed paste is reported to
+#
+# Options:
+#   --no-submit    Paste without pressing C-m (text stays in input)
+#   --wait-ready   Check agent-state before pasting, wait until session is idle
+#   --force        Paste even if the pane shows a permission/question dialog
+#   --submit-only  Paste nothing: press Enter on the text already in the composer
+#                  (a paste that never submitted) and verify it, as for a paste
+#   --if-composer-empty  Paste nothing when the composer holds text (exit 5)
+#
+# Exit: 0 submitted (or queued to a busy agent), 1 usage/pane/file error,
+#       3 stalled (not submitted after two Enters), 4 blocked (dialog open),
+#       5 the composer holds text (--if-composer-empty), 6 another sender kept the pane.
+#
+# Env: AGENT_INJECT_SUBMIT_TIMEOUT — seconds to wait for each Enter to take
+#      (default 5; integer).
+#      AGENT_INJECT_LOCK_WAIT — seconds to wait for another sender to the same pane to
+#      finish (default 60).
+#
+# One sender at a time per pane (agent-hooks-lib's agent_pane_lock), from the dialog and
+# composer checks to the verified submit: two prompts never glue into one composer.
+# Named paste-buffers prevent interleaving when multiple injects run concurrently.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
+    cat << 'HELP'
+Usage: agent-inject <pane-id> <file> [--no-submit] [--wait-ready] [--force]
+       agent-inject <pane-id> -      [--no-submit] [--wait-ready] [--force]
+       agent-inject <pane-id> --submit-only [--force]
+
+Inject text into an agent TUI pane (claude, muse, codex) via a bracketed
+tmux paste, press Enter, and verify the agent started working on it.
+Canonical implementation — used by swarm-send under the hood.
+
+Pane addressing (via tmux-remote resolve-pane):
+  %42            local pane
+  myserver:%42   remote pane (forwarded over SSH to the host's agent-inject)
+  mac:%42        a pane on the laptop (servers.toml's laptop entry): queued here
+                 for the laptop's next check (agent-inbox send), exit 0
+
+File:
+  <path>   read prompt from a file
+  -        read prompt from stdin
+
+Options:
+  --no-submit    Paste without pressing C-m (text stays in input)
+  --wait-ready   Check agent-state before pasting, wait until session is idle
+  --force        Paste even if the pane shows a permission/question dialog
+  --submit-only  Paste nothing: press Enter on the text already in the
+                 composer (a paste that never submitted), verified the same way
+  --if-composer-empty
+                 Paste nothing when the composer holds text (someone typing)
+  --id <id> --name <name>
+                 For a laptop pane: the swarm a failed paste is reported to
+
+Exit codes:
+  0  submitted (or queued to an agent that was already working)
+  1  usage error, missing file or pane
+  3  stalled: the prompt wasn't submitted after two Enters
+  4  blocked: the pane shows a dialog (the paste would answer it)
+  5  the composer holds text (--if-composer-empty)
+  6  another sender kept typing into the pane past AGENT_INJECT_LOCK_WAIT
+
+Env: AGENT_INJECT_SUBMIT_TIMEOUT  seconds per Enter to take (default 5)
+     AGENT_INJECT_LOCK_WAIT       seconds to wait for another sender to the
+                                  same pane to finish (default 60)
+
+One sender at a time per pane: a second one waits until the first one's
+prompt is submitted (or failed), so two prompts never glue into one.
+Uses named paste-buffers to prevent interleaving between concurrent injects.
+HELP
+    exit 0
+fi
+
+pane=""
+file=""
+no_submit=false
+wait_ready=false
+force=false
+submit_only=false
+if_composer_empty=false
+
+SUBMIT_TIMEOUT="${AGENT_INJECT_SUBMIT_TIMEOUT:-5}"
+LOCK_WAIT="${AGENT_INJECT_LOCK_WAIT:-60}"
+
+swarm_id="" swarm_name=""
+while [ $# -gt 0 ]; do
+    arg="$1"; shift
+    case "$arg" in
+        --no-submit) no_submit=true ;;
+        --wait-ready) wait_ready=true ;;
+        --force) force=true ;;
+        --submit-only) submit_only=true ;;
+        --if-composer-empty) if_composer_empty=true ;;
+        --id|--name)
+            if [ $# -eq 0 ]; then echo "agent-inject: $arg needs a value" >&2; exit 1; fi
+            if [ "$arg" = --id ]; then swarm_id="$1"; else swarm_name="$1"; fi
+            shift ;;
+        -)
+            # stdin sentinel — only valid in the file position
+            if [ -z "$pane" ]; then
+                echo "Usage: agent-inject <pane-id> <file|-> [--no-submit] [--wait-ready] [--force]" >&2
+                exit 1
+            fi
+            file="-"
+            ;;
+        -*)
+            echo "Unknown option: $arg" >&2
+            echo "Usage: agent-inject <pane-id> <file|-> [--no-submit] [--wait-ready] [--force]" >&2
+            exit 1
+            ;;
+        *)
+            if [ -z "$pane" ]; then
+                pane="$arg"
+            elif [ -z "$file" ]; then
+                file="$arg"
+            fi
+            ;;
+    esac
+done
+
+if [ -z "$pane" ] || { [ -z "$file" ] && ! $submit_only; }; then
+    echo "Usage: agent-inject <pane-id> <file|-> [--no-submit] [--wait-ready] [--force]" >&2
+    exit 1
+fi
+if $submit_only && { [ -n "$file" ] || $no_submit; }; then
+    echo "agent-inject: --submit-only takes no file and no --no-submit" >&2
+    exit 1
+fi
+
+# stdin mode: spool to a temp file so the rest of the flow is uniform.
+cleanup_tmp=""
+if [ "$file" = "-" ] && ! $submit_only; then
+    file="$(mktemp "${TMPDIR:-/tmp}/agent-inject.XXXXXX")"
+    cleanup_tmp="$file"
+    trap '[ -n "$cleanup_tmp" ] && rm -f "$cleanup_tmp"' EXIT
+    cat > "$file"
+fi
+
+if ! $submit_only && [ ! -f "$file" ]; then
+    echo "ERROR: File not found: $file" >&2
+    exit 1
+fi
+
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # agent_servers, agent_pane_engine
+
+# Resolve addressing through the transport layer (handles bare = local). A pane on the
+# laptop, which nothing reaches from here (only the laptop itself resolves its alias):
+# queue the prompt for the laptop's next check of this host.
+resolve_err="$(mktemp "${TMPDIR:-/tmp}/agent-inject-resolve.XXXXXX")"
+if ! resolved="$(tmux-remote resolve-pane "$pane" 2>"$resolve_err")"; then
+    if [[ "$pane" == *:* ]] && ! $submit_only && [ "${pane%%:*}" = "$(agent_servers --laptop)" ]; then
+        rm -f "$resolve_err"
+        rc=0
+        agent-inbox send --to "${pane%%:*}" --pane "${pane#*:}" \
+            ${swarm_id:+--id "$swarm_id"} ${swarm_name:+--name "$swarm_name"} "$file" || rc=$?
+        exit $rc
+    fi
+    cat "$resolve_err" >&2; rm -f "$resolve_err"
+    exit 1
+fi
+rm -f "$resolve_err"
+IFS=$'\t' read -r server _host raw_pane <<< "$resolved"
+
+# ---------------------------------------------------------------------------
+# Remote pane: forward to the host's own agent-inject, prompt piped via stdin.
+# One SSH round-trip; flags propagate; exit code is preserved by tmux-remote.
+# ---------------------------------------------------------------------------
+if [ "$server" != "local" ]; then
+    remote_cmd="AGENT_INJECT_SUBMIT_TIMEOUT=$(printf '%q' "$SUBMIT_TIMEOUT") AGENT_INJECT_LOCK_WAIT=$(printf '%q' "$LOCK_WAIT") agent-inject $(printf '%q' "$raw_pane")"
+    if $submit_only; then
+        remote_cmd="$remote_cmd --submit-only"
+        file=/dev/null
+    else
+        remote_cmd="$remote_cmd -"
+    fi
+    $no_submit && remote_cmd="$remote_cmd --no-submit"
+    $wait_ready && remote_cmd="$remote_cmd --wait-ready"
+    $force && remote_cmd="$remote_cmd --force"
+    $if_composer_empty && remote_cmd="$remote_cmd --if-composer-empty"
+    # Generous timeout: a remote --wait-ready can dwell up to ~10s, another sender's turn at
+    # the pane up to LOCK_WAIT, then two submit-verification windows.
+    rc=0
+    tmux-remote --timeout $((20 + LOCK_WAIT + 2 * SUBMIT_TIMEOUT)) exec "$server" "$remote_cmd" < "$file" || rc=$?
+    exit $rc
+fi
+
+pane="$raw_pane"
+
+# Verify pane exists
+if ! tmux list-panes -a -F '#{pane_id}' 2>/dev/null | grep -q "^${pane}$"; then
+    echo "ERROR: Pane $pane does not exist" >&2
+    exit 1
+fi
+
+# pane_state_file <pane> — the pane's newest agent-state file, or empty.
+# Looked up across ALL tmux-pid dirs (newest wins) rather than scoping to the
+# ambient `tmux display-message -p '#{pid}'`. That ambient lookup is
+# unreliable: it picks the current client's server (wrong pane post
+# tmux-resurrect) and is empty in the non-interactive SSH shell a remote forward
+# runs in — which is why --wait-ready silently no-op'd over SSH. This runs on
+# whichever host owns the pane, so local and remote behave identically.
+# Pattern is whitespace-tolerant to match the pretty-printed state JSON
+# (`"pane_id": "%42"`) — the old no-space pattern never matched, so the wait
+# was a no-op even locally.
+pane_state_file() {
+    # `|| true`: grep exits non-zero on no-match (and on the unexpanded glob
+    # when no state files exist); under `set -euo pipefail` that would abort
+    # the whole script before pasting — the real cause of --wait-ready's
+    # silent failure. Keep the substitution non-fatal.
+    grep -lE "\"pane_id\"[[:space:]]*:[[:space:]]*\"$1\"" \
+        "$HOME/.agent-sessions/state"/*/*.json 2>/dev/null | xargs -r ls -t 2>/dev/null | head -1 || true
+}
+
+# pane_status <pane> — "status<TAB>status_since<TAB>current_tool" from the
+# pane's newest state file, or nothing when it has none.
+pane_status() {
+    local f
+    f="$(pane_state_file "$1")"
+    [ -n "$f" ] || return 0
+    jq -r '[.status // "", .status_since // "", .current_tool // ""] | @tsv' "$f" 2>/dev/null || true
+}
+
+# screen_working <pane> — its screen shows the agent working, by agent_detect's rules for the
+# pane's engine (claude's spinner, muse's and codex's working footers; claude no longer prints
+# "esc to interrupt"). The signal for a state file that lags or doesn't exist (no hooks on that
+# host).
+screen_working() {
+    [ "$("${BASH_SOURCE[0]%/*}/agent-detect" --pane "$1" --engine "$engine" 2>/dev/null)" = working ]
+}
+
+# wait_submitted <pane> <since> — true once the agent is working on a prompt
+# submitted at/after <since> (ISO UTC): UserPromptSubmit set "working" (all
+# three runtimes), or its screen shows it working: the pane wasn't before the paste (verify),
+# and the hook's write can come late (2026-11-05: a submitted FYI read as stalled). Polls
+# SUBMIT_TIMEOUT × 5 times, 0.2 s apart.
+wait_submitted() {
+    local tries=$((SUBMIT_TIMEOUT * 5)) status since
+    local first=$tries
+    while :; do
+        IFS=$'\t' read -r status since _ < <(pane_status "$1") || true
+        if [ "$status" = "working" ] && [[ ! "$since" < "$2" ]]; then
+            return 0
+        fi
+        # The screen at the first poll, then at each second's last: agent-detect takes ~0.1 s,
+        # every poll made a stall's two windows 9 s each, not 5
+        if { [ "$tries" -eq "$first" ] || [ $((tries % 5)) -eq 1 ]; } && screen_working "$1"; then
+            return 0
+        fi
+        tries=$((tries - 1))
+        [ "$tries" -le 0 ] && return 1
+        sleep 0.2
+    done
+}
+
+# Readiness check: wait for agent-state to report "waiting"/"idle".
+if $wait_ready; then
+    ready_deadline=$((SECONDS + 10))
+
+    while [ $SECONDS -lt $ready_deadline ]; do
+        state_file=$(pane_state_file "$pane")
+
+        if [ -z "$state_file" ]; then
+            break  # no state file = session hasn't started hooks, assume ready
+        fi
+
+        status=$(jq -r '.status // "unknown"' "$state_file" 2>/dev/null || echo "unknown")
+        case "$status" in
+            waiting|idle) break ;;  # ready for input
+            *) sleep 0.5 ;;         # working/compacting — wait
+        esac
+    done
+fi
+
+# One sender at a time per pane, from the checks below to the verified submit: a second
+# sender's paste between the first one's paste and its Enter taking glued the two into one
+# prompt, or left both unsent (an orchestrator, 2026-12-08 and 12-10).
+if ! agent_pane_lock "$pane" "$LOCK_WAIT"; then
+    echo "agent-inject: another sender has been typing into $pane for ${LOCK_WAIT}s: nothing pasted" >&2
+    exit 6
+fi
+
+# pane_engine <pane> — which harness is running in this pane (agent-hooks-lib's
+# agent_pane_engine). Decides whether a submit is verified: "unknown" (a plain
+# shell) is not.
+pane_engine() { agent_pane_engine "$1"; }
+
+engine="$(pane_engine "$pane")"
+pre_status=""
+IFS=$'\t' read -r pre_status _ _ < <(pane_status "$pane") || true
+
+# Never type into an open dialog: the paste would answer it. The status bar's own verdict
+# (agent-detect --status: the state file, checked against the screen), so a dialog the state
+# file no longer names (a later notification rewrote its tool) or never named (muse's
+# approvals fire no hook) counts too. A plain shell shows no agent dialog.
+if ! $force && [ "${engine:-unknown}" != "unknown" ]; then
+    verdict="$("${BASH_SOURCE[0]%/*}/agent-detect" --pane "$pane" --engine "$engine" --status --explain)" || true
+    if [ "${verdict%%$'\n'*}" = needs_input ]; then
+        echo "agent-inject: $pane is showing a dialog ($(sed -n 2p <<< "$verdict"); $(sed -n 3p <<< "$verdict")), not pasting (--force to override)" >&2
+        exit 4
+    fi
+fi
+
+# --if-composer-empty: never paste into a half-typed message (the inbox's pickup on the laptop:
+# the user may be typing in that pane).
+if $if_composer_empty && [ -n "$(agent_composer_text local "$pane")" ]; then
+    echo "agent-inject: $pane's composer holds text (someone is typing there): nothing pasted" >&2
+    exit 5
+fi
+
+# Verify only agent panes (same process test as status-bar membership): a
+# plain shell never reports "working". A busy agent queues the prompt, and
+# state can't tell queued from submitted, so that isn't verified either
+# (swarm-send relies on queuing while working).
+verify=false
+if [ "${engine:-unknown}" != "unknown" ] && [ "$pre_status" != "working" ] && ! screen_working "$pane"; then
+    verify=true
+fi
+paste_ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+# Inject via named paste-buffer. -p brackets the paste when the app enabled
+# bracketed-paste mode, so a multi-line prompt is one paste instead of a stream
+# of Enters; apps that didn't ask get it unbracketed. Trailing newlines are
+# dropped: bracketed they'd leave a blank line in the composer, unbracketed
+# they'd be an Enter (even with --no-submit).
+if ! $submit_only; then
+    buf_name="inject-$$"
+    content="$(cat "$file")"
+    printf '%s' "$content" | tmux load-buffer -b "$buf_name" -
+    tmux paste-buffer -p -b "$buf_name" -t "$pane"
+    tmux delete-buffer -b "$buf_name" 2>/dev/null || true
+fi
+
+if ! $no_submit; then
+    # No settle delay: with the paste bracketed, its end marker precedes the
+    # Enter in the byte stream, so the TUI can't take the Enter as part of the
+    # paste. Measured 2026-09-24 on live sessions, first Enter taking with no
+    # delay: claude 16/16, muse 18/18 (1/3/40-line prompts); codex 0.166.0
+    # 15/15 (2026-11-09, 1/3/40 lines: its paste-burst detector leaves a
+    # bracketed paste alone);
+    # unbracketed with no delay, muse failed 3/3. This replaced per-engine
+    # guesses (0.3 s claude, 0.8 s muse, +15 ms/line) that still left
+    # muse follow-ups stuck. Apps without bracketed-paste mode fall back on the
+    # verify-and-retry below.
+    tmux send-keys -t "$pane" C-m
+
+    # Verify the Enter took; one more if not; then fail loudly (exit 3) so
+    # swarm-send and /debate stop at once instead of timing out a round.
+    if $verify && ! wait_submitted "$pane" "$paste_ts"; then
+        tmux send-keys -t "$pane" C-m
+        if ! wait_submitted "$pane" "$paste_ts"; then
+            echo "agent-inject: prompt to $pane not submitted after two Enters (${SUBMIT_TIMEOUT}s each): stalled" >&2
+            exit 3
+        fi
+        echo "agent-inject: $pane needed a second Enter" >&2
+    fi
+fi

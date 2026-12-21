@@ -1,0 +1,597 @@
+#!/usr/bin/env bash
+# agent-refresh-test — scenario tests for agent-refresh (D6, the session refresh)
+# Covers: agent-refresh
+#
+# Usage: agent-refresh-test              Run all scenarios
+#        agent-refresh-test <name>       Run a specific scenario
+#        agent-refresh-test --list       List available scenarios
+#
+# Panes live on a private tmux server (private_tmux), never on yours. The "agent" in a pane
+# is a fake TUI named like the runtime (a python symlinked as claude, codex or muse, which is
+# how agent_pane_engine tells an agent pane from a shell): it draws that runtime's screen
+# (scrubbed from real ones, 12-11), writes agent-state files, and logs what it gets:
+# "CLEAR" for the runtime's restart command (/clear, codex's /new), "NAME <name>" for
+# /rename or /name, "SUBMIT <text>" for anything else submitted. Its env:
+#   FAKE_SID       its session id (default sid-1); a restart writes a new one (sid-2)
+#   FAKE_BUSY      seconds it works at start (state working, a spinner) before its turn ends
+#   FAKE_FOOTER    text after claude's footer (" · 1 shell": a background shell runs)
+#   FAKE_BG_LINE   1 (codex): its "1 background terminal running" line above the composer
+#   FAKE_COMPOSER  text in its composer (someone typing)
+#   FAKE_DIALOG    1: a dialog in its composer's place
+#   FAKE_IGNORE_CLEAR  1: the restart command does nothing
+#   FAKE_DROP_TODO     1: the restart unsets the pane's @todo
+#   FAKE_TITLE     the pane title it sets at start (codex: "<name> | sandbox")
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-refresh-test
+AR="$BIN_DIR/agent-refresh"
+
+T="$(mktemp -d)"
+mkdir -p "$T/home" "$T/agents" "$T/stubs" "$T/sandbox"
+for e in claude muse codex; do ln -s "$(command -v python3)" "$T/agents/$e"; done
+
+cat > "$T/fake.py" <<'EOF'
+import json, os, select, subprocess, sys, time, tty
+engine = os.environ["FAKE_ENGINE"]
+env = os.environ.get
+log = open(env("FAKE_LOG"), "a", buffering=1)
+pane = env("TMUX_PANE")
+state_dir = env("FAKE_STATE_DIR")
+sid = env("FAKE_SID", "sid-1")
+footer = env("FAKE_FOOTER", "")
+composer = env("FAKE_COMPOSER", "")
+RULE = "─" * 60
+restart_cmd = "/new" if engine == "codex" else "/clear"
+name_cmd = {"codex": "/rename", "muse": "/name"}.get(engine)
+
+def state(status):
+    os.makedirs(state_dir, exist_ok=True)
+    f = os.path.join(state_dir, f"fake{pane[1:]}-{sid}.json")
+    with open(f + ".tmp", "w") as fh:
+        json.dump({"session_id": sid, "pane_id": pane, "status": status, "current_tool": None,
+                   "status_since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, fh, indent=2)
+    os.replace(f + ".tmp", f)
+
+def out(s):
+    sys.stdout.write(s.replace("\n", "\r\n"))
+    sys.stdout.flush()
+
+def title(t):
+    out(f"\x1b]2;{t}\x1b\\")
+
+def draw(kind):
+    out("\x1b[2J\x1b[H")
+    if engine == "codex":
+        top = {"fresh": ">_ OpenAI Codex (v0.175.0)\n   ~/sandbox\n",
+               "working": "• Working (3s • esc to interrupt)\n",
+               "idle": "• did the thing\n  Worked for 25s • 7:04 PM\n"}[kind]
+        prompt = "\x1b[1m›\x1b[0m " + (composer or "\x1b[2mAsk Codex to do anything\x1b[0m")
+        bg = "  1 background terminal running · /ps to view · /stop to close\n" if env("FAKE_BG_LINE") == "1" else ""
+        out(top + bg + prompt + "\n  gpt · ~/sandbox\n  ← for agents · ? for shortcuts")
+        return
+    if engine == "muse":
+        top = {"fresh": f"To continue this session, run muse resume {fresh_from}\n",
+               "working": "◆ thinking (esc to interrupt)\n",
+               "idle": "◆ did the thing\n"}[kind]
+        out(top + "\n" + RULE + "\n❯ " + composer + "\n" + RULE + "\n  model · ~/sandbox · YOLO")
+        return
+    top = {"fresh": "\n",
+           "working": "✢ Zesting… (3s · ↓ 165 tokens)\n",
+           "idle": "✻ Brewed for 3s · done 11:05 PM\n"}[kind]
+    if env("FAKE_DIALOG") == "1":
+        out(top + "\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n\n Esc to cancel")
+        return
+    out(top + "\n" + RULE + "\n❯ " + composer + "\n" + RULE +
+        "\n  dev-a | lab | 🧠 6%\n  -- INSERT -- ⏵⏵ auto mode on" + footer)
+
+fresh_from = sid
+tty.setraw(0)
+out("\x1b[?2004h")
+if env("FAKE_TITLE"):
+    title(env("FAKE_TITLE"))
+busy_until = time.time() + float(env("FAKE_BUSY", "0"))
+if busy_until > time.time():
+    state("working"); draw("working")
+else:
+    busy_until = 0.0
+    state("waiting"); draw("idle")
+log.write("READY\n")
+START, END = b"\x1b[200~", b"\x1b[201~"
+buf, text, in_paste = b"", b"", False
+while True:
+    ready, _, _ = select.select([0], [], [], 0.1)
+    if busy_until and time.time() > busy_until:
+        busy_until = 0.0
+        state("waiting"); draw("idle")
+        log.write("IDLE\n")
+    if not ready:
+        continue
+    data = os.read(0, 4096)
+    if not data:
+        break
+    buf += data
+    while buf:
+        if buf.startswith(START):
+            in_paste, buf = True, buf[len(START):]
+            continue
+        if buf.startswith(END):
+            in_paste, buf = False, buf[len(END):]
+            continue
+        if buf[:1] == b"\x1b" and len(buf) < len(START) and (START.startswith(buf) or END.startswith(buf)):
+            break
+        c, buf = buf[:1], buf[1:]
+        if c != b"\r" or in_paste:
+            text += c
+            continue
+        line, text = text.decode(errors="replace").strip(), b""
+        if not line:
+            continue
+        if line == restart_cmd:
+            log.write("CLEAR\n")
+            if env("FAKE_IGNORE_CLEAR") == "1":
+                continue
+            fresh_from, sid, composer = sid, "sid-2", ""
+            if env("FAKE_DROP_TODO") == "1":
+                subprocess.run(["tmux", "set", "-p", "-u", "-t", pane, "@todo"])
+            if engine != "claude":
+                title("sandbox")
+            state("waiting"); draw("fresh")
+        elif name_cmd and line.startswith(name_cmd + " "):
+            n = line[len(name_cmd) + 1:]
+            log.write(f"NAME {n}\n")
+            title(f"{n} | sandbox" if engine == "codex" else n)
+        else:
+            log.write(f"SUBMIT {line}\n")
+            state("working"); draw("working")
+            busy_until = time.time() + 1
+EOF
+
+suite_teardown() { rm -rf "$T"; }
+
+# Fast knobs for the driver: polls, the composer's hold, the restart's wait
+export AGENT_REFRESH_POLL=0.2 AGENT_REFRESH_HOLD=2 AGENT_REFRESH_RESTART_TIMEOUT=4
+export AGENT_INJECT_SUBMIT_TIMEOUT=2 SWARM_NAME_TIMEOUT=4 SWARM_NAME_BOOT_TIMEOUT=10
+
+# start_fake <runtime> [env...] — a new fake agent as the child of a bash pane, its state
+# files where agent-hooks-lib looks (~/.agent-sessions/state/<tmux server pid>/); sets PANE,
+# FAKE_LOG
+N=0
+PANE=""
+FAKE_LOG=""
+start_fake() {
+    local runtime="$1"; shift
+    N=$((N + 1))
+    FAKE_LOG="$T/fake-$N.log"; : > "$FAKE_LOG"
+    tmux has-session -t keep 2>/dev/null || tmux new-session -d -s keep -x 120 -y 30
+    local server_pid
+    server_pid=$(tmux display-message -p -t keep '#{pid}')
+    PANE="$(tmux new-session -d -P -F '#{pane_id}' -s "s$N" -x 120 -y 30 -c "$T/sandbox" \
+        env HOME="$T/home" FAKE_ENGINE="$runtime" FAKE_LOG="$FAKE_LOG" FAKE_STATE_DIR="$T/home/.agent-sessions/state/$server_pid" \
+        "$@" bash -c '"$0" "$1"; true' "$T/agents/$runtime" "$T/fake.py")"
+    wait_for 'grep -q READY "$FAKE_LOG"' 25 0.2 || echo "fake agent didn't start" >&2
+}
+
+# refresh [args...] — agent-refresh with the suite's HOME; RC, OUT (stdout + stderr)
+RC=0
+OUT=""
+refresh() {
+    RC=0
+    OUT=$(HOME="$T/home" "$AR" "$@" 2>&1) || RC=$?
+}
+
+logged() { grep -q "^$1" "$FAKE_LOG"; }
+count() { grep -c "^$1" "$FAKE_LOG" || true; }
+# the driver's log: the newest in the refresh folder
+driver_log() { ls -t "$T/home/.cache/agent-sessions/refresh/"*.log 2>/dev/null | head -1; }
+driver_says() { local f; f=$(driver_log); [ -n "$f" ] && grep -q -- "$1" "$f"; }
+pending() { ls "$T/home/.cache/agent-sessions/refresh/pending-"* >/dev/null 2>&1; }
+
+# refresh_then_kill_group [args...] — refresh from a process group of its own, everything left
+# in that group killed once agent-refresh returns (as a turn's end may): what its helper must
+# outlive; RC, OUT
+refresh_then_kill_group() {
+    RC=0
+    OUT=$(HOME="$T/home" python3 -c 'import os, signal, subprocess, sys
+os.setpgrp()
+rc = subprocess.call(sys.argv[1:])
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.killpg(0, signal.SIGTERM)
+sys.exit(rc)' "$AR" "$@" 2>&1) || RC=$?
+}
+
+# path_without <tool> — PATH with <tool> gone (macOS has no setsid(1)): each directory holding
+# it replaced by a mirror of its other entries
+path_without() {
+    local dir out="" n=0 IFS=:
+    for dir in $PATH; do
+        if [ -e "$dir/$1" ]; then
+            n=$((n + 1))
+            mkdir -p "$T/path-$n"
+            ln -s "$dir"/* "$T/path-$n/" 2>/dev/null || true
+            rm -f "$T/path-$n/$1"
+            dir="$T/path-$n"
+        fi
+        out="${out:+$out:}$dir"
+    done
+    printf '%s' "$out"
+}
+
+# ============================================================================
+# Same pane: claude
+# ============================================================================
+
+scenario_refresh_clears_the_pane_then_submits_the_kickoff() {
+    echo "Scenario: an idle claude gets /clear, then its kick-off, in the same pane"
+
+    # given
+    start_fake claude; local pane="$PANE"
+    echo "Continue the lab work: read handoff.md" > "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+
+    # then
+    check "exit 0, scheduled" '[ "$RC" -eq 0 ]'
+    check "it says when the pane restarts and where the log is" \
+        'grep -q "restarts once" <<< "$OUT" && grep -q "log:" <<< "$OUT"'
+    check "the restart command reached the agent" 'wait_for "logged CLEAR" 30 0.2'
+    check "then the kick-off, submitted" \
+        'wait_for "logged \"SUBMIT Continue the lab work: read handoff.md\"" 30 0.2'
+    check "the clear came before the kick-off" \
+        '[ "$(grep -n -m1 "^CLEAR" "$FAKE_LOG" | cut -d: -f1)" -lt "$(grep -n -m1 "^SUBMIT" "$FAKE_LOG" | cut -d: -f1)" ]'
+    check "the driver logged it done" 'wait_for "driver_says done" 10 0.2'
+    check "no refresh left pending" 'wait_for "! pending" 10 0.2'
+}
+
+scenario_refresh_waits_for_the_turn_to_end() {
+    echo "Scenario: a claude still working gets nothing until its turn ends"
+
+    # given: its turn ends in 3 s
+    start_fake claude FAKE_BUSY=3; local pane="$PANE"
+    echo "kick" > "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+    sleep 1.5
+
+    # then
+    check "scheduled" '[ "$RC" -eq 0 ]'
+    check "nothing typed while it works" '[ "$(count CLEAR)" -eq 0 ] && [ "$(count SUBMIT)" -eq 0 ]'
+    check "cleared once its turn ended" 'wait_for "logged CLEAR" 40 0.2'
+    check "the turn ended before the clear" \
+        '[ "$(grep -n -m1 "^IDLE" "$FAKE_LOG" | cut -d: -f1)" -lt "$(grep -n -m1 "^CLEAR" "$FAKE_LOG" | cut -d: -f1)" ]'
+    check "then the kick-off" 'wait_for "logged \"SUBMIT kick\"" 30 0.2'
+}
+
+scenario_refresh_s_helper_outlives_its_caller_without_setsid_too() {
+    echo "Scenario: the helper runs in a session of its own, so it outlives its caller's process group (a turn's end may kill it): with setsid(1), and without it, as on macOS"
+
+    # given: an idle claude
+    start_fake claude; local pane="$PANE"
+    echo "kick with setsid" > "$T/kickoff.md"
+
+    # when: refreshed by a caller whose process group dies as soon as agent-refresh returns
+    refresh_then_kill_group --pane "$pane" --prompt "$T/kickoff.md"
+
+    # then
+    check "exit 0 (got $RC: $OUT)" '[ "$RC" -eq 0 ]'
+    check "cleared, then the kick-off" \
+        'wait_for "logged CLEAR" 30 0.2 && wait_for "logged \"SUBMIT kick with setsid\"" 30 0.2'
+
+    # given: another idle claude, and no setsid on PATH
+    start_fake claude; pane="$PANE"
+    echo "kick without setsid" > "$T/kickoff.md"
+    local path; path=$(path_without setsid)
+
+    # when
+    PATH="$path" refresh_then_kill_group --pane "$pane" --prompt "$T/kickoff.md"
+
+    # then
+    check "no setsid on that PATH" '! PATH="$path" command -v setsid'
+    check "exit 0 (got $RC: $OUT)" '[ "$RC" -eq 0 ]'
+    check "cleared, then the kick-off" \
+        'wait_for "logged CLEAR" 30 0.2 && wait_for "logged \"SUBMIT kick without setsid\"" 30 0.2'
+}
+
+scenario_refresh_refuses_while_a_background_shell_runs() {
+    echo "Scenario: claude's footer says a background shell runs: refused at once"
+
+    # given
+    start_fake claude FAKE_FOOTER=" · 1 shell"; local pane="$PANE"
+    echo "kick" > "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+    sleep 1
+
+    # then
+    check "exit 3" '[ "$RC" -eq 3 ]'
+    check "it says why, and what to do" 'grep -q "background shell" <<< "$OUT"'
+    check "nothing typed" '[ "$(count CLEAR)" -eq 0 ]'
+    check "nothing left pending" '! pending'
+}
+
+scenario_refresh_refuses_while_a_codex_background_terminal_runs() {
+    echo "Scenario: codex's line above its composer says a background terminal runs: refused"
+
+    # given: the line sits 4th from the bottom, as on codex 0.175 (12-11 23:53)
+    start_fake codex FAKE_BG_LINE=1 FAKE_TITLE="lab-codex | sandbox"; local pane="$PANE"
+    echo "kick" > "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+    sleep 1
+
+    # then
+    check "exit 3" '[ "$RC" -eq 3 ]'
+    check "it names the background terminal" 'grep -q "background terminal" <<< "$OUT"'
+    check "nothing typed" '[ "$(count CLEAR)" -eq 0 ]'
+    check "nothing left pending" '! pending'
+}
+
+scenario_refresh_gives_up_while_the_composer_holds_text() {
+    echo "Scenario: someone typing in the composer: the driver waits its hold, then gives up"
+
+    # given: a half-typed message
+    start_fake claude FAKE_COMPOSER="half typed"; local pane="$PANE"
+    echo "kick" > "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+
+    # then
+    check "scheduled" '[ "$RC" -eq 0 ]'
+    check "the driver gave up on the composer" 'wait_for "driver_says \"gave up\"" 40 0.2'
+    check "it says why" 'driver_says composer'
+    check "nothing typed" '[ "$(count CLEAR)" -eq 0 ] && [ "$(count SUBMIT)" -eq 0 ]'
+    check "nothing left pending" 'wait_for "! pending" 10 0.2'
+}
+
+scenario_refresh_gives_up_on_an_open_dialog() {
+    echo "Scenario: a dialog open in the pane: nothing typed into it"
+
+    # given
+    start_fake claude FAKE_DIALOG=1; local pane="$PANE"
+    echo "kick" > "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+
+    # then
+    check "the driver gave up" 'wait_for "driver_says \"gave up\"" 40 0.2'
+    check "it names the dialog" 'driver_says dialog'
+    check "nothing typed" '[ "$(count CLEAR)" -eq 0 ] && [ "$(count SUBMIT)" -eq 0 ]'
+}
+
+scenario_refresh_gives_up_when_the_restart_does_not_take() {
+    echo "Scenario: /clear doesn't take (no new session): the kick-off isn't pasted"
+
+    # given
+    start_fake claude FAKE_IGNORE_CLEAR=1; local pane="$PANE"
+    echo "kick" > "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+
+    # then
+    check "the restart command was sent" 'wait_for "logged CLEAR" 30 0.2'
+    check "the driver gave up" 'wait_for "driver_says \"gave up\"" 40 0.2'
+    check "it says the restart didn't take" 'driver_says "didn.t take"'
+    check "no kick-off into the old conversation" '[ "$(count SUBMIT)" -eq 0 ]'
+}
+
+scenario_refresh_puts_the_card_back_if_the_restart_dropped_it() {
+    echo "Scenario: the pane's @todo is kept: set again if the restart dropped it"
+
+    # given: a card on the pane, and a restart that unsets it
+    start_fake claude FAKE_DROP_TODO=1; local pane="$PANE"
+    tmux set -p -t "$pane" @todo "$T/TODO-lab.md"
+    echo "kick" > "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+
+    # then
+    check "the kick-off went" 'wait_for "logged \"SUBMIT kick\"" 40 0.2'
+    check "the card is the pane's again" '[ "$(tmux show -pqv -t "$pane" @todo)" = "$T/TODO-lab.md" ]'
+}
+
+scenario_refresh_refuses_a_second_refresh_of_the_same_pane() {
+    echo "Scenario: a refresh already pending on the pane: a second one is refused"
+
+    # given: a pane still working, one refresh scheduled
+    start_fake claude FAKE_BUSY=4; local pane="$PANE"
+    echo "kick" > "$T/kickoff.md"
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+
+    # then
+    check "exit 3" '[ "$RC" -eq 3 ]'
+    check "it says one is pending" 'grep -q "pending" <<< "$OUT"'
+    check "the first one still goes through, once" \
+        'wait_for "logged \"SUBMIT kick\"" 40 0.2 && sleep 1 && [ "$(count CLEAR)" -eq 1 ]'
+}
+
+scenario_refresh_refuses_a_missing_or_empty_kickoff() {
+    echo "Scenario: no kick-off to paste: refused, nothing scheduled"
+
+    # given
+    start_fake claude; local pane="$PANE"
+    : > "$T/empty.md"
+
+    # when / then
+    refresh --pane "$pane" --prompt "$T/nope.md"
+    check "a missing file: exit 1" '[ "$RC" -eq 1 ]'
+    refresh --pane "$pane" --prompt "$T/empty.md"
+    check "an empty file: exit 1" '[ "$RC" -eq 1 ]'
+    refresh --pane "$pane"
+    check "no --prompt: exit 1" '[ "$RC" -eq 1 ]'
+    check "nothing pending" '! pending'
+}
+
+scenario_refresh_refuses_a_stale_kickoff() {
+    echo "Scenario: a kick-off written over an hour ago (an old handoff's): refused"
+
+    # given
+    start_fake claude; local pane="$PANE"
+    echo "yesterday's kick" > "$T/old.md"
+    touch -d '2 hours ago' "$T/old.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/old.md"
+
+    # then
+    check "exit 1" '[ "$RC" -eq 1 ]'
+    check "it says to write a fresh one" 'grep -q "fresh" <<< "$OUT"'
+    check "nothing pending" '! pending'
+}
+
+scenario_refresh_refuses_a_pane_without_an_agent() {
+    echo "Scenario: a plain shell pane, or a pane that isn't there: refused"
+
+    # given
+    local shell
+    shell=$(tmux new-session -d -P -F '#{pane_id}' -s "shell$N" -x 120 -y 30 bash)
+    echo "kick" > "$T/kickoff.md"
+
+    # when / then
+    refresh --pane "$shell" --prompt "$T/kickoff.md"
+    check "a shell: exit 1" '[ "$RC" -eq 1 ]'
+    check "it says no agent runs there" 'grep -q "no agent" <<< "$OUT"'
+    refresh --pane "%9999" --prompt "$T/kickoff.md"
+    check "no such pane: exit 1" '[ "$RC" -eq 1 ]'
+}
+
+scenario_help_and_unknown_flags() {
+    echo "Scenario: --help prints usage and acts on nothing; an unknown flag is refused"
+
+    # when / then
+    refresh --help
+    check "--help: exit 0, usage" '[ "$RC" -eq 0 ] && grep -q "^Usage: agent-refresh" <<< "$OUT"'
+    refresh --prompt "$T/kickoff.md" --bogus
+    check "an unknown flag: exit 1" '[ "$RC" -eq 1 ] && grep -q "Usage" <<< "$OUT"'
+}
+
+# ============================================================================
+# Same pane: codex and muse, which lose their name on a restart
+# ============================================================================
+
+scenario_refresh_starts_a_new_codex_chat_and_names_it_again() {
+    echo "Scenario: codex gets /new, its name back (/rename), then the kick-off"
+
+    # given: a named codex
+    start_fake codex FAKE_TITLE="lab-codex | sandbox"; local pane="$PANE"
+    echo "kick codex" > "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+
+    # then
+    check "scheduled" '[ "$RC" -eq 0 ]'
+    check "/new reached it" 'wait_for "logged CLEAR" 30 0.2'
+    check "renamed after the restart" 'wait_for "logged \"NAME lab-codex\"" 40 0.2'
+    check "then the kick-off" 'wait_for "logged \"SUBMIT kick codex\"" 40 0.2'
+    check "named before the kick-off" \
+        '[ "$(grep -n -m1 "^NAME" "$FAKE_LOG" | cut -d: -f1)" -lt "$(grep -n -m1 "^SUBMIT" "$FAKE_LOG" | cut -d: -f1)" ]'
+}
+
+scenario_refresh_clears_a_muse_and_names_it_again() {
+    echo "Scenario: muse gets /clear, its name back (/name), then the kick-off"
+
+    # given: a named muse
+    start_fake muse FAKE_TITLE="lab-muse"; local pane="$PANE"
+    echo "kick muse" > "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+
+    # then
+    check "/clear reached it" 'wait_for "logged CLEAR" 30 0.2'
+    check "renamed after the restart" 'wait_for "logged \"NAME lab-muse\"" 40 0.2'
+    check "then the kick-off" 'wait_for "logged \"SUBMIT kick muse\"" 40 0.2'
+}
+
+scenario_refresh_leaves_an_unnamed_codex_unnamed() {
+    echo "Scenario: a codex with no name gets /new and the kick-off, no /rename"
+
+    # given: its title is the project alone
+    start_fake codex FAKE_TITLE="sandbox"; local pane="$PANE"
+    echo "kick plain" > "$T/kickoff.md"
+
+    # when
+    refresh --pane "$pane" --prompt "$T/kickoff.md"
+
+    # then
+    check "the kick-off went" 'wait_for "logged \"SUBMIT kick plain\"" 40 0.2'
+    check "no /rename" '[ "$(count NAME)" -eq 0 ]'
+}
+
+# ============================================================================
+# A successor window (--window)
+# ============================================================================
+
+# A stand-in swarm-spawn: logs its arguments, starts a fake claude in a new window of the
+# private server, sets the --todo card on it, prints its pane (swarm-spawn itself: swarm-test)
+cat > "$T/stubs/swarm-spawn" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >> "$T/spawn.log"
+todo=""
+while [ \$# -gt 0 ]; do case "\$1" in --todo) todo="\$2"; shift 2 ;; *) shift ;; esac; done
+log="$T/successor.log"; : > "\$log"
+server_pid=\$(tmux display-message -p -t keep '#{pid}')
+pane=\$(tmux new-window -d -P -F '#{pane_id}' -t keep -c "$T/sandbox" \\
+    env HOME="$T/home" FAKE_ENGINE=claude FAKE_LOG="\$log" FAKE_SID=sid-new FAKE_STATE_DIR="$T/home/.agent-sessions/state/\$server_pid" \\
+    bash -c '"\$0" "\$1"; true' "$T/agents/claude" "$T/fake.py")
+[ -z "\$todo" ] || tmux set -p -t "\$pane" @todo "\$todo"
+echo "\$pane"
+EOF
+chmod +x "$T/stubs/swarm-spawn"
+
+scenario_window_starts_a_successor_with_the_kickoff_and_the_card() {
+    echo "Scenario: --window: a successor in a new window gets the kick-off and the card"
+
+    # given: a named claude with a card
+    start_fake claude FAKE_TITLE="✳ lab"; local pane="$PANE"
+    tmux set -p -t "$pane" @todo "$T/TODO-lab.md"
+    echo "kick successor" > "$T/kickoff.md"
+    : > "$T/spawn.log"
+
+    # when
+    RC=0
+    OUT=$(PATH="$T/stubs:$PATH" HOME="$T/home" "$AR" --pane "$pane" --prompt "$T/kickoff.md" --window 2>&1) || RC=$?
+
+    # then
+    check "exit 0" '[ "$RC" -eq 0 ]'
+    check "spawned in a window of its own, named after this session" \
+        'grep -q -- "--window" "$T/spawn.log" && grep -q -- "--name lab-2" "$T/spawn.log"'
+    check "the same runtime, folder and card" \
+        'grep -q -- "--runtime claude" "$T/spawn.log" && grep -q -- "--cwd $T/sandbox" "$T/spawn.log" && grep -q -- "--todo $T/TODO-lab.md" "$T/spawn.log"'
+    check "no prompt to swarm-spawn (no swarm preamble)" '! grep -q -- "--prompt" "$T/spawn.log"'
+    check "the successor got the kick-off" 'wait_for "grep -q \"^SUBMIT kick successor\" \"$T/successor.log\"" 30 0.2'
+    check "the card moved off the old pane" '[ -z "$(tmux show -pqv -t "$pane" @todo)" ]'
+    check "the old session got nothing" '[ "$(count CLEAR)" -eq 0 ] && [ "$(count SUBMIT)" -eq 0 ]'
+    check "it names the successor's pane" 'grep -q "%[0-9]" <<< "$OUT"'
+}
+
+scenario_window_bumps_a_numbered_name_and_takes_name() {
+    echo "Scenario: --window after lab-2 names lab-3; --name names it outright"
+
+    # given
+    start_fake claude FAKE_TITLE="✳ lab-2"; local pane="$PANE"
+    echo "kick" > "$T/kickoff.md"
+
+    # when / then
+    : > "$T/spawn.log"
+    PATH="$T/stubs:$PATH" HOME="$T/home" "$AR" --pane "$pane" --prompt "$T/kickoff.md" --window >/dev/null 2>&1 || true
+    check "lab-2 → lab-3" 'grep -q -- "--name lab-3" "$T/spawn.log"'
+    : > "$T/spawn.log"
+    PATH="$T/stubs:$PATH" HOME="$T/home" "$AR" --pane "$pane" --prompt "$T/kickoff.md" --window --name fresh >/dev/null 2>&1 || true
+    check "--name fresh" 'grep -q -- "--name fresh" "$T/spawn.log"'
+}
+
+run_suite "agent-refresh tests" "$@"

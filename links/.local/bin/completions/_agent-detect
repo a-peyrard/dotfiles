@@ -1,0 +1,9 @@
+#compdef agent-detect
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '(--pane)--file[a saved screen]:screen:_files' \
+    '(--file)--pane[a live tmux pane]:pane:_agent_panes' \
+    '--engine[the rules to use]:engine:(claude muse codex)' \
+    '--explain[show the rule and the lines it matched]' \
+    '(--file)--status[the pane'"'"'s status, as the status bar gives it (state file + screen)]'

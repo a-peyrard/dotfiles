@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# swarm-nudge — Unstick a worker that hasn't responded after a timeout
+#
+# Usage: swarm-nudge --id <swarm-id> --name <name> [--file <response-path>]
+#
+# The sanctioned "no file after timeout" path, instead of each orchestrator
+# writing its own nudge:
+#   1. worker pane dead         → print its recorded reason, exit 2
+#   2. prompt unsent in composer → press Enter (the paste never submitted)
+#   3. otherwise                 → re-send the save-to-path + swarm-respond
+#                                  instruction via agent-inject (verified)
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
+    cat << 'HELP'
+Usage: swarm-nudge --id <swarm-id> --name <name> [--file <response-path>]
+
+Unstick a worker that hasn't written its response after a timeout.
+
+  1. Its pane is dead: print the reason its launcher recorded, exit 2.
+  2. Text sits unsent in its composer (e.g. "[Pasted text #1 +42 lines]",
+     "[Pasted Content 2330 chars]"): press Enter.
+  3. Otherwise: re-send "write your answer to <file>, then run swarm-respond"
+     through agent-inject, which verifies the submit.
+
+Options:
+  --id <string>    Swarm identifier
+  --name <string>  Worker name (as in panes.txt)
+  --file <path>    Response path the worker was told to write
+                   (default: <swarm folder>/response-<name>.md)
+
+Exit codes:
+  0  nudged (Enter pressed, or reminder submitted)
+  1  usage error, or the name is not in panes.txt
+  2  the worker's pane is dead
+  3  stalled: the nudge wasn't submitted
+  4  blocked: the worker shows a permission/question dialog
+HELP
+    exit 0
+fi
+
+id=""
+name=""
+file=""
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --id) id="$2"; shift 2 ;;
+        --name) name="$2"; shift 2 ;;
+        --file) file="$2"; shift 2 ;;
+        *) echo "Unknown option: $1" >&2; exit 1 ;;
+    esac
+done
+
+if [ -z "$id" ] || [ -z "$name" ]; then
+    echo "Usage: swarm-nudge --id <swarm-id> --name <name> [--file <response-path>]" >&2
+    exit 1
+fi
+
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # swarm_dir, swarm_panes
+swarm_dir="$(swarm_dir "$id")"
+panes_file="${swarm_dir}/panes.txt"
+[ -n "$file" ] || file="${swarm_dir}/response-${name}.md"
+
+pane_line=$(swarm_panes "$panes_file" | grep "^${name}:" | head -1) || true
+IFS=: read -r _pname server pane <<< "$pane_line"
+if [ -z "${pane:-}" ]; then
+    echo "ERROR: '${name}' not found in ${panes_file}" >&2
+    exit 1
+fi
+
+# A worker on the laptop (servers.toml's laptop entry), which nothing reaches: dead once the
+# laptop left its error file here (a paste that failed, its pane gone). Its screen can't be read
+# (agent_composer_text finds nothing), so the reminder goes through the inbox (step 3).
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # agent_servers
+on_laptop=false
+if [ "$server" != local ] && [ "$server" = "$(agent_servers --laptop)" ]; then
+    on_laptop=true
+fi
+if $on_laptop && [ -f "${swarm_dir}/error-${name}.md" ]; then
+    echo "DEAD: ${name} (${server}:${pane})"
+    sed 's/^/  /' "${swarm_dir}/error-${name}.md"
+    exit 2
+fi
+
+# 1. Dead worker: nothing to nudge. Show the reason its launcher left, if any
+#    (on the worker's host).
+if ! $on_laptop && ! swarm_worker_alive "$server" "$pane" "$id" "$name"; then
+    echo "DEAD: ${name} (${server}:${pane})"
+    err="${swarm_dir}/error-${name}.md"
+    if [ "$server" = "local" ]; then
+        [ -f "$err" ] && sed 's/^/  /' "$err"
+    else
+        tmux-remote exec "$server" "cat '$err'" 2>/dev/null | sed 's/^/  /' || true
+    fi
+    exit 2
+fi
+
+# 2. The prompt never submitted: an Enter sends it. agent-inject verifies it took
+#    (state or working footer; claude can keep the text on screen for seconds
+#    while its UserPromptSubmit hooks run) and refuses an open dialog.
+if [ -n "$(agent_composer_text "$server" "$pane")" ]; then
+    rc=0
+    agent-inject "${server}:${pane}" --submit-only || rc=$?
+    [ $rc -eq 0 ] && echo "Unsent prompt in ${name}'s composer: pressed Enter"
+    exit $rc
+fi
+
+# 3. Re-send the completion instruction. The full swarm-respond form works for
+#    spawned workers and for sessions asked through /swarm alike.
+nudge_file=$(mktemp "${TMPDIR:-/tmp}/swarm-nudge.XXXXXX")
+trap 'rm -f "$nudge_file"' EXIT
+cat > "$nudge_file" << EOF
+Reminder: the orchestrator is still waiting for your response. You are not done until you (1) write your complete answer to ${file} and (2) run: swarm-respond --id ${id} --name ${name} ${file}
+If you already wrote the file, just run the swarm-respond command.
+EOF
+rc=0
+agent-inject "${server}:${pane}" "$nudge_file" || rc=$?
+[ $rc -eq 0 ] && echo "Sent ${name} a reminder to write ${file} and run swarm-respond"
+exit $rc

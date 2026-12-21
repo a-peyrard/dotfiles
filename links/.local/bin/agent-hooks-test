@@ -1,0 +1,1027 @@
+#!/usr/bin/env bash
+# agent-hooks-test — the agent-session hooks fail open, but never silently (F1)
+# Covers: agent-state agent-notify swarm-hook-stop swarm-hook-session-end
+#
+# Usage: agent-hooks-test              Run all scenarios
+#        agent-hooks-test <name>       Run a specific scenario
+#        agent-hooks-test --list       List available scenarios
+#
+# The hooks (agent-state, agent-notify, swarm-hook-stop, swarm-hook-session-end)
+# always exit 0, so a broken hook never blocks the agent. Each scenario checks
+# that a bail leaves one line in the dead-letter log, that normal no-ops don't,
+# and that AGENT_SESSIONS_HOOKS=0 turns the hooks off. Hooks run in a sandbox
+# HOME, a clean env and a private tmux server.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-hooks-test
+
+SID="hooks-test-$$"          # session ids and swarm ids used here start with this
+T=""
+suite_teardown() {
+    # agent-notify's countdowns first: they must never outlive the fake Slack send
+    local pidfile
+    for pidfile in "/tmp/agent-notify-$USER/$SID"*/pid; do
+        if [ -f "$pidfile" ]; then _kill_tree "$(cat "$pidfile")"; fi
+    done
+    detach_client
+    if [ -n "$T" ]; then rm -rf "$T"; fi
+    rm -rf "/tmp/agent-state-$USER/$SID"* "/tmp/agent-notify-$USER/$SID"*
+    swarm_teardown
+}
+
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+    mkdir -p "$T/home" "$T/fake"
+}
+
+# run_hook <hook> <arg...> — stdin goes to the hook. A clean env (the suite may run
+# inside tmux or a swarm worker), the sandbox HOME, fakes first on PATH, then HOOK_ENV.
+HOOK_ENV=()
+RC=0
+run_hook() {
+    RC=0
+    env -u TMUX -u TMUX_PANE -u SWARM_ID -u SWARM_NAME -u SWARM_QUIET -u SWARM_LAUNCHER \
+        -u AGENT_SESSIONS_HOOKS -u AGENT_DEADLETTER_MAX \
+        HOME="$T/home" PATH="$T/fake:$PATH" ${HOOK_ENV[@]+"${HOOK_ENV[@]}"} "$BIN_DIR/$@" || RC=$?
+}
+
+LOG_REL=".cache/agent-sessions/hooks-deadletter.log"
+dl() { cat "$T/home/$LOG_REL" 2>/dev/null || true; }
+dl_count() { dl | grep -c . || true; }
+# dl_has <hook> <event> <reason-regex> — a log line with those fields
+dl_has() { dl | awk -F'\t' -v h="$1" -v e="$2" -v r="$3" '$2 == h && $3 == e && $5 ~ r { f = 1 } END { exit !f }'; }
+
+state_files() { find "$T/home/.agent-sessions/state" -name '*.json' 2>/dev/null | grep -c . || true; }
+
+# tmux_pane — PANE: a pane on the private server. One session for the whole suite
+# (no scenario changes tmux): a kill-server right before new-session can race.
+PANE=""
+tmux_pane() {
+    tmux has-session -t hooks 2>/dev/null || tmux new-session -d -s hooks -x 120 -y 30
+    PANE=$(tmux display-message -t hooks -p '#{pane_id}')
+}
+
+# ── agent-state ─────────────────────────────────────────────────────────────
+
+scenario_agent_state_logs_a_payload_without_session_id() {
+    echo "Scenario: agent-state gets no session_id: exit 0, one dead letter naming it"
+
+    # given
+    fresh
+
+    # when
+    run_hook agent-state stop <<< '{}'
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "one line" '[ "$(dl_count)" -eq 1 ]'
+    check "hook, event and reason" 'dl_has agent-state stop "session_id"'
+    check "six tab-separated fields, a timestamp first" \
+        'dl | awk -F"\t" "NF == 6 && \$1 ~ /^20[0-9][0-9]-[0-9][0-9]-[0-9][0-9]T/ { ok = 1 } END { exit !ok }"'
+    check "the caller chain starts with this suite's process" \
+        '[ "$(dl | cut -f6 | cut -d"<" -f1)" = "$(cat /proc/$$/comm)" ]'
+}
+
+# fake_ps <ppid> <comm> — the ancestry agent-state walks: every process is <comm>, child
+# of <ppid> (1: init ends the walk; 2 loops until the walk gives up). The real one
+# depends on where the suite runs (in tmux, or over ssh).
+fake_ps() { printf '#!/bin/bash\necho "%s %s"\n' "$1" "$2" > "$T/fake/ps"; chmod +x "$T/fake/ps"; }
+
+# muse_ancestry — what a muse hook in PANE sees: no $TMUX or $TMUX_PANE (muse scrubs its
+# hooks' env), and a server bare tmux doesn't reach (only -S does: a fake tmux sends bare
+# calls to a server that doesn't exist). The walk: this suite (muse.real) -> the pane's
+# shell -> the private server. Sets SERVER_PID and SOCK.
+SERVER_PID="" SOCK=""
+muse_ancestry() {
+    local pane_pid
+    pane_pid=$(tmux display-message -t "$PANE" -p '#{pane_pid}')
+    SERVER_PID=$(tmux display-message -p '#{pid}')
+    SOCK=$(tmux display-message -p '#{socket_path}')
+    printf '#!/bin/bash\ncase " $* " in *" -S "*) exec %q "$@" ;; esac\nexec %q -L %q -f /dev/null "$@"\n' \
+        "$REAL_TMUX" "$REAL_TMUX" "$TEST_TMUX_SOCK-other" > "$T/fake/tmux"
+    printf '#!/bin/bash\ncase "${@: -1}" in %s) echo "%s zsh" ;; %s) echo "1 tmux: server" ;; *) echo "%s muse.real" ;; esac\n' \
+        "$pane_pid" "$SERVER_PID" "$SERVER_PID" "$pane_pid" > "$T/fake/ps"
+    chmod +x "$T/fake/tmux" "$T/fake/ps"
+}
+
+scenario_agent_state_outside_tmux_is_not_a_dead_letter() {
+    echo "Scenario: a claude run outside tmux (a service's, say): not ours, no state, no dead letter"
+
+    # given: no ancestor is a tmux server
+    fresh; tmux_pane; fake_ps 1 systemd
+
+    # when
+    run_hook agent-state session-start <<< "{\"session_id\": \"$SID-a\"}"
+    run_hook agent-state pre-tool-use <<< "{\"session_id\": \"$SID-a\", \"tool_name\": \"Bash\"}"
+    run_hook agent-state session-end <<< "{\"session_id\": \"$SID-a\"}"
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "no state file" '[ "$(state_files)" -eq 0 ]'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_state_nested_agent_is_not_a_dead_letter() {
+    echo "Scenario: a side session (auto-title's claude --bare) too deep to reach a pane: not ours, quiet"
+
+    # given: the walk never meets a pane, a tmux server or init
+    fresh; tmux_pane; fake_ps 2 claude
+
+    # when
+    run_hook agent-state session-end <<< "{\"session_id\": \"$SID-g\"}"
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_state_logs_an_unmatched_pane_under_tmux() {
+    echo "Scenario: under a tmux server, yet no ancestor is one of its panes: one dead letter"
+
+    # given: the walk meets a tmux server before any pane
+    fresh; tmux_pane; fake_ps 1 "tmux: server"
+
+    # when
+    run_hook agent-state session-start <<< "{\"session_id\": \"$SID-a\"}"
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "no state file" '[ "$(state_files)" -eq 0 ]'
+    check "dead letter: no tmux pane (session-start)" 'dl_has agent-state session-start "no tmux pane"'
+}
+
+scenario_agent_state_finds_a_pane_of_a_server_bare_tmux_misses() {
+    echo "Scenario: muse (no \$TMUX, no \$TMUX_PANE) in a pane of a server bare tmux doesn't reach: agent-state asks the server it meets"
+
+    # given: bare tmux reaches another server (none); only -S reaches the private one
+    fresh; tmux_pane; muse_ancestry
+    local server_pid="$SERVER_PID" sock="$SOCK"
+    local state="$T/home/.agent-sessions/state/$server_pid/$SID-m.json"
+
+    # when: a turn, as muse runs it (prompt, a tool, stop)
+    run_hook agent-state --runtime muse session-start <<< "{\"session_id\": \"$SID-m\"}"
+    local rc_start=$RC
+    run_hook agent-state --runtime muse prompt-submit <<< "{\"session_id\": \"$SID-m\"}"
+    run_hook agent-state --runtime muse pre-tool-use <<< "{\"session_id\": \"$SID-m\", \"tool_name\": \"Bash\"}"
+    local tool_after_hot_path
+    tool_after_hot_path=$(jq -r '.current_tool' "$state" 2>/dev/null || true)
+    run_hook agent-state --runtime muse stop <<< "{\"session_id\": \"$SID-m\"}"
+
+    # then
+    check "exit 0" '[ $rc_start -eq 0 ] && [ $RC -eq 0 ]'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+    check "state filed under that server's pid, for the pane" \
+        'jqe --arg p "$PANE" ".pane_id == \$p and .tmux_session == \"hooks\"" "$state"'
+    check "the cache remembers the server's socket" \
+        'grep -qx "TMUX_SOCKET=$sock" "/tmp/agent-state-$USER/$SID-m/tmux-env"'
+    check "the hot path reaches that server too (tool recorded)" '[ "$tool_after_hot_path" = Bash ]'
+    check "stop marks that server's pane unread" \
+        'jqe --arg p "$PANE" "index(\$p)" "$T/home/.cache/agent-sessions/unread.json"'
+}
+
+scenario_agent_state_never_files_under_the_focused_pane() {
+    echo "Scenario: \$TMUX set, no \$TMUX_PANE: agent-state never takes the pane the user is looking at (N16)"
+
+    # given: the private server's socket in $TMUX (so tmux answers), no pane, an ancestry
+    # outside tmux; its active pane belongs to someone else
+    fresh; tmux_pane; fake_ps 1 systemd
+    HOOK_ENV=(TMUX="$(tmux display-message -p '#{socket_path}'),$(tmux display-message -p '#{pid}'),0")
+
+    # when
+    run_hook agent-state session-start <<< "{\"session_id\": \"$SID-h\"}"
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "no state file (not the focused pane's)" '[ "$(state_files)" -eq 0 ]'
+}
+
+scenario_agent_state_logs_no_pane_on_the_hot_path_in_tmux() {
+    echo "Scenario: a hot-path event with \$TMUX set but no pane, none cached: one dead letter"
+
+    # given
+    fresh; tmux_pane
+    HOOK_ENV=(TMUX="/tmp/tmux-x/default,1,0")
+
+    # when
+    run_hook agent-state pre-tool-use <<< "{\"session_id\": \"$SID-b\", \"tool_name\": \"Bash\"}"
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "dead letter: no tmux pane (pre-tool-use)" 'dl_has agent-state pre-tool-use "no tmux pane"'
+}
+
+scenario_agent_state_records_the_runtime() {
+    echo "Scenario: a muse hook's dead letter carries --runtime muse"
+
+    # given
+    fresh
+
+    # when
+    run_hook agent-state --runtime muse stop <<< '{}'
+
+    # then
+    check "runtime field is muse" '[ "$(dl | cut -f4)" = muse ]'
+}
+
+scenario_agent_state_logs_an_unknown_event() {
+    echo "Scenario: agent-state in a pane, with an event it doesn't know: one dead letter"
+
+    # given
+    fresh; tmux_pane
+    HOOK_ENV=(TMUX_PANE="$PANE")
+
+    # when
+    run_hook agent-state bogus-event <<< "{\"session_id\": \"$SID-c\"}"
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "dead letter: unknown event" 'dl_has agent-state bogus-event "unknown event"'
+}
+
+scenario_agent_state_in_a_pane_writes_state_and_no_dead_letter() {
+    echo "Scenario: the normal case: agent-state in a pane writes its state file, logs nothing"
+
+    # given
+    fresh; tmux_pane
+    HOOK_ENV=(TMUX_PANE="$PANE")
+
+    # when
+    run_hook agent-state session-start <<< "{\"session_id\": \"$SID-d\"}"
+    run_hook agent-state pre-tool-use <<< "{\"session_id\": \"$SID-d\", \"tool_name\": \"Bash\"}"
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "state file for the pane" \
+        'jqe --arg p "$PANE" ".pane_id == \$p and .current_tool == \"Bash\"" "$T"/home/.agent-sessions/state/*/"$SID-d.json"'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_state_records_the_transcript_path() {
+    echo "Scenario: the state file carries the payload's transcript_path (claude and muse send it), hot path included; none when the payload has none (F13)"
+
+    # given
+    fresh; tmux_pane
+    HOOK_ENV=(TMUX_PANE="$PANE")
+    local tp="/x/my sessions/session.jsonl"
+
+    # when
+    run_hook agent-state --runtime muse session-start <<< "{\"session_id\": \"$SID-t\", \"transcript_path\": \"$tp\"}"
+    run_hook agent-state --runtime muse pre-tool-use <<< "{\"session_id\": \"$SID-t\", \"tool_name\": \"Bash\", \"transcript_path\": \"$tp\"}"
+    run_hook agent-state session-start <<< "{\"session_id\": \"$SID-n\"}"
+
+    # then
+    HOOK_ENV=()
+    check "recorded, on the hot path too" \
+        'jqe --arg tp "$tp" ".transcript_path == \$tp and .current_tool == \"Bash\"" "$T"/home/.agent-sessions/state/*/"$SID-t.json"'
+    check "no transcript_path in the payload: no field" \
+        'jqe "has(\"transcript_path\") | not" "$T"/home/.agent-sessions/state/*/"$SID-n.json"'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_state_logs_a_failed_state_write() {
+    echo "Scenario: the state file can't be written: exit 0, one dead letter"
+
+    # given: the state base is a file, so nothing can be created under it
+    fresh; tmux_pane
+    touch "$T/home/.agent-sessions"
+    HOOK_ENV=(TMUX_PANE="$PANE")
+
+    # when
+    run_hook agent-state session-start <<< "{\"session_id\": \"$SID-f\"}"
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "dead letter: state write failed" 'dl_has agent-state session-start "state write failed"'
+}
+
+scenario_agent_state_kill_switch() {
+    echo "Scenario: AGENT_SESSIONS_HOOKS=0: agent-state writes nothing, logs nothing"
+
+    # given
+    fresh; tmux_pane
+    HOOK_ENV=(TMUX_PANE="$PANE" AGENT_SESSIONS_HOOKS=0)
+
+    # when
+    run_hook agent-state session-start <<< "{\"session_id\": \"$SID-e\"}"
+    run_hook agent-state stop <<< '{}'
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "no state file" '[ "$(state_files)" -eq 0 ]'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+# events — the sandbox's transition log (F12), one compact JSON object per line
+events() { jq -c . "$T/home/.cache/agent-sessions/events.jsonl" 2>/dev/null || true; }
+
+scenario_agent_state_logs_each_status_change_once() {
+    echo "Scenario: a claude turn leaves one transition line per status change, none per tool (F12)"
+
+    # given
+    fresh; tmux_pane
+    HOOK_ENV=(TMUX_PANE="$PANE")
+    local sid="$SID-t1" ev
+    ev() { run_hook agent-state "$1" <<< "{\"session_id\": \"$sid\", \"tool_name\": \"${2:-}\"}"; }
+
+    # when: start, prompt, two tools, a question, the answer's tool end, stop, end
+    ev session-start; ev prompt-submit; ev pre-tool-use Bash; ev post-tool-use
+    ev pre-tool-use Read; ev post-tool-use; ev pre-tool-use AskUserQuestion; ev post-tool-use
+    ev stop; ev session-end
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "the changes, in order" \
+        '[ "$(events | jq -r "\"\(.from)>\(.to)\"" | paste -sd " ")" = "null>idle idle>working working>waiting waiting>working working>waiting waiting>ended" ]'
+    check "each names its hook event" \
+        '[ "$(events | jq -r .event | paste -sd " ")" = "session-start prompt-submit pre-tool-use post-tool-use stop session-end" ]'
+    check "the question's tool is on its line" \
+        'events | jq -se "map(select(.event == \"pre-tool-use\")) | length == 1 and .[0].tool == \"AskUserQuestion\""'
+    check "src hook, the pane, the session, runtime null (claude)" \
+        '[ "$(events | jq -c "select(.src == \"hook\" and .pane == \"$PANE\" and .session == \"$sid\" and .runtime == null)" | wc -l)" -eq 6 ]'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_state_keeps_an_open_question_through_a_notification() {
+    echo "Scenario: a notification while AskUserQuestion or ExitPlanMode waits on the user keeps that tool (claude sends one ~5 s after a question opens; its type in the file let agent-inject paste into the box, 2026-10-28)"
+
+    # given
+    fresh; tmux_pane
+    HOOK_ENV=(TMUX_PANE="$PANE")
+    local sid="$SID-q" asked reminded answered plan permission
+    ev() { run_hook agent-state "$1" <<< "{\"session_id\": \"$sid\", \"tool_name\": \"${2:-}\", \"notification_type\": \"${3:-}\"}"; }
+    now() { jq -r '"\(.status) \(.current_tool)"' "$T"/home/.agent-sessions/state/*/"$sid.json"; }
+
+    # when: a question, then claude's notification about it, then another kind
+    ev session-start; ev prompt-submit; ev pre-tool-use AskUserQuestion
+    ev notification "" idle_prompt; asked=$(now)
+    ev notification "" permission_prompt; reminded=$(now)
+    # when: answered, the turn ends, the idle reminder
+    ev post-tool-use; ev stop; ev notification "" idle_prompt; answered=$(now)
+    # when: a plan to approve (claude is still "working" on it), then the reminder
+    ev prompt-submit; ev pre-tool-use ExitPlanMode; ev notification "" idle_prompt; plan=$(now)
+    # when: approved, then a command that needs permission
+    ev post-tool-use; ev pre-tool-use Bash; ev notification "" permission_prompt; permission=$(now)
+
+    # then
+    HOOK_ENV=()
+    check "the question kept (got $asked)" '[ "$asked" = "waiting AskUserQuestion" ]'
+    check "kept through another notification (got $reminded)" '[ "$reminded" = "waiting AskUserQuestion" ]'
+    check "once answered, the reminder is written as before (got $answered)" '[ "$answered" = "waiting idle_prompt" ]'
+    check "the plan approval kept, and waiting (got $plan)" '[ "$plan" = "waiting ExitPlanMode" ]'
+    check "any other tool: the notification's type, as before (got $permission)" '[ "$permission" = "waiting permission_prompt" ]'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_state_logs_muse_s_runtime() {
+    echo "Scenario: a muse hook's transition lines carry runtime muse, and its pane from the ancestry (F12)"
+
+    # given
+    fresh; tmux_pane; muse_ancestry
+
+    # when
+    run_hook agent-state --runtime muse session-start <<< "{\"session_id\": \"$SID-t2\"}"
+    run_hook agent-state --runtime muse prompt-submit <<< "{\"session_id\": \"$SID-t2\"}"
+
+    # then
+    check "two lines, runtime muse, the pane" \
+        '[ "$(events | jq -c "select(.runtime == \"muse\" and .pane == \"$PANE\")" | wc -l)" -eq 2 ]'
+}
+
+scenario_agent_state_writes_state_even_if_the_log_fails() {
+    echo "Scenario: the transition log can't be written: the state file still is, exit 0, a dead letter (F12)"
+
+    # given: the log path is a directory
+    fresh; tmux_pane
+    mkdir -p "$T/home/.cache/agent-sessions/events.jsonl"
+    HOOK_ENV=(TMUX_PANE="$PANE")
+
+    # when
+    run_hook agent-state session-start <<< "{\"session_id\": \"$SID-t3\"}"
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "state file written" '[ "$(state_files)" -eq 1 ]'
+    check "dead letter: transition log" 'dl_has agent-state session-start "transition log not written"'
+}
+
+scenario_agent_state_rotates_the_log_at_stop() {
+    echo "Scenario: at Stop, agent-state rotates a log past AGENT_EVENTS_MAX_BYTES (F12)"
+
+    # given: a log past a small limit
+    fresh; tmux_pane
+    local log="$T/home/.cache/agent-sessions/events.jsonl"
+    mkdir -p "${log%/*}"; for i in 1 2 3 4 5 6; do printf '{"n":%s,"pad":"%040d"}\n' "$i" 0 >> "$log"; done
+    HOOK_ENV=(TMUX_PANE="$PANE" AGENT_EVENTS_MAX_BYTES=300)
+
+    # when
+    run_hook agent-state prompt-submit <<< "{\"session_id\": \"$SID-t4\"}"
+    local rotated_before_stop=no
+    [ -e "$log.1" ] && rotated_before_stop=yes
+    run_hook agent-state stop <<< "{\"session_id\": \"$SID-t4\"}"
+
+    # then
+    HOOK_ENV=()
+    check "not on the hot path (prompt-submit)" '[ $rotated_before_stop = no ]'
+    check "rotated at stop" '[ -e "$log.1" ] && grep -q "\"n\":1," "$log.1"'
+}
+
+# ── who started the turn (T1) ───────────────────────────────────────────────
+
+# The probe's 14 real claude hook calls (claude 2.1.319, 2026-12-12, a throwaway session whose
+# only hooks dumped their payloads): a prompt typed, one starting a background task, that task's
+# notification (a turn of its own, prompt "<task-notification>…"), a prompt typed while a turn
+# ran (it rode that turn: UserPromptSubmit again, with the turn's prompt_id), claude's idle
+# reminder (with the turn's prompt_id too), a swarm-tell post (prompt "📨 from …").
+CLAUDE_HOOK_EVENTS="$BIN_DIR/agent-hooks-fixtures/claude-2.1.319/hook-events.jsonl"
+
+# stamp <session id> — agent-state's stamp of the session's turn: "<origin> <key>"
+stamp() { cat "/tmp/agent-state-$USER/$1/turn" 2>/dev/null || true; }
+
+scenario_agent_state_stamps_who_started_each_turn_from_claude_s_real_calls() {
+    echo "Scenario: claude's real prompt hook calls, replayed: agent-state stamps each turn with who started it and the turn's key (prompt_id): him, notification, him again (a prompt typed during his turn keeps it his), post"
+
+    # given: a claude pane
+    fresh; tmux_pane
+    HOOK_ENV=(TMUX_PANE="$PANE")
+    local sid="$SID-c" line stamps=()
+
+    # when: each prompt hook call, the stamp after it
+    while IFS= read -r line; do
+        run_hook agent-state prompt-submit <<< "$(jq -c --arg s "$sid" '.payload | .session_id = $s' <<< "$line")"
+        stamps+=("$(stamp "$sid")")
+    done < <(jq -c 'select(.event == "UserPromptSubmit")' "$CLAUDE_HOOK_EVENTS")
+
+    # then
+    HOOK_ENV=()
+    check "six calls, six stamps (got ${#stamps[@]})" '[ "${#stamps[@]}" -eq 6 ]'
+    check "his prompt: him, its prompt_id (got ${stamps[0]})" '[ "${stamps[0]}" = "him 72527e8b-6b8e-4f5a-a736-bb3331dd20e3" ]'
+    check "the task's notification: notification (got ${stamps[2]})" '[ "${stamps[2]}" = "notification 8aedaa82-2572-458f-b150-c3ae4dedfbd9" ]'
+    check "his prompt during his turn: still him, that turn (got ${stamps[4]})" '[ "${stamps[4]}" = "him f340aa05-c223-49fb-9484-d2e0fd7f3bc8" ]'
+    check "the post: post (got ${stamps[5]})" '[ "${stamps[5]}" = "post 10b34cc3-2832-4623-884f-9d7415eba8d7" ]'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_state_a_turn_he_joins_is_his_one_he_started_stays_his() {
+    echo "Scenario: prompts that ride a running turn (the same key): his makes a lead's turn his; a lead's or a post doesn't take his turn from him; with no key (muse) each prompt decides alone"
+
+    # given: a claude pane
+    fresh; tmux_pane
+    HOOK_ENV=(TMUX_PANE="$PANE")
+    local sid="$SID-r" joined kept keyless
+    prompt() { run_hook agent-state prompt-submit <<< "$(jq -nc --arg s "$sid" --arg k "$1" --arg p "$2" '{session_id: $s, prompt: $p} + (if $k == "" then {} else {prompt_id: $k} end)')"; }
+
+    # when: a lead's turn, his prompt rides it
+    prompt k1 $'[from lead-x | wren:3]\nitem 6 done'; prompt k1 "and the tests?"; joined=$(stamp "$sid")
+    # when: then a post and a lead's paste ride that turn
+    prompt k1 "📨 from lead-y (dev_a:%42):"; prompt k1 "[from lead-x | wren:3]"; kept=$(stamp "$sid")
+    # when: no key (muse): his prompt, then a lead's
+    prompt "" "hello"; prompt "" "[from lead-x | wren:3]"; keyless=$(stamp "$sid")
+
+    # then
+    HOOK_ENV=()
+    check "his prompt in a lead's turn: him (got $joined)" '[ "$joined" = "him k1" ]'
+    check "a post and a lead's paste after it: still him (got $kept)" '[ "$kept" = "him k1" ]'
+    check "no key: the last prompt decides (got '$keyless')" '[ "$keyless" = "lead " ]'
+}
+
+scenario_agent_state_stamps_codex_s_turn_by_its_turn_id() {
+    echo "Scenario: codex's prompt hook (turn_id, no prompt_id, codex 0.166's payload): the stamp's key is its turn_id"
+
+    # given: a codex pane
+    fresh; agent_pane codex
+    HOOK_ENV=(TMUX_PANE="$PANE")
+
+    # when
+    run_hook agent-state --runtime codex prompt-submit <<< "{\"session_id\": \"$SID-x\", \"turn_id\": \"t-7\", \"transcript_path\": \"/x/rollout.jsonl\", \"prompt\": \"📨 from lead-y (dev_a:%42):\\nFYI\"}"
+
+    # then
+    HOOK_ENV=()
+    check "post, its turn_id (got $(stamp "$SID-x"))" '[ "$(stamp "$SID-x")" = "post t-7" ]'
+}
+
+# ── codex ───────────────────────────────────────────────────────────────────
+
+# agent_pane <comm> — PANE: a window on the private server whose pane process parents a
+# process named <comm> (a sleep), what agent_pane_engine reads; waits for that child
+agent_pane() {
+    local pane_pid
+    mkdir -p "$T/agents"
+    ln -sf "$(command -v sleep)" "$T/agents/$1"
+    tmux has-session -t hooks 2>/dev/null || tmux new-session -d -s hooks -x 120 -y 30
+    PANE=$(tmux new-window -d -t hooks: -P -F '#{pane_id}' "bash -c '\"$T/agents/$1\" 600; true'")
+    pane_pid=$(tmux display-message -t "$PANE" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"$1\"' | grep -q ." 30 || true
+}
+
+# The probe's 33 real codex hook calls (codex 0.166, 2026-11-09; the codex-runtime doc's
+# captures/): payload, env, ancestry. Its sessions: the one in pane %0, its thread-title
+# generator (a second session in the same process, transcript_path null) and a `codex debug
+# prompt-input` run in a claude session's pane (%190).
+CODEX_HOOK_EVENTS="$BIN_DIR/agent-hooks-fixtures/codex-0.166.0/hook-events.jsonl"
+CODEX_MAIN=01a1c200-8110-7770-9817-92f8cfb12ab1
+CODEX_TITLER=01a1c200-d9ed-7cd2-898d-30d505536b9e
+CODEX_DEBUG=01a1c239-37a7-7a13-8fee-269f824f1046
+# Each codex event, as the hooks template wires it to agent-state; PermissionRequest isn't
+# wired (the codex launcher's auto-review answers it, no dialog shows: README § 3.2).
+CODEX_STATE_EVENTS='{"SessionStart": "session-start", "UserPromptSubmit": "prompt-submit",
+    "PreToolUse": "pre-tool-use", "PostToolUse": "post-tool-use", "Stop": "stop",
+    "Interrupt": "interrupt", "SessionEnd": "session-end"}'
+
+# replay_codex <hook> <events map> <codex pane> <other pane> — each captured call to <hook>
+# --runtime codex <its event>, in order, from <codex pane> (the probe's %0) or <other pane>
+replay_codex() {
+    local line event pane
+    while IFS= read -r line; do
+        event=$(jq -r --argjson m "$2" '$m[.payload.hook_event_name] // empty' <<< "$line")
+        [ -n "$event" ] || continue
+        case "$(jq -r .env <<< "$line")" in *TMUX_PANE=%0\ *) pane="$3" ;; *) pane="$4" ;; esac
+        HOOK_ENV=(TMUX_PANE="$pane")
+        run_hook "$1" --runtime codex "$event" <<< "$(jq -c .payload <<< "$line")"
+    done < "$CODEX_HOOK_EVENTS"
+    HOOK_ENV=()
+}
+
+scenario_agent_state_follows_codex_s_own_session_not_its_side_sessions() {
+    echo "Scenario: codex's real hook calls (captures, 0.166): its own session goes idle, working, waiting (unread), a question waits on the user, an interrupt is idle; its thread-title generator (transcript_path null: its Stop came 5 s before the turn's end) and a codex run in a claude pane change nothing (README § 3.2)"
+
+    # given: a codex pane and a claude pane
+    fresh
+    local codex_pane claude_pane
+    agent_pane codex; codex_pane=$PANE
+    agent_pane claude; claude_pane=$PANE
+
+    # when
+    replay_codex agent-state "$CODEX_STATE_EVENTS" "$codex_pane" "$claude_pane"
+
+    # then
+    check "the session's changes, in order (got: $(events | jq -r --arg s "$CODEX_MAIN" 'select(.session == $s) | "\(.from)>\(.to)"' | paste -sd " "))" \
+        '[ "$(events | jq -r --arg s "$CODEX_MAIN" "select(.session == \$s) | \"\(.from)>\(.to)\"" | paste -sd " ")" = "null>idle idle>working working>waiting waiting>working working>waiting waiting>ended null>idle idle>working working>waiting waiting>working working>waiting waiting>working working>waiting waiting>working working>idle idle>ended null>ended" ]'
+    check "the question waits on request_user_input" \
+        'events | jq -se "map(select(.tool == \"request_user_input\")) | length == 1 and .[0].from == \"working\" and .[0].to == \"waiting\""'
+    check "the interrupt is idle" \
+        'events | jq -se "map(select(.event == \"interrupt\")) | length == 1 and .[0].to == \"idle\""'
+    check "each line: runtime codex, the codex pane" \
+        '[ "$(events | jq -c "select(.runtime == \"codex\" and .pane == \"$codex_pane\")" | wc -l)" -eq "$(events | wc -l)" ]'
+    check "no line for the title generator or the codex run in the claude pane" \
+        '[ -z "$(events | jq -c "select(.session == \"$CODEX_TITLER\" or .session == \"$CODEX_DEBUG\")")" ]'
+    check "no state file left (each session ended)" '[ "$(state_files)" -eq 0 ]'
+    check "the codex pane unread ($codex_pane)" 'jqe --arg p "$codex_pane" "index(\$p)" "$T/home/.cache/agent-sessions/unread.json"'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_state_ignores_codex_run_in_another_agent_s_pane() {
+    echo "Scenario: a codex run in a claude pane with a transcript (codex exec): no state, no line, no dead letter, from its first event on, hot path included"
+
+    # given: a claude pane
+    fresh; agent_pane claude
+    HOOK_ENV=(TMUX_PANE="$PANE")
+    local p='{"session_id": "'"$SID"'-x", "transcript_path": "/x/rollout.jsonl", "tool_name": "Bash"}'
+
+    # when: a tool first (no session-start before it), then a whole turn
+    run_hook agent-state --runtime codex pre-tool-use <<< "$p"
+    run_hook agent-state --runtime codex session-start <<< "$p"
+    run_hook agent-state --runtime codex prompt-submit <<< "$p"
+    run_hook agent-state --runtime codex stop <<< "$p"
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "no state file" '[ "$(state_files)" -eq 0 ]'
+    check "no transition line" '[ -z "$(events)" ]'
+    check "no unread mark" '[ ! -s "$T/home/.cache/agent-sessions/unread.json" ] || jqe "length == 0" "$T/home/.cache/agent-sessions/unread.json"'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_state_codex_interrupt_is_idle_and_not_unread() {
+    echo "Scenario: codex's Interrupt (Esc during a turn: no Stop) makes it idle, without an unread mark (you pressed Esc)"
+
+    # given: a codex pane, a turn under way
+    fresh; agent_pane codex
+    HOOK_ENV=(TMUX_PANE="$PANE")
+    local p='{"session_id": "'"$SID"'-i", "transcript_path": "/x/rollout.jsonl"}'
+    run_hook agent-state --runtime codex session-start <<< "$p"
+    run_hook agent-state --runtime codex prompt-submit <<< "$p"
+
+    # when
+    run_hook agent-state --runtime codex interrupt <<< "$p"
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "idle, runtime codex" 'jqe ".status == \"idle\" and .runtime == \"codex\"" "$T"/home/.agent-sessions/state/*/"$SID-i.json"'
+    check "no unread mark" '[ ! -s "$T/home/.cache/agent-sessions/unread.json" ] || jqe "length == 0" "$T/home/.cache/agent-sessions/unread.json"'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_state_follows_a_session_resumed_in_another_pane() {
+    echo "Scenario: a session resumed in another pane with its id (codex resume keeps it; a crash left no SessionEnd to clear the first pane's cache): its state follows the pane its hooks name, not the cached one"
+
+    # given: a codex session seen in one pane, never ended
+    fresh
+    local first second
+    agent_pane codex; first=$PANE
+    agent_pane codex; second=$PANE
+    local p='{"session_id": "'"$SID"'-r", "transcript_path": "/x/rollout.jsonl"}'
+    HOOK_ENV=(TMUX_PANE="$first")
+    run_hook agent-state --runtime codex session-start <<< "$p"
+    run_hook agent-state --runtime codex prompt-submit <<< "$p"
+
+    # when: resumed in the second pane (hot path first: no session-start until its first prompt)
+    HOOK_ENV=(TMUX_PANE="$second")
+    run_hook agent-state --runtime codex prompt-submit <<< "$p"
+    local hot; hot=$(jq -r .pane_id "$T"/home/.agent-sessions/state/*/"$SID-r.json")
+    run_hook agent-state --runtime codex stop <<< "$p"
+
+    # then
+    HOOK_ENV=()
+    check "the hot path files it under the new pane (got $hot)" '[ "$hot" = "$second" ]'
+    check "so does the stop" 'jqe --arg p "$second" ".pane_id == \$p" "$T"/home/.agent-sessions/state/*/"$SID-r.json"'
+    check "the cache names the new pane" 'grep -qx "TMUX_PANE=$second" "/tmp/agent-state-$USER/$SID-r/tmux-env"'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_dead_letter_log_keeps_the_last_lines() {
+    echo "Scenario: the log keeps the last AGENT_DEADLETTER_MAX lines"
+
+    # given
+    fresh
+    HOOK_ENV=(AGENT_DEADLETTER_MAX=5)
+
+    # when: 8 bails, told apart by their event
+    local i
+    for i in 1 2 3 4 5 6 7 8; do run_hook agent-state "event-$i" <<< '{}'; done
+
+    # then
+    HOOK_ENV=()
+    check "5 lines" '[ "$(dl_count)" -eq 5 ]'
+    check "oldest kept is the 4th" '[ "$(dl | head -1 | cut -f3)" = event-4 ]'
+    check "newest is the 8th" '[ "$(dl | tail -1 | cut -f3)" = event-8 ]'
+}
+
+# ── agent-notify ────────────────────────────────────────────────────────────
+
+# A fake Slack send: agent-site-lib's site_slack_send, recording each message, returning
+# $T/slack-rc. Never the real one: no real pings (and with none, the suite points agent-notify
+# at no site lib: Slack isn't configured).
+export AGENT_SITE_LIB=/nonexistent/agent-site-lib
+fake_slack() {
+    echo "${1:-0}" > "$T/slack-rc"
+    printf 'site_slack_send() { printf "%%s\\n" "$1" >> %q; return $(cat %q); }\n' \
+        "$T/slack-calls" "$T/slack-rc" > "$T/fake/agent-site-lib"
+    export AGENT_SITE_LIB="$T/fake/agent-site-lib"
+}
+slack_called() { [ -s "$T/slack-calls" ]; }
+
+# notify_stop [--runtime <r>] <sid> [env...] — agent-notify's Stop hook, with no countdown.
+# Where it runs is the scenario's fake ps: outside tmux (fake_ps 1 systemd) is never
+# "focused".
+notify_stop() {
+    local rt=()
+    if [ "$1" = --runtime ]; then rt=(--runtime "$2"); shift 2; fi
+    local sid="$1"; shift
+    HOOK_ENV=(AGENT_NOTIFY_COUNTDOWN=0 "$@")
+    run_hook agent-notify ${rt[@]+"${rt[@]}"} stop <<< "{\"session_id\": \"$sid\", \"last_assistant_message\": \"agent-hooks-test\"}"
+    HOOK_ENV=()
+}
+
+# own_pane — PANE: a pane in a new window of the hooks session, for a scenario that changes
+# it (title, options); drop_pane kills it. Titles only change through select-pane -T.
+own_pane() {
+    tmux has-session -t hooks 2>/dev/null || tmux new-session -d -s hooks -x 120 -y 30
+    PANE=$(tmux new-window -d -t hooks: -P -F '#{pane_id}')
+    tmux set -p -t "$PANE" allow-set-title off
+}
+drop_pane() { tmux kill-pane -t "$PANE" 2>/dev/null || true; }
+
+# attach_client / detach_client — a real client on the private server (script gives it a
+# terminal), so agent-notify's focus check has someone looking. The attach names the server:
+# script runs it with $SHELL -c, and zsh's .zshenv may put another tmux before the wrapper.
+CLIENT_PID=""
+attach_client() {
+    env -u TMUX TERM=xterm script -qfc "$(printf '%q ' "$REAL_TMUX" -L "$TEST_TMUX_SOCK") attach -t hooks" \
+        /dev/null > /dev/null 2>&1 &
+    CLIENT_PID=$!
+    wait_for '[ "$(tmux list-clients | wc -l)" -ge 1 ]'
+}
+detach_client() {
+    tmux detach-client -s hooks 2>/dev/null || true
+    [ -n "$CLIENT_PID" ] && _kill_tree "$CLIENT_PID"
+    CLIENT_PID=""
+}
+
+scenario_agent_notify_logs_a_failed_send() {
+    echo "Scenario: the Slack send fails: the notification is lost, but a dead letter says so"
+
+    # given: outside tmux
+    fresh; fake_slack 1; fake_ps 1 systemd
+
+    # when
+    notify_stop "$SID-n1"
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "it tried to send" 'wait_for slack_called 20'
+    check "dead letter: the Slack send failed" 'wait_for "dl_has agent-notify stop slack.send.failed" 20'
+}
+
+scenario_agent_notify_sent_is_not_a_dead_letter() {
+    echo "Scenario: the normal case: a notification goes out, nothing is logged"
+
+    # given: outside tmux
+    fresh; fake_slack 0; fake_ps 1 systemd
+
+    # when
+    notify_stop "$SID-n2"
+
+    # then
+    check "it sent" 'wait_for slack_called 20'
+    sleep 0.5
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_notify_logs_an_unknown_event() {
+    echo "Scenario: agent-notify gets an event it doesn't know: one dead letter"
+
+    # given
+    fresh; fake_slack 0
+
+    # when
+    run_hook agent-notify bogus-event <<< "{\"session_id\": \"$SID-n3\"}"
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "dead letter: unknown event" 'dl_has agent-notify bogus-event "unknown event"'
+}
+
+scenario_agent_notify_quiet_and_kill_switch_send_nothing() {
+    echo "Scenario: SWARM_QUIET=1 (a normal opt-out) and AGENT_SESSIONS_HOOKS=0: no send, no dead letter"
+
+    # given: outside tmux
+    fresh; fake_slack 0; fake_ps 1 systemd
+
+    # when
+    notify_stop "$SID-n4" SWARM_QUIET=1
+    notify_stop "$SID-n5" AGENT_SESSIONS_HOOKS=0
+    HOOK_ENV=(AGENT_SESSIONS_HOOKS=0)
+    run_hook agent-notify bogus-event <<< "{\"session_id\": \"$SID-n6\"}"
+    HOOK_ENV=()
+
+    # then
+    sleep 1
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "nothing sent" '! slack_called'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_agent_notify_closes_its_output_before_the_countdown() {
+    echo "Scenario: agent-notify's hook output reaches EOF at once, while the countdown runs on (muse waits for EOF, then kills at its 10 s timeout)"
+
+    # given: outside tmux, a 2 s countdown
+    fresh; fake_slack 0; fake_ps 1 systemd
+    HOOK_ENV=(AGENT_NOTIFY_COUNTDOWN=2)
+
+    # when: its output read to EOF, as muse reads it
+    local t0 t1 sent_at_eof=no
+    t0=${EPOCHREALTIME/./}
+    run_hook agent-notify stop <<< "{\"session_id\": \"$SID-n13\", \"last_assistant_message\": \"x\"}" 2>&1 | cat > /dev/null
+    t1=${EPOCHREALTIME/./}
+    if slack_called; then sent_at_eof=yes; fi
+    HOOK_ENV=()
+
+    # then
+    check "EOF in under 1 s" '[ $((t1 - t0)) -lt 1000000 ]'
+    check "the countdown was still running then" '[ $sent_at_eof = no ]'
+    check "and the ping goes out after it" 'wait_for slack_called 20'
+}
+
+scenario_agent_notify_muse_stop_pings_with_its_pane() {
+    echo "Scenario: muse's Stop (no \$TMUX, no \$TMUX_PANE) in an unwatched pane: agent-notify finds the pane, pings with its title"
+
+    # given: nobody attached; the pane titled as muse titles it, on a server bare tmux misses
+    fresh; own_pane; muse_ancestry; fake_slack 0
+    tmux select-pane -t "$PANE" -T "⠸ Duplicate Count Check"
+    local win_pane
+    win_pane=$(tmux display-message -t "$PANE" -p '#{window_index}.#{pane_index}')
+
+    # when
+    notify_stop --runtime muse "$SID-n7"
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "it sent" 'wait_for slack_called 20'
+    check "the header is the pane's title, spinner stripped" 'grep -q "\*\*Duplicate Count Check\*\*" "$T/slack-calls"'
+    check "with its window.pane" 'grep -qE "w:$win_pane([^0-9.]|\$)" "$T/slack-calls"'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+    drop_pane
+}
+
+scenario_agent_notify_muse_stop_in_the_watched_pane_sends_nothing() {
+    echo "Scenario: muse's Stop while its window is on screen: no ping; once you look away, a ping"
+
+    # given: a client attached, looking at the muse pane's window
+    fresh; own_pane; muse_ancestry; fake_slack 0
+    attach_client
+    tmux select-window -t "$PANE"
+
+    # when
+    notify_stop --runtime muse "$SID-n8"
+
+    # then
+    sleep 1
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "watched: nothing sent" '! slack_called'
+
+    # when: the client looks at another window
+    tmux select-window -t hooks:0
+    notify_stop --runtime muse "$SID-n9"
+
+    # then
+    check "unwatched: it pings" 'wait_for slack_called 20'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+    detach_client; drop_pane
+}
+
+scenario_agent_notify_quiet_muse_worker_sends_nothing() {
+    echo "Scenario: a swarm-spawn --quiet muse worker (its pane marked @swarm_quiet): no ping, no dead letter"
+
+    # given: the mark swarm-spawn --quiet sets (muse can't pass SWARM_QUIET to its hooks)
+    fresh; own_pane; muse_ancestry; fake_slack 0
+    tmux set -p -t "$PANE" @swarm_quiet 1
+
+    # when
+    notify_stop --runtime muse "$SID-n10"
+
+    # then
+    sleep 1
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "marked: nothing sent" '! slack_called'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+
+    # when: the same pane, unmarked
+    tmux set -p -u -t "$PANE" @swarm_quiet
+    notify_stop --runtime muse "$SID-n11"
+
+    # then
+    check "unmarked: it pings" 'wait_for slack_called 20'
+    drop_pane
+}
+
+scenario_agent_notify_unresolved_muse_pane_is_a_dead_letter() {
+    echo "Scenario: muse's Stop under a tmux server, yet no ancestor is one of its panes: no blind ping, a dead letter"
+
+    # given: the walk meets a tmux server before any pane
+    fresh; tmux_pane; fake_ps 1 "tmux: server"; fake_slack 0
+
+    # when
+    notify_stop --runtime muse "$SID-n12"
+
+    # then
+    sleep 1
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "nothing sent" '! slack_called'
+    check "dead letter: no tmux pane, runtime muse" \
+        'dl_has agent-notify stop "no tmux pane" && [ "$(dl | cut -f4)" = muse ]'
+}
+
+# ── swarm hooks ─────────────────────────────────────────────────────────────
+
+SW="$SWARM_ROOT/$SID"        # this suite's swarm dir (removed by swarm_teardown)
+swarm_teardown() { chmod -R u+w "$SW" 2>/dev/null || true; rm -rf "$SW"; }
+
+scenario_swarm_hooks_outside_a_swarm_log_nothing() {
+    echo "Scenario: the normal case: a session outside any swarm runs both swarm hooks, nothing is logged"
+
+    # given
+    fresh
+
+    # when
+    run_hook swarm-hook-stop < /dev/null
+    run_hook swarm-hook-session-end <<< '{}'
+
+    # then
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "no dead letter" '[ "$(dl_count)" -eq 0 ]'
+}
+
+scenario_swarm_hooks_log_a_half_set_env() {
+    echo "Scenario: SWARM_ID without SWARM_NAME: the master is never told, a dead letter says so"
+
+    # given
+    fresh
+    HOOK_ENV=(SWARM_ID="$SID")
+
+    # when
+    run_hook swarm-hook-stop < /dev/null
+    run_hook swarm-hook-session-end <<< '{}'
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "dead letter from swarm-hook-stop" 'dl_has swarm-hook-stop stop "SWARM_NAME"'
+    check "dead letter from swarm-hook-session-end" 'dl_has swarm-hook-session-end session-end "SWARM_NAME"'
+}
+
+scenario_swarm_hook_stop_logs_a_lost_signal() {
+    echo "Scenario: swarm-hook-stop can't write its turn-end marker: exit 0, a dead letter"
+
+    # given: a read-only swarm dir
+    fresh; swarm_teardown
+    mkdir -p "$SW"; chmod 555 "$SW"
+    HOOK_ENV=(SWARM_ID="$SID" SWARM_NAME=w1)
+
+    # when
+    run_hook swarm-hook-stop < /dev/null
+
+    # then
+    HOOK_ENV=()
+    swarm_teardown
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "dead letter: turn-end marker" 'dl_has swarm-hook-stop stop "turn-end marker"'
+}
+
+scenario_swarm_hook_session_end_fails_open() {
+    echo "Scenario: swarm-hook-session-end fails mid-way (set -e): exit 0, not 1, and a dead letter"
+
+    # given: no response, no launcher, and a read-only swarm dir, so the error file can't be written
+    fresh; swarm_teardown
+    mkdir -p "$SW"; chmod 555 "$SW"
+    HOOK_ENV=(SWARM_ID="$SID" SWARM_NAME=w1)
+
+    # when
+    run_hook swarm-hook-session-end <<< '{}'
+
+    # then
+    HOOK_ENV=()
+    swarm_teardown
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "dead letter names the failure" 'dl_has swarm-hook-session-end session-end "failed"'
+}
+
+scenario_swarm_hook_session_end_logs_a_missing_swarm_dir() {
+    echo "Scenario: a swarm worker ends but its swarm dir is gone: a dead letter"
+
+    # given
+    fresh; swarm_teardown
+    HOOK_ENV=(SWARM_ID="$SID" SWARM_NAME=w1)
+
+    # when
+    run_hook swarm-hook-session-end <<< '{}'
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "dead letter: swarm dir missing" 'dl_has swarm-hook-session-end session-end "swarm dir"'
+}
+
+scenario_swarm_hooks_kill_switch() {
+    echo "Scenario: AGENT_SESSIONS_HOOKS=0: the swarm hooks do nothing"
+
+    # given: a swarm worker with no response yet
+    fresh; swarm_teardown
+    mkdir -p "$SW"
+    HOOK_ENV=(SWARM_ID="$SID" SWARM_NAME=w1 AGENT_SESSIONS_HOOKS=0)
+
+    # when
+    run_hook swarm-hook-stop < /dev/null
+    run_hook swarm-hook-session-end <<< '{}'
+
+    # then
+    HOOK_ENV=()
+    check "exit 0" '[ $RC -eq 0 ]'
+    check "no turn-end marker" '[ ! -e "$SW/.turnend-w1" ]'
+    check "no error file" '[ ! -e "$SW/error-w1.md" ]'
+    swarm_teardown
+}
+
+# ── retired names (F21) ─────────────────────────────────────────────────────
+
+RETIRED="state notify inject status-bar sessions-tui sessions-mark-unread"
+
+scenario_the_retired_names_are_gone() {
+    echo "Scenario: F21 step 4: the six claude-* names and agent-tombstone are gone; each agent-* tool is here"
+
+    # given / when
+    local n
+
+    # then
+    check "no agent-tombstone" '[ ! -e "$BIN_DIR/agent-tombstone" ] && [ ! -L "$BIN_DIR/agent-tombstone" ]'
+    for n in $RETIRED; do
+        check "no claude-$n" '[ ! -e "$BIN_DIR/claude-$n" ] && [ ! -L "$BIN_DIR/claude-$n" ]'
+        check "agent-$n exists" '[ -x "$BIN_DIR/agent-$n" ]'
+    done
+}
+
+run_suite "agent-hooks tests" "$@"

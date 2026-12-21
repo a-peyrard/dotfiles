@@ -1,0 +1,10 @@
+#compdef agent-events
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '-n[the last N matching events]:count:' \
+    '--pane[a pane id or a target]:pane:_agent_panes' \
+    '--src[the writer]:src:(hook dot notify bar)' \
+    '--since[10s, 5m, 2h, 1d or a date]:when:' \
+    '-f[follow]' \
+    '--json[the log lines as they are]'

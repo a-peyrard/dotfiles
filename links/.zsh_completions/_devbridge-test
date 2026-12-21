@@ -1,0 +1,17 @@
+#compdef devbridge-test
+
+# Scenario names, from the suite's own --list (the indented lines)
+_devbridge_test_scenarios() {
+    local -a scenarios
+    scenarios=(${(f)"$(devbridge-test --list 2>/dev/null | sed -n 's/^  //p')"})
+    _describe 'scenario' scenarios
+}
+
+_devbridge-test() {
+    _arguments \
+        '(- *)'{-h,--help}'[Show help]' \
+        '(- *)--list[List available scenarios]' \
+        '*:scenario:_devbridge_test_scenarios'
+}
+
+_devbridge-test "$@"

@@ -1,34 +1,68 @@
-#!/bin/bash
-# swarm-send — Inject a prompt into an existing Claude Code session
+#!/usr/bin/env bash
+# swarm-send — Inject a prompt into an existing agent session (claude, muse, codex)
 #
 # Usage: swarm-send <prompt-file> --id <id> --name <name>
 #        swarm-send <prompt-file> --pane <pane_id>
+#        swarm-send <prompt-file> --pane <pane_id> --server <alias>
 #
-# Checks session readiness (via claude-state) before pasting.
+# Remote panes use the same model as local ones: a pane is addressed as
+# <pane_id> (local) or <alias>:<pane_id> (remote, e.g. myserver:%42). Either
+# pass the prefixed form to --pane, or pass a bare pane plus --server <alias>.
+# Routing is handled by agent-inject → tmux-remote, so an *unregistered*
+# remote session (not in panes.txt) is reachable too.
+#
+# Checks session readiness (via agent-state) before pasting.
 # Uses named tmux paste-buffers to prevent interleaving.
 
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
 set -euo pipefail
 
 if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
     cat << 'HELP'
-Usage: swarm-send <prompt-file> --id <id> --name <name>
-       swarm-send <prompt-file> --pane <pane_id>
+Usage: swarm-send <prompt-file> --id <id> --name <name> [--lane auto|paste]
+       swarm-send <prompt-file> --pane <pane_id> [--server <alias>] [--lane auto|paste]
 
-Inject a prompt into an existing Claude Code session via tmux paste-buffer.
+Inject a prompt into an existing agent session (claude, muse, codex) via tmux paste-buffer.
+
+--lane auto: through the session's own inbox instead, where a post is a prompt there
+(swarm-tell --prompt): claude (as a peer's request; not a bypassPermissions one unless its
+settings accept posts), codex (a queued prompt); muse is pasted (it won't obey a post). Only
+a post that surely didn't go falls back to the paste. Default: paste, or $SWARM_SEND_LANE.
 
 Addressing modes (pick one):
   --id <id> --name <name>   Look up pane from swarm's panes.txt
   --pane <pane_id>          Direct pane ID (escape hatch)
 
-Uses claude-inject under the hood (named paste-buffers, C-m submit).
+Remote panes (same model as local):
+  --pane myserver:%42                 prefixed form
+  --pane %42 --server myserver        bare pane + server flag (equivalent)
+  --pane %42                          local (no server = this host)
+Works for unregistered remote sessions too — routing goes through
+agent-inject → tmux-remote, not panes.txt.
+
+Uses agent-inject under the hood (named paste-buffers, C-m submit).
+
+Run from a tmux pane, it puts "[from <sender> | <workspace:window>]" first on a message that
+doesn't start with a header of its own ("["): the sender is $SWARM_NAME, else the session's title.
+
+While the target's composer holds text (someone typing there), it waits for it to empty, up to
+SWARM_SEND_HOLD seconds (default 90), and never pastes into it.
+
+Exit: 0 sent; 1 usage, or no such swarm or name; 2 --name: the worker is gone (closed, or its
+pane isn't it any more: it exited, or tmux restarted), nothing sent, and with its launcher here
+the error names the swarm-resume that brings it back; 5 the composer still held text after
+SWARM_SEND_HOLD, nothing sent; else agent-inject's (3 not submitted, 4 a dialog open, 6 another
+sender kept typing into that pane past its wait, nothing sent).
 HELP
     exit 0
 fi
 
 prompt_file=""
+lane="${SWARM_SEND_LANE:-paste}"
 id=""
 name=""
 pane=""
+server=""
 
 # Parse args — prompt-file is the first non-flag argument
 while [ $# -gt 0 ]; do
@@ -36,6 +70,8 @@ while [ $# -gt 0 ]; do
         --id) id="$2"; shift 2 ;;
         --name) name="$2"; shift 2 ;;
         --pane) pane="$2"; shift 2 ;;
+        --server) server="$2"; shift 2 ;;
+        --lane) lane="$2"; shift 2 ;;
         -*)  echo "Unknown option: $1" >&2; exit 1 ;;
         *)
             if [ -z "$prompt_file" ]; then
@@ -57,41 +93,150 @@ if [ ! -f "$prompt_file" ]; then
     exit 1
 fi
 
+case "$lane" in
+    auto|paste) ;;
+    *) echo "ERROR: --lane auto or paste, not '$lane'" >&2; exit 1 ;;
+esac
+
 # Resolve pane ID
 target_pane=""
 buf_name="swarm-send-$$"
 
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # agent_servers, swarm_dir, swarm_panes
 if [ -n "$id" ] && [ -n "$name" ]; then
-    swarm_dir="/tmp/swarm/${id}"
+    swarm_dir="$(swarm_dir "$id")"
     panes_file="${swarm_dir}/panes.txt"
     if [ ! -f "$panes_file" ]; then
         echo "ERROR: No panes.txt for swarm '$id'" >&2
         exit 1
     fi
-    target_pane=$(grep "^${name}:" "$panes_file" 2>/dev/null | head -1 | cut -d: -f2)
+    # (no line: grep fails, and under pipefail the assignment would end the script silently)
+    pane_line=$(swarm_panes "$panes_file" | grep "^${name}:" | head -1 || true)
+    IFS=: read -r _pname target_server target_pane <<< "$pane_line"
+    # A worker spawned here keeps its launcher after it's gone: swarm-resume brings it back
+    resume_hint=""
+    if [ -f "$swarm_dir/launch-$name.sh" ]; then
+        resume_hint=" swarm-resume --id $id --name $name brings it back with its conversation (if another session took its place: swarm-attach --id $id --name $name --pane <its pane>); then send again."
+    fi
     if [ -z "$target_pane" ]; then
+        if [ -n "$resume_hint" ]; then
+            echo "ERROR: worker '$name' of swarm '$id' is closed. Nothing sent.$resume_hint" >&2
+            exit 2
+        fi
         echo "ERROR: Session '$name' not found in swarm '$id'" >&2
         exit 1
     fi
+    # Its pane must still be the worker: after a tmux restart its number names another pane.
+    # Checked before the round starts, so the last round's files stay. (A worker on the laptop is
+    # reached through its inbox: its pickup checks the pane there.)
+    if [ "$target_server" != "$(agent_servers --laptop)" ] &&
+        ! swarm_worker_alive "$target_server" "$target_pane" "$id" "$name"; then
+        echo "ERROR: worker '$name' of swarm '$id' is gone: ${target_server}:${target_pane} isn't it any more (it exited, or tmux restarted). Nothing sent.$resume_hint" >&2
+        exit 2
+    fi
+    # Address with server prefix so agent-inject routes local vs remote.
+    target_pane="${target_server}:${target_pane}"
     buf_name="swarm-${id}-${name}"
 elif [ -n "$pane" ]; then
-    target_pane="$pane"
+    # --server <alias> prefixes a bare pane so it routes remote, mirroring the
+    # alias:%pane form. If --pane already carries a prefix, --server must agree.
+    if [ -n "$server" ]; then
+        if [[ "$pane" == *:* ]]; then
+            if [ "${pane%%:*}" != "$server" ]; then
+                echo "ERROR: --pane '$pane' and --server '$server' disagree" >&2
+                exit 1
+            fi
+            target_pane="$pane"
+        else
+            target_pane="${server}:${pane}"
+        fi
+    else
+        target_pane="$pane"
+    fi
     buf_name="swarm-direct-$$"
 else
-    echo "ERROR: Provide --id <id> --name <name> or --pane <pane_id>" >&2
+    echo "ERROR: Provide --id <id> --name <name>, or --pane <pane_id> [--server <alias>]" >&2
     exit 1
 fi
 
-# Clear dedup flag so the sub can signal again (enables follow-up rounds)
+# Start a new round: clear the per-round artifacts so it waits fresh (dedup flag,
+# turn-end marker, and the previous response/error files, or swarm-wait's file
+# polling would return the prior round's response at once; the last handed file's
+# name, or a remote one's answer would come back under it; the last answer's taken mark,
+# for swarm-wait's late watcher), and stamp when the
+# turn began (swarm-wait-boot and swarm-wait's fail-fast count only a Stop after
+# it). Here, and on a remote worker's host, where its waits read them.
 if [ -n "$id" ] && [ -n "$name" ]; then
-    rm -f "${swarm_dir}/.signaled-${name}"
+    n=$(printf '%q' "$name")
+    new_round="$(swarm_dir_sh "$id"); cd \"\$d\" && { $(swarm_new_round_sh "$name"); } && date -u +%Y-%m-%dT%H:%M:%SZ > .turnstart-$n"
+    bash -c "$new_round"
+    # A worker on the laptop: nothing reaches it from here; its pickup resets the round there.
+    if [ "$target_server" != "local" ] && [ "$target_server" != "$(agent_servers --laptop)" ]; then
+        tmux-remote exec "$target_server" "$new_round" ||
+            echo "WARNING: round not reset on ${target_server}: a wait there may see the last round's files" >&2
+    fi
 fi
 
-# Delegate to claude-inject
+# Who wrote it, first, for its reader (the workflow survey's T5, 2026-12-11: 2 of 6 orchestrators got
+# lead messages with no sender): "[from <sender> | <workspace:window>]", the sender its swarm name
+# or its session's title, when the message doesn't start with a header of its own ("[") and this
+# runs in a pane of this tmux server
+if [ -n "${TMUX_PANE:-}" ] && [ "$(head -c 1 "$prompt_file")" != "[" ] &&
+    [ "$(tmux display-message -p -t "$TMUX_PANE" '#{pane_id}' 2>/dev/null)" = "$TMUX_PANE" ]; then
+    where=$(tmux display-message -p -t "$TMUX_PANE" '#S:#I')
+    sender="${SWARM_NAME:-}"
+    if [ -z "$sender" ]; then
+        sender=$(session_title "$(tmux display-message -p -t "$TMUX_PANE" '#{pane_title}' 2>/dev/null)" "" "" "$(agent_pane_engine "$TMUX_PANE")")
+    fi
+    headed=$(mktemp "${TMPDIR:-/tmp}/swarm-send.XXXXXX")
+    trap 'rm -f "$headed"' EXIT
+    { printf '[from %s | %s]\n' "${sender:-$TMUX_PANE}" "$where"; cat "$prompt_file"; } > "$headed"
+    prompt_file="$headed"
+fi
+
+# --lane auto: through the receiver's own inbox where a post is a prompt there, else the paste
+# below. Only a post that surely didn't go (swarm-tell's 2: no lane, a muse; 3: nothing went;
+# 6: held) falls back to the paste: after one that may have gone (7: claude busy or behind a
+# dialog, keeping it queued) a paste could deliver it twice, so it counts as queued, like a
+# paste to a busy agent; swarm-wait tells the rest.
+if [ "$lane" = auto ]; then
+    rc=0
+    out=$("${BASH_SOURCE[0]%/*}/swarm-tell" --prompt --pane "$target_pane" --wait "${SWARM_SEND_WAIT:-10}" "$prompt_file" 2>&1) || rc=$?
+    case $rc in
+        0) echo "Sent to ${name:-direct} ($target_pane) through its inbox"; exit 0 ;;
+        7) echo "Sent to ${name:-direct} ($target_pane) through its inbox: queued there (busy, or a dialog open)"; exit 0 ;;
+        2|3|6) echo "Not through its inbox (${out##*swarm-tell: }): pasting" >&2 ;;
+        *) echo "ERROR: $out" >&2; exit 1 ;;
+    esac
+fi
+
+# Delegate to agent-inject
 # Note: --wait-ready is available but disabled by default. The readiness check
 # can backfire when the sub-session is running a long tool call — the paste
 # lands in the terminal but isn't processed as a new prompt. Without the check,
 # the paste goes into the input buffer and is processed when the session is idle.
-claude-inject "$target_pane" "$prompt_file"
+# --id/--name: for a worker on the laptop, the swarm a failed paste is reported to.
+# Never into a half-typed message (a lead's paste cut Augustin's message in an orchestrator's
+# pane, 2026-11-24): --if-composer-empty pastes nothing while the composer holds text (exit 5),
+# so wait for it to empty, SWARM_SEND_HOLD seconds at most (90: an agent's Bash call gets 120).
+# A laptop pane is queued: its pickup holds the same way.
+hold="${SWARM_SEND_HOLD:-90}"
+deadline=$((SECONDS + hold))
+said=false
+while :; do
+    rc=0
+    agent-inject "$target_pane" "$prompt_file" --if-composer-empty ${id:+--id "$id" --name "$name"} || rc=$?
+    [ $rc -eq 5 ] || break
+    if [ $SECONDS -ge $deadline ]; then
+        # what sends a prompt that never went: swarm-nudge needs a worker's --id and --name
+        if [ -n "$name" ]; then unsent="swarm-nudge --id $id --name $name"; else unsent="agent-inject $target_pane --submit-only"; fi
+        echo "ERROR: ${name:-$target_pane}'s composer still holds text after ${hold}s (someone typing there, or a prompt that never went: $unsent sends that one). Nothing sent." >&2
+        exit 5
+    fi
+    $said || echo "Waiting: ${name:-$target_pane}'s composer holds text (someone typing there?)" >&2
+    said=true
+    sleep 2
+done
+[ $rc -eq 0 ] || exit $rc
 
 echo "Sent to ${name:-direct} ($target_pane)"

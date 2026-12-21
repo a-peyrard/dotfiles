@@ -1,0 +1,5 @@
+#autoload
+# workspaces (tmux sessions) on this host (swarm-spawn --workspace; with --server, that host's own may differ)
+local -a sessions
+sessions=(${(f)"$(tmux list-sessions -F '#{session_name}' 2>/dev/null)"})
+_describe -t workspaces 'workspace (tmux session)' sessions

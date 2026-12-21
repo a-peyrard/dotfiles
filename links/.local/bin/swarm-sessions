@@ -1,32 +1,45 @@
-#!/bin/bash
-# swarm-sessions — Discover all running Claude Code sessions
+#!/usr/bin/env bash
+# swarm-sessions — Discover all running agent sessions (claude, muse, codex)
 #
 # Usage: swarm-sessions [-v]
 #
-# Lists all Claude Code sessions across all tmux windows with their
+# Lists all agent sessions (claude, muse, codex) across all tmux windows with their
 # window number, pane ID, session name, and status. Use this to find
 # the right pane ID before sending messages with swarm-send.
 
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
 set -euo pipefail
 
 if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
     cat << 'HELP'
-Usage: swarm-sessions [-v]
+Usage: swarm-sessions [-v] [--all]
+       swarm-sessions --rows
 
-List all running Claude Code sessions across tmux windows.
+List all running agent sessions (claude, muse, codex) across tmux windows.
 
 Options:
-  -v    Verbose: include pane ID, session UUID, status
+  -v      Verbose: include pane ID, session UUID, status
+  --all   Also list sessions on remote devservers (via tmux-remote).
+          Remote rows are prefixed [server]; unreachable hosts get a footer.
+          On a devserver, the laptop's rows come from its last check of
+          this host (nothing reaches the laptop); past 30 s, with their age.
+  --rows  This host's agent panes, one JSON object per line (pane,
+          window_index, window_name, engine, session_id, status, quiet):
+          what --all asks of the other hosts
+
+Status is what the status bar shows: needs_input, working, unread (idle,
+its turn's end not seen yet) or idle; 🔕 after it when the pane's pings are
+muted (agent-notify quiet, or a quiet swarm worker).
 
 Output (compact):
   Window  Name                    Status
-  3       gpu improvements        waiting
-  13      nvim daily              waiting
+  3       gpu improvements        needs_input
+  13      nvim daily              idle
 
 Output (verbose):
   Window  Pane    Name                    Status    Session ID
-  3       %1281   gpu improvements        waiting   3d32c531...
-  13      %303    nvim daily              waiting   3fe70c66...
+  3       %1281   gpu improvements        needs_input 3d32c531...
+  13      %303    nvim daily              idle      3fe70c66...
 
 Use the pane ID with swarm-send:
   swarm-send <file> --pane %303
@@ -35,49 +48,135 @@ HELP
 fi
 
 verbose=false
-[ "${1:-}" = "-v" ] && verbose=true
+all_mode=false
+rows_mode=false
+for arg in "$@"; do
+    case "$arg" in
+        -v) verbose=true ;;
+        --all) all_mode=true ;;
+        --rows) rows_mode=true ;;
+    esac
+done
 
-tmux_pid=$(tmux display-message -p '#{pid}' 2>/dev/null || echo "")
-state_dir="$HOME/.claude-sessions/state"
+# agent_sessions_common (the agent-engine table, agent_panes) lives next to this script
+bin_dir="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
+
+if $rows_mode; then
+    exec python3 -c 'import json, sys
+sys.path.insert(0, sys.argv[1])
+from agent_sessions_common import status_rows
+for row in status_rows():
+    print(json.dumps(row))' "$bin_dir"
+fi
+
+# render_rows <alias> <rows> — another host's agent rows, prefixed [alias], from its
+# swarm-sessions --rows (JSON lines: that host decided each status, by its own screens).
+# Exit 3, printing nothing, when they aren't rows (older tooling).
+render_rows() {
+    ALIAS="$1" ROWS="$2" VERBOSE="$verbose" BIN_DIR="$bin_dir" python3 << 'PYROWS'
+import json, os, sys
+
+sys.path.insert(0, os.environ["BIN_DIR"])
+from agent_sessions_common import status_label
+
+alias = os.environ["ALIAS"]
+verbose = os.environ["VERBOSE"] == "true"
+rows = []
+for line in os.environ.get("ROWS", "").splitlines():
+    if not line.strip():
+        continue
+    try:
+        row = json.loads(line)
+    except ValueError:
+        sys.exit(3)
+    if not isinstance(row, dict) or not {"pane", "window_index", "window_name", "status"} <= row.keys():
+        sys.exit(3)
+    rows.append(row)
+
+for row in sorted(rows, key=lambda r: int(r["window_index"]) if str(r["window_index"]).isdigit() else 999):
+    # where: the window as that host names it (its session first when it has several); older
+    # tooling sends none
+    win_display = f"[{alias}] {row.get('where') or row['window_index']} ({row['window_name']})"
+    sid = (row.get("session_id") or "")[:12]
+    status = status_label(row)
+    if verbose:
+        print(f"  {win_display:<30} {row['pane']:<8} {row['window_name']:<32} {status:<11} {'':<14} {sid}")
+    else:
+        print(f"  {win_display:<30} {row['window_name']:<32} {status:<11}")
+PYROWS
+}
+
+# ask_remote <alias> — ask a server for its agent sessions in the background: its own
+# swarm-sessions --rows, through tmux-remote (no raw SSH), into $asked/<alias>, the call's pid
+# in asked_pid. Every server is asked before this host's rows are listed: one after the other,
+# after them, --all took ~0.95 s (2026-12-11). stdin from /dev/null: ssh reads it.
+declare -A asked_pid=()
+ask_remote() {
+    tmux-remote exec "$1" 'swarm-sessions --rows' > "$asked/$1" 2>/dev/null < /dev/null &
+    asked_pid[$1]=$!
+}
+
+# list_remote <alias> — a server's agent sessions, once ask_remote's call has ended. Unreachable,
+# or older tooling: a footer; local results stand.
+list_remote() {
+    local alias="$1" rc=0
+    wait "${asked_pid[$alias]}" || rc=$?
+    if [ "$rc" -ne 0 ]; then echo "  [$alias unreachable]"; return; fi
+    if ! render_rows "$alias" "$(cat "$asked/$alias")"; then
+        echo "  [$alias: older tooling (no swarm-sessions --rows): agent-sync $alias]"
+    fi
+}
+
+# --all: the remote servers from the registry (not the one we're running on), each asked now;
+# an early exit (a Ctrl-C, the local listing failing) ends the calls still running
+remotes=()
+if $all_mode; then
+    . "$bin_dir/agent-hooks-lib"   # agent_servers (F20)
+    mapfile -t remotes < <(agent_servers | awk -v me="$(hostname -f)" '$2 != me { print $1 }')
+    asked=$(mktemp -d)
+    trap 'kill ${asked_pid[@]+"${asked_pid[@]}"} 2>/dev/null; wait 2>/dev/null; rm -rf "$asked"' EXIT
+    for alias in ${remotes[@]+"${remotes[@]}"}; do
+        ask_remote "$alias"
+    done
+fi
+
+# list_laptop <alias> — the laptop's rows: nothing reaches it from here, so its sessions as its
+# last check of this host left them (laptop-<alias>.json, the status bar's count call: its
+# swarm-sessions --rows), and how old that is past 30 s
+list_laptop() {
+    local alias="$1" f="$HOME/.cache/agent-sessions/laptop-$1.json" age rows
+    if [ ! -f "$f" ]; then
+        echo "  [$alias: never checked in]"
+        return
+    fi
+    if ! rows=$(python3 -c 'import json, sys
+rows = json.load(open(sys.argv[1])).get("rows")
+if not isinstance(rows, list):
+    sys.exit(3)
+for row in rows:
+    print(json.dumps(row))' "$f" 2>/dev/null) || ! render_rows "$alias" "$rows"; then
+        echo "  [$alias: older tooling, no statuses: it needs the latest ~/.local]"
+    fi
+    age=$(( $(date +%s) - $(date -r "$f" +%s) ))
+    if [ "$age" -gt 30 ]; then
+        if [ "$age" -lt 3600 ]; then age="$((age / 60))m"; elif [ "$age" -lt 172800 ]; then age="$((age / 3600))h"; else age="$((age / 86400))d"; fi
+        echo "  [$alias: as of $age ago: asleep, or its tabs closed]"
+    fi
+}
 
 python3 << PYEOF
-import json, subprocess, os, glob
+import json, subprocess, os, glob, sys
 
-# Get all claude panes from tmux
-result = subprocess.run(
-    ["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{window_index}\t#{window_name}\t#{pane_current_command}"],
-    capture_output=True, text=True
-)
+sys.path.insert(0, "${bin_dir}")
+from agent_sessions_common import status_label, status_rows
 
-claude_panes = []
-for line in result.stdout.strip().split("\n"):
-    if not line:
-        continue
-    parts = line.split("\t")
-    if len(parts) < 4:
-        continue
-    pane_id, win_idx, win_name, cmd = parts[0], parts[1], parts[2], parts[3]
-    if cmd == "claude":
-        claude_panes.append((pane_id, win_idx, win_name))
-
-# Build status map from claude-state files
-status_map = {}
-session_map = {}
-session_id_full = {}
-tmux_pid = "${tmux_pid}"
-state_dir = "${state_dir}"
-state_path = os.path.join(state_dir, tmux_pid)
-if os.path.isdir(state_path):
-    for f in glob.glob(os.path.join(state_path, "*.json")):
-        try:
-            d = json.load(open(f))
-            pid = d.get("pane_id", "")
-            status_map[pid] = d.get("status", "unknown")
-            sid = d.get("session_id", "")
-            session_map[pid] = sid[:12]
-            session_id_full[pid] = sid
-        except:
-            pass
+# The agent panes (the shared membership rule), each with what the status bar shows for it
+rows = status_rows()
+claude_panes = [(r["pane"], r["window_index"], r["window_name"]) for r in rows]
+where_map = {r["pane"]: r["where"] for r in rows}
+status_map = {r["pane"]: status_label(r) for r in rows}
+session_id_full = {r["pane"]: r["session_id"] for r in rows}
+session_map = {pane: sid[:12] for pane, sid in session_id_full.items()}
 
 # Extract session names from transcript JSONL files (custom-title entries)
 name_map = {}
@@ -134,23 +233,35 @@ for f in glob.glob("/tmp/nvc-claude-*"):
         pass
 
 if verbose:
-    print(f"  {'Window':<30} {'Pane':<8} {'Session':<32} {'Status':<10} {'Nvim':<14} {'Session ID'}")
-    print(f"  {'------':<30} {'----':<8} {'-------':<32} {'------':<10} {'----':<14} {'----------'}")
+    print(f"  {'Window':<30} {'Pane':<8} {'Session':<32} {'Status':<11} {'Nvim':<14} {'Session ID'}")
+    print(f"  {'------':<30} {'----':<8} {'-------':<32} {'------':<11} {'----':<14} {'----------'}")
 else:
-    print(f"  {'Window':<30} {'Session':<32} {'Status':<10} {'Nvim'}")
-    print(f"  {'------':<30} {'-------':<32} {'------':<10} {'----'}")
+    print(f"  {'Window':<30} {'Session':<32} {'Status':<11} {'Nvim'}")
+    print(f"  {'------':<30} {'-------':<32} {'------':<11} {'----'}")
 
 for pane_id, win_idx, win_name in sorted(claude_panes, key=lambda x: int(x[1]) if x[1].isdigit() else 999):
     status = status_map.get(pane_id, "unknown")
     sid = session_map.get(pane_id, "")
     nvim = nvim_map.get(pane_id, "")
-    # Window: number + tmux window name in parenthesis
-    win_display = f"{win_idx} ({win_name})"
+    # Window: number (its session first when there are several) + tmux window name in parenthesis
+    win_display = f"{where_map[pane_id]} ({win_name})"
     # Session: Claude session name (from /rename), falls back to tmux window name
     session_name = name_map.get(pane_id, win_name)
 
     if verbose:
-        print(f"  {win_display:<30} {pane_id:<8} {session_name:<32} {status:<10} {nvim:<14} {sid}")
+        print(f"  {win_display:<30} {pane_id:<8} {session_name:<32} {status:<11} {nvim:<14} {sid}")
     else:
-        print(f"  {win_display:<30} {session_name:<32} {status:<10} {nvim}")
+        print(f"  {win_display:<30} {session_name:<32} {status:<11} {nvim}")
 PYEOF
+
+# --all: the remote servers' rows after this host's, in the registry's order
+if $all_mode; then
+    for alias in ${remotes[@]+"${remotes[@]}"}; do
+        list_remote "$alias"
+    done
+    # The laptop (servers.toml's laptop entry): listed among the servers only on itself
+    laptop="$(agent_servers --laptop)"
+    if [ -n "$laptop" ] && ! agent_servers | awk '{ print $1 }' | grep -qxF "$laptop"; then
+        list_laptop "$laptop"
+    fi
+fi

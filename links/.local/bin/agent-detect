@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""agent-detect — what an agent's screen says: working, needs_input, idle, overlay or none (F5)
+
+Usage: agent-detect --engine <engine> --file <screen.txt> [--explain]
+       agent-detect --pane <pane> [--engine <engine>] [--explain]
+       agent-detect --pane <pane> --status [--engine <engine>] [--explain]
+
+Runs agent_detect's rules for the engine (claude, muse, codex) over a saved screen
+(agent-capture's fixtures) or a live pane's (engine: the agent the pane's process
+parents). Prints the state, "none" if no rule matched. --explain adds the rule, a
+dialog's kind (permission or question) and the lines that matched it.
+
+--status prints, for a live pane, what the status bar does: its verdict (working,
+needs_input, idle) from the pane's newest agent-state file, claude's own status (its
+~/.claude/sessions/<pid>.json), its screen and the bar's screen history (pane_status, the
+one way every tool decides). --explain then adds the state file (status, tool, age),
+claude's own status and the screen's rule.
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from agent_detect import detect
+from agent_sessions_common import agent_panes, capture_screen, claude_native_status, newest_state_by_pane, pane_status, screen_history
+
+
+def run(cmd):
+    return subprocess.run(cmd, capture_output=True, text=True).stdout
+
+
+def pane_agent(pane):
+    """The pane's agent (agent_panes: its engine, or None) and, for a claude, its own status
+    (claude_native_status, or None)."""
+    pane_pid_of = dict(line.split("\t", 1) for line in
+                       run(["tmux", "list-panes", "-a", "-F", "#{pane_id}\t#{pane_pid}"]).splitlines() if "\t" in line)
+    if pane not in pane_pid_of:
+        sys.exit(f"agent-detect: no pane {pane}")
+    ps = run(["ps", "-eo", "pid=,ppid=,comm="])
+    return agent_panes(pane_pid_of, ps).get(pane), claude_native_status(pane_pid_of, ps).get(pane)
+
+
+def print_status(pane, engine, native, explain):
+    """The pane's status (pane_status: its newest state file and claude's own status, checked
+    against its screen)."""
+    found = newest_state_by_pane().get(pane)
+    state, mtime = found if found else (None, 0.0)
+    now = time.time()
+    age = now - mtime
+    screen = []
+    def get_screen():
+        if not screen:
+            screen.append(capture_screen(pane))
+        return screen[0]
+
+    print(pane_status(pane, engine, found, now, get_screen, screen_history(), native=native))
+    if not explain:
+        return
+    if state:
+        print(f"hook: {state.get('status')} {state.get('current_tool') or '-'} ({age:.0f}s old)")
+    else:
+        print("hook: no state file")
+    if native:
+        print(f"claude: {native} (its own status)")
+    match = detect(engine, get_screen())
+    print(f"screen: {engine} / {match.rule}" if match else f"screen: none of {engine}'s rules")
+    for line in match.evidence if match else []:
+        print(f"  | {line.strip()}")
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="agent-detect", description=__doc__.split("\n\n", 1)[1],
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--file", help="a saved screen (capture-pane -p [-e])")
+    source.add_argument("--pane", help="a live tmux pane")
+    parser.add_argument("--engine", help="claude, muse or codex (default for --pane: its agent's)")
+    parser.add_argument("--explain", action="store_true", help="show the rule and the lines it matched")
+    parser.add_argument("--status", action="store_true",
+                        help="the pane's status, as the status bar gives it (state file + screen)")
+    args = parser.parse_args()
+
+    if args.status:
+        if not args.pane:
+            parser.error("--status needs --pane (it reads the pane's state file)")
+        found_engine, native = pane_agent(args.pane)
+        engine = args.engine or found_engine
+        if not engine:
+            sys.exit(f"agent-detect: {args.pane} runs no agent: say which with --engine")
+        print_status(args.pane, engine, native, args.explain)
+        return
+
+    if args.file:
+        if not args.engine:
+            parser.error("--file needs --engine")
+        with open(args.file, encoding="utf-8", errors="replace") as f:
+            screen = f.read()
+        engine = args.engine
+    else:
+        engine = args.engine or pane_agent(args.pane)[0]
+        if not engine:
+            sys.exit(f"agent-detect: {args.pane} runs no agent: say which with --engine")
+        screen = run(["tmux", "capture-pane", "-p", "-t", args.pane])
+
+    match = detect(engine, screen)
+    print(match.state if match else "none")
+    if args.explain:
+        if match:
+            print(f"rule: {engine} / {match.rule}")
+            if match.kind:
+                print(f"kind: {match.kind}")
+            for line in match.evidence:
+                print(f"  | {line.strip()}")
+        else:
+            print(f"rule: none of {engine}'s matched")
+
+
+if __name__ == "__main__":
+    main()

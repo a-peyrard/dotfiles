@@ -1,0 +1,7 @@
+# The manifest entries only the devservers get: the laptop's dotfiles never carry them, so the
+# laptop's agent-doctor doesn't count them missing. agent-sync still ships them to every
+# devserver. $HOME-relative paths, one per line, as the manifest names them.
+
+# buck2's idle daemons: a devserver's
+.local/bin/buck2-idle-reap
+.local/bin/buck2-idle-reap-test

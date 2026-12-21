@@ -1,0 +1,275 @@
+#!/usr/bin/env bash
+# agent-sessions-tui-test — agent-sessions-tui's discovery, ordering and keys
+# Covers: agent-sessions-tui
+#
+# Usage: agent-sessions-tui-test              Run all scenarios
+#        agent-sessions-tui-test <name>       Run a specific scenario
+#        agent-sessions-tui-test --list       List available scenarios
+#
+# The TUI is loaded as a module (textual through uv) and asked for its sessions;
+# the agents are sleeps named claude, muse or codex on a private tmux server, HOME a sandbox.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-sessions-tui-test
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+fresh() {
+    suite_teardown
+    private_tmux_reset
+    T="$(mktemp -d)"
+    mkdir -p "$T/agents" "$T/home"
+}
+
+# agent_in <session> <comm> — a window in <session> (made if missing) whose pane parents
+# a sleep named <comm>; waits for that child
+agent_in() {
+    local pane pane_pid
+    ln -sf "$(command -v sleep)" "$T/agents/$2"
+    if tmux has-session -t "=$1" 2>/dev/null; then
+        pane=$(tmux new-window -d -t "=$1:" -P -F '#{pane_id}' "bash -c '\"$T/agents/$2\" 600; true'")
+    else
+        pane=$(tmux new-session -d -s "$1" -P -F '#{pane_id}' "bash -c '\"$T/agents/$2\" 600; true'")
+    fi
+    pane_pid=$(tmux display-message -t "$pane" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"$2\"' | grep -q ." 30 || true
+}
+
+# sessions — the TUI's sessions, one "<target> <engine>" line each, in its order
+sessions() {
+    uv run --quiet --with 'textual>=1.0' python3 -c "import importlib.util, importlib.machinery, os, sys
+os.environ['HOME'] = '$T/home'
+loader = importlib.machinery.SourceFileLoader('tui', '$BIN_DIR/agent-sessions-tui')
+spec = importlib.util.spec_from_loader('tui', loader)
+m = importlib.util.module_from_spec(spec); sys.modules['tui'] = m; loader.exec_module(m)
+for s in m.discover_sessions('none'): print(s.target, s.engine)" 2>&1
+}
+
+scenario_sessions_named_by_number_and_by_name_sort_together() {
+    echo "Scenario: agents in a session named 0 and in one named by swarm-spawn --new-session: the TUI lists both, numbered sessions first"
+
+    # given: your session 0, and a worker's named session
+    fresh
+    agent_in 0 claude
+    agent_in f13-live muse
+
+    # when
+    local out
+    out=$(sessions) || true
+
+    # then
+    check "no crash, both listed (got: $(echo "$out" | tr '\n' '|'))" \
+        '[ "$(echo "$out" | awk "{print \$2}" | tr "\n" " ")" = "claude muse " ]'
+    check "in that order: 0 first" 'echo "$out" | head -1 | grep -q "^0:"'
+}
+
+# cards — the app's cards, one "<engine> <its name line>" each (the line as rendered, trimmed)
+cards() {
+    cat > "$T/cards.py" <<'DRIVER'
+import asyncio, importlib.machinery, importlib.util, os, sys
+home, path = sys.argv[1], sys.argv[2]
+os.environ['HOME'] = home
+loader = importlib.machinery.SourceFileLoader('tui', path)
+spec = importlib.util.spec_from_loader('tui', loader)
+m = importlib.util.module_from_spec(spec); sys.modules['tui'] = m; loader.exec_module(m)
+async def main():
+    app = m.SessionTracker()
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.5)
+        for card in app.query(m.SessionCard):
+            print(card.session.engine, card.render().plain.split("\n")[1].strip())
+        await pilot.press('q'); await pilot.pause(0.3)
+asyncio.run(main())
+DRIVER
+    timeout 120 uv run --quiet --with 'textual>=1.0' python3 "$T/cards.py" "$T/home" "$BIN_DIR/agent-sessions-tui" 2>&1
+}
+
+scenario_each_card_badges_an_engine_other_than_claude() {
+    echo "Scenario: a card names its engine after the session's name: mu for muse, cx for codex, nothing for claude (the default) (README step 13)"
+
+    # given: one agent of each engine, after a plain window (the app takes the current pane,
+    # 0:0.0 here, for its own and lists it not)
+    fresh
+    tmux new-session -d -s 0 "sleep 600"
+    agent_in 0 claude
+    agent_in 0 muse
+    agent_in 0 codex
+
+    # when
+    local out
+    out=$(cards) || true
+
+    # then
+    check "three cards (got: $(echo "$out" | tr '\n' '|'))" '[ "$(echo "$out" | grep -cE "^(claude|muse|codex) ")" -eq 3 ]'
+    check "muse: mu" 'echo "$out" | grep -E "^muse " | grep -qE "  mu$"'
+    check "codex: cx" 'echo "$out" | grep -E "^codex " | grep -qE "  cx$"'
+    check "claude: no badge" '! echo "$out" | grep -E "^claude " | grep -qE "  (mu|cx)$"'
+}
+
+# names — the TUI's sessions, one "<pane id> <name>" line each
+names() {
+    uv run --quiet --with 'textual>=1.0' python3 -c "import importlib.util, importlib.machinery, os, sys
+os.environ['HOME'] = '$T/home'
+loader = importlib.machinery.SourceFileLoader('tui', '$BIN_DIR/agent-sessions-tui')
+spec = importlib.util.spec_from_loader('tui', loader)
+m = importlib.util.module_from_spec(spec); sys.modules['tui'] = m; loader.exec_module(m)
+for s in m.discover_sessions('none'): print(s.pane_id, s.name)" 2>&1
+}
+
+scenario_a_codex_card_is_named_by_its_thread_title() {
+    echo "Scenario: codex titles its pane \"[spinner ][[ ! ] Action Required | ]<thread title> | <project>\" (agent-hooks-lib's session_title): its card shows the thread title, whatever spinner frame (braille) or question mark it carries, or the project alone before it has one; claude's spinner is dropped as before (README step 13)"
+
+    # given: four codex panes titled as codex titles them (README § 3.3, live 2026-11-09), a claude
+    fresh
+    local i pane title want=() panes=()
+    for i in 1 2 3 4 5; do agent_in c "$([ $i = 5 ] && echo claude || echo codex)"; done
+    mapfile -t panes < <(tmux list-panes -s -t c -F '#{pane_id}')
+    local titles=("⠸ worker | proj" "[ ! ] Action Required | worker | proj" "⠼ [ . ] Action Required | a | b | proj" "proj" "✳ claude-name")
+    want=("worker" "worker" "a | b" "proj" "claude-name")
+    for i in 0 1 2 3 4; do tmux select-pane -t "${panes[$i]}" -T "${titles[$i]}"; done
+
+    # when
+    local out
+    out=$(names) || true
+
+    # then
+    for i in 0 1 2 3 4; do
+        check "'${titles[$i]}' → '${want[$i]}' (got: $(echo "$out" | awk -v p="${panes[$i]}" '$1 == p { $1 = ""; print substr($0, 2) }'))" \
+            '[ "$(echo "$out" | awk -v p="${panes[$i]}" '"'"'$1 == p { $1 = ""; print substr($0, 2) }'"'"')" = "${want[$i]}" ]'
+    done
+}
+
+scenario_the_card_and_the_ping_header_read_a_codex_title_alike() {
+    echo "Scenario: the TUI's codex title parser (_CODEX_TITLE) and its twin, agent-hooks-lib's session_title (the ping headers'), read the same thread title from a codex title; before the thread has one, session_title gives none and the card the project (R3a's note 1)"
+
+    # given: codex titles, live-shaped (README § 3.3) and edge ones
+    fresh
+    local titles=("⠸ worker | proj" "[ ! ] Action Required | worker | proj" "⠼ [ . ] Action Required | a | b | proj"
+        "proj" "⠧ proj" "[ ! ] Action Required | proj" "fix | the | bug | proj")
+    local projects=("" "" "" "proj" "proj" "proj" "")
+
+    # when
+    local from_tui from_lib t
+    from_tui=$(printf '%s\n' "${titles[@]}" | uv run --quiet --with 'textual>=1.0' python3 -c "import importlib.util, importlib.machinery, os, sys
+os.environ['HOME'] = '$T/home'
+loader = importlib.machinery.SourceFileLoader('tui', '$BIN_DIR/agent-sessions-tui')
+spec = importlib.util.spec_from_loader('tui', loader)
+m = importlib.util.module_from_spec(spec); sys.modules['tui'] = m; loader.exec_module(m)
+for t in sys.stdin.read().splitlines(): print(m._CODEX_TITLE.match(t).group(1))" 2>&1) || true
+    from_lib=$(for t in "${titles[@]}"; do bash -c '. "$1/agent-hooks-lib"; session_title "$2" "" "" codex; echo' _ "$BIN_DIR" "$t"; done)
+
+    # then
+    local i tui lib
+    for i in "${!titles[@]}"; do
+        tui=$(echo "$from_tui" | sed -n "$((i + 1))p"); lib=$(echo "$from_lib" | sed -n "$((i + 1))p")
+        if [ -n "${projects[$i]}" ]; then
+            check "'${titles[$i]}': no thread title in the header, the project on the card (got: '$lib', '$tui')" \
+                '[ -z "$lib" ] && [ "$tui" = "${projects[$i]}" ]'
+        else
+            check "'${titles[$i]}': the same thread title (got: '$lib', '$tui')" '[ -n "$lib" ] && [ "$lib" = "$tui" ]'
+        fi
+    done
+}
+
+# keys — drive the app with Textual's pilot; prints one JSON object of what it saw
+keys() {
+    cat > "$T/driver.py" <<'DRIVER'
+import asyncio, importlib.machinery, importlib.util, json, os, sys
+home, path = sys.argv[1], sys.argv[2]
+os.environ['HOME'] = home
+loader = importlib.machinery.SourceFileLoader('tui', path)
+spec = importlib.util.spec_from_loader('tui', loader)
+m = importlib.util.module_from_spec(spec); sys.modules['tui'] = m; loader.exec_module(m)
+unread = os.path.join(home, '.cache/agent-sessions/unread.json')
+def read_unread():
+    try: return json.load(open(unread))
+    except (OSError, ValueError): return []
+async def main():
+    app = m.SessionTracker()
+    out = {}
+    async with app.run_test(size=(160, 50)) as pilot:
+        await pilot.pause(0.5)
+        lv = app.query_one('#session-list')
+        out['n'] = len(lv.children)
+        await pilot.press('3'); await pilot.pause(); out['after_3'] = lv.index
+        await pilot.press('k'); await pilot.pause(); out['after_k'] = lv.index
+        await pilot.press('j'); await pilot.pause(); out['after_j'] = lv.index
+        await pilot.press('1'); await pilot.pause()
+        out['selected'] = app._get_selected_session().target
+        await pilot.press('u'); await pilot.pause(); out['unread_on'] = read_unread()
+        await pilot.press('u'); await pilot.pause(); out['unread_off'] = read_unread()
+        await pilot.press('tab'); await pilot.pause(); out['preview'] = app._preview_focused
+        await pilot.press('x'); await pilot.pause(0.3)
+        await pilot.press('tab'); await pilot.pause(); out['preview_after'] = app._preview_focused
+        await pilot.press('2'); await pilot.pause(); out['jump_to'] = app._get_selected_session().target
+        await pilot.press('enter'); await pilot.pause(0.3)
+        await pilot.press('t'); await pilot.pause(); out['theme'] = app._theme_mode
+        await pilot.press('t'); await pilot.pause(); out['theme_after'] = app._theme_mode
+        await pilot.press('p'); await pilot.pause(); out['palette'] = app._palette_mode
+        await pilot.press('p'); await pilot.pause(); out['palette_after'] = app._palette_mode
+        await pilot.press('q'); await pilot.pause(0.3)
+        out['running'] = app.is_running
+    print(json.dumps(out))
+asyncio.run(main())
+DRIVER
+    timeout 120 uv run --quiet --with 'textual>=1.0' python3 "$T/driver.py" "$T/home" "$BIN_DIR/agent-sessions-tui" 2>&1
+}
+
+scenario_the_keys_select_mark_preview_jump_theme_and_quit() {
+    echo "Scenario: the TUI's keys: 1-9 select, j/k move, u marks and unmarks unread, Tab forwards keys to the pane, Enter jumps to it, t opens the theme picker, p the palette, q quits (F19)"
+
+    # given: three claude panes, in windows 1, 2, 3 of session w (window 0 holds a sleep)
+    fresh
+    tmux new-session -d -s w -n shell "sleep 600"
+    agent_in w claude; agent_in w claude; agent_in w claude
+    local first; first=$(tmux list-panes -t w:1 -F '#{pane_id}')
+
+    # when
+    local out
+    out=$(keys | tail -1) || true
+
+    # then
+    check "three cards (got: $out)" '[ "$(jq -r .n <<< "$out")" = 3 ]'
+    check "3 selects the third, k goes up, j down" \
+        '[ "$(jq -c "[.after_3, .after_k, .after_j]" <<< "$out")" = "[2,1,2]" ]'
+    check "u marks the selected one (w:1.0, $first) unread, u again clears it" \
+        '[ "$(jq -c "[.unread_on, .unread_off]" <<< "$out")" = "$(jq -nc --arg p "$first" "[[\$p],[]]")" ]'
+    check "Tab enters preview mode, Tab leaves it" '[ "$(jq -c "[.preview, .preview_after]" <<< "$out")" = "[true,false]" ]'
+    check "in preview mode a key goes to the pane" 'tmux capture-pane -t "$first" -p | grep -q x'
+    check "Enter jumps: window 2 is current" \
+        '[ "$(jq -r .jump_to <<< "$out")" = "w:2.0" ] && [ "$(tmux display-message -t w -p "#{window_index}")" = 2 ]'
+    check "t opens the theme picker, t closes it" '[ "$(jq -c "[.theme, .theme_after]" <<< "$out")" = "[true,false]" ]'
+    check "p opens the palette, p closes it" '[ "$(jq -c "[.palette, .palette_after]" <<< "$out")" = "[true,false]" ]'
+    check "q quits" '[ "$(jq -r .running <<< "$out")" = false ]'
+}
+
+scenario_muse_and_codex_cards_read_their_metrics_from_the_transcript() {
+    echo "Scenario: a muse or codex card's context % and turns come from the session's transcript (_transcript_metrics: codex, the rollout its hooks name, as its /status counts; muse, its transcript, % against its model catalog, none here: the sandbox has no catalog); no cost; no transcript, nothing (README step 13)"
+
+    # given: the metrics fixtures (agent-metrics-test's), a HOME without muse's catalog
+    fresh
+    local fx="$BIN_DIR/agent-metrics-fixtures"
+
+    # when
+    local out
+    out=$(uv run --quiet --with 'textual>=1.0' python3 -c "import importlib.util, importlib.machinery, os, sys
+os.environ['HOME'] = '$T/home'
+loader = importlib.machinery.SourceFileLoader('tui', '$BIN_DIR/agent-sessions-tui')
+spec = importlib.util.spec_from_loader('tui', loader)
+m = importlib.util.module_from_spec(spec); sys.modules['tui'] = m; loader.exec_module(m)
+for engine, f in (('codex', 'codex-0.166.0/short-reply'), ('codex', 'codex-0.166.0/tool-call'), ('muse', 'muse-1.4.15/second-turn')):
+    print(engine, f, '|'.join(m._transcript_metrics(engine, {'transcript_path': '$fx/' + f + '.jsonl'})))
+print('codex none', '|'.join(m._transcript_metrics('codex', {})))" 2>&1) || true
+
+    # then: codex as /status says (status.tsv: 99% left after 1 turn, 98% after 4)
+    check "codex, one reply: 1%, 1 turn (got: $(echo "$out" | tr '\n' ';'))" 'grep -qx "codex codex-0.166.0/short-reply 1%||1" <<< "$out"'
+    check "codex, after a tool call: 2%, 4 turns" 'grep -qx "codex codex-0.166.0/tool-call 2%||4" <<< "$out"'
+    check "muse: its turns, no % without a catalog" 'grep -qx "muse muse-1.4.15/second-turn ||2" <<< "$out"'
+    check "no transcript: nothing" 'grep -qx "codex none ||" <<< "$out"'
+}
+
+run_suite "agent-sessions-tui tests" "$@"

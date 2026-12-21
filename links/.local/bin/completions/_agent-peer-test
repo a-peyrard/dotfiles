@@ -1,0 +1,6 @@
+#compdef agent-peer-test
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '(- *)--list[list the scenarios]' \
+    '*:scenario:_agent_scenarios'

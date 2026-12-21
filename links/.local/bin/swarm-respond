@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # swarm-respond — Signal that a sub-session's response is ready
 #
 # Usage: swarm-respond <response-file>
@@ -7,6 +7,7 @@
 # In swarm-spawned sessions: reads SWARM_ID/SWARM_NAME from env.
 # In existing sessions (asked via /swarm): pass --id and --name explicitly.
 
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
 set -euo pipefail
 
 if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
@@ -21,15 +22,19 @@ In existing sessions (asked via swarm-send), pass --id and --name explicitly.
 
 What it does:
   1. Verifies response file exists
-  2. Creates dedup flag (.signaled-<name>)
-  3. Fires tmux wait-for -S to unblock the master's swarm-wait
+  2. Records its name (.handed-<name>): a master on another host fetches it
+     back under that name (swarm-wait)
+  3. Publishes it as response-<name>.md, creates dedup flag (.signaled-<name>)
+  4. Fires tmux wait-for -S to unblock the master's swarm-wait
+  5. Says so in one line (the file, its size, the worker, the swarm; a repeat in the
+     same round is harmless and says so)
 
 Examples:
   # In a swarm-spawned session (env vars set):
-  swarm-respond /tmp/swarm/abc123/response.md
+  swarm-respond "$SWARM_DIR/response.md"
 
   # In an existing session (no env vars):
-  swarm-respond --id swarm-ask-123 --name answer /tmp/swarm/swarm-ask-123/response-answer.md
+  swarm-respond --id swarm-ask-123 --name answer ~/.cache/agent-sessions/swarm/swarm-ask-123/response-answer.md
 HELP
     exit 0
 fi
@@ -70,10 +75,41 @@ if [ ! -f "$response" ]; then
     exit 1
 fi
 
-swarm_dir="/tmp/swarm/${swarm_id}"
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # swarm_dir
+swarm_dir="$(swarm_dir "$swarm_id")"
 channel="swarm-${swarm_id}-${swarm_name}-done"
 signaled="${swarm_dir}/.signaled-${swarm_name}"
+canonical="${swarm_dir}/response-${swarm_name}.md"
 
 mkdir -p "$swarm_dir"
+
+# The handed file's name, for a master on another host: its swarm-wait brings the answer
+# back under that name too, as if the worker ran there (debate-round waits for
+# round-<N>-<persona>.md). Written before the response is published, which it goes with.
+tmp="${swarm_dir}/.handed-${swarm_name}.tmp.$$"
+basename -- "$response" > "$tmp"
+mv -f -- "$tmp" "${swarm_dir}/.handed-${swarm_name}"
+
+# Publish the canonical response atomically (temp + mv). This is the contract
+# cross-server swarm-wait relies on: its `test -f` polling must never observe a
+# half-written file. Works even when $response already IS the canonical path
+# (an agent that wrote there directly) — the rename normalizes it atomically.
+tmp="${swarm_dir}/.response-${swarm_name}.tmp.$$"
+cp -- "$response" "$tmp"
+mv -f -- "$tmp" "$canonical"
+
+again=""
+[ -e "$signaled" ] && again=" (already signaled this round: re-sent, harmless)"
 touch "$signaled"
-tmux wait-for -S "$channel"
+tmux wait-for -S "$channel" 2>/dev/null || true
+
+# On the laptop, for a request a devserver sent (agent-inbox pull wrote .asker): nothing there
+# can fetch the answer from here, so copy it to that devserver now.
+if [ -f "${swarm_dir}/.asker" ]; then
+    agent-inbox answer --id "$swarm_id" --name "$swarm_name" || exit 1
+fi
+
+# One line saying what went where: a silent success looked failed, and its retry signaled twice
+# (an oncall session, 2026-11-19)
+size=$(wc -c < "$canonical" | tr -d ' ')
+echo "swarm-respond: sent $(basename -- "$response") (${size} B) as the answer of ${swarm_name}, swarm ${swarm_id}${again}"

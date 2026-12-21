@@ -1,47 +1,84 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # swarm-hook-session-end — Safety net for swarm sub-sessions
 #
 # Called from the SessionEnd hook. If this session is part of a swarm
 # (SWARM_ID and SWARM_NAME are set), ensures the master is signaled:
 #
 # - If response file exists but wasn't signaled → signal (safety net)
-# - If no response file → write error file + signal (crash detection)
+# - If no response file → write error file + signal (crash detection), unless
+#   swarm-spawn's launcher runs the worker (SWARM_LAUNCHER=1): the launcher sees
+#   the real exit and records it with the reason. Claude also fires SessionEnd
+#   for short-lived side sessions (reason "other", no transcript) with the
+#   worker's env, which used to mark live workers dead.
 # - If already signaled → no-op
 #
-# Reads hook JSON from stdin (ignored — we use env vars).
+# Reads SWARM_ID and SWARM_NAME from the env. codex's hooks pass --runtime codex: its side
+# sessions (the thread-title generator, a codex run in another worker's pane, with that
+# worker's SWARM_ID) are skipped (agent-hooks-lib's codex_side_call, on the payload on
+# stdin). claude's payload isn't read.
 
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
 set -euo pipefail
 
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    echo "Usage: swarm-hook-session-end"
+    echo "Usage: swarm-hook-session-end [--runtime codex]"
     echo ""
-    echo "Claude Code SessionEnd hook for swarm sub-sessions. Safety net that"
+    echo "SessionEnd hook (claude, codex) for swarm sub-sessions. Safety net that"
     echo "ensures the master is signaled when a sub-session exits, even if"
-    echo "swarm-respond was never called (crash detection)."
+    echo "swarm-respond was never called (crash detection). --runtime codex:"
+    echo "codex's side sessions (its thread-title generator, a codex run in"
+    echo "another worker's pane) do nothing."
     echo ""
     echo "Reads SWARM_ID and SWARM_NAME from environment. Not run manually."
     exit 0
 fi
 
+runtime=""
+if [[ "${1:-}" == "--runtime" ]]; then runtime="${2:-}"; shift 2; fi
+
+# Kill switch (per process): AGENT_SESSIONS_HOOKS=0 in the agent's environment.
+[ "${AGENT_SESSIONS_HOOKS:-}" = 0 ] && exit 0
+
+# Fail open, but never silently: every bail leaves a dead letter, and a failed
+# command (set -e) exits 0 instead of reporting a hook error to the agent.
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib" 2>/dev/null || {
+    deadletter() { :; }
+    swarm_dir() { printf '/tmp/swarm/%s\n' "$1"; }
+    swarm_root() { echo /tmp/swarm; }
+}
+trap 'deadletter session-end "$runtime" "failed at line $LINENO: $BASH_COMMAND"; exit 0' ERR
+
 swarm_id="${SWARM_ID:-}"
 swarm_name="${SWARM_NAME:-}"
 
-[ -z "$swarm_id" ] && exit 0
-[ -z "$swarm_name" ] && exit 0
+# Neither set: not a swarm worker, nothing to do.
+[ -z "$swarm_id" ] && [ -z "$swarm_name" ] && exit 0
+if [ -z "$swarm_id" ] || [ -z "$swarm_name" ]; then
+    deadletter session-end "$runtime" "SWARM_ID='$swarm_id' SWARM_NAME='$swarm_name': one is missing, the master is never told"
+    exit 0
+fi
 
-swarm_dir="/tmp/swarm/${swarm_id}"
+# Not the worker's own codex: the worker didn't end, and it's not a failure.
+if [ "$runtime" = codex ] && codex_side_call "$(cat)"; then exit 0; fi
+
+swarm_dir="$(swarm_dir "$swarm_id")"
 response="${swarm_dir}/response-${swarm_name}.md"
 error="${swarm_dir}/error-${swarm_name}.md"
 signaled="${swarm_dir}/.signaled-${swarm_name}"
 channel="swarm-${swarm_id}-${swarm_name}-done"
 
-[ ! -d "$swarm_dir" ] && exit 0
+if [ ! -d "$swarm_dir" ]; then
+    # swarm-close --cleanup's tombstone: the master closed this swarm, nobody waits
+    [ -e "$(swarm_root)/.cleaned-${swarm_id}" ] && exit 0
+    deadletter session-end "$runtime" "swarm dir $swarm_dir is gone: the master is never told"
+    exit 0
+fi
 [ -f "$signaled" ] && exit 0
 
 if [ -f "$response" ]; then
     touch "$signaled"
     tmux wait-for -S "$channel" 2>/dev/null || true
-else
+elif [ -z "${SWARM_LAUNCHER:-}" ]; then
     echo "Sub-session ${swarm_name} exited without writing response" > "$error"
     touch "$signaled"
     tmux wait-for -S "$channel" 2>/dev/null || true

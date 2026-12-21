@@ -1,0 +1,6 @@
+#compdef local-git-backup
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--repo[the repo to bundle (~/.local)]:folder:_files -/' \
+    '1:destination file:_files'

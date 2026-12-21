@@ -1,0 +1,265 @@
+#!/usr/bin/env bash
+# agent-jump-trace-test — jump tracing: the switch (here and the Mac's), the trace lines
+# agent-trace-lib writes, and agent-jump-trace show's timelines
+# Covers: agent-jump-trace
+#
+# Usage: agent-jump-trace-test              Run all scenarios (seconds)
+#        agent-jump-trace-test <name>...    Run those scenarios, in order
+#        agent-jump-trace-test --list       List available scenarios
+#        agent-jump-trace-test --help       This help
+#
+# Exit code = failed checks. A sandbox HOME; devbridge faked on PATH (its calls logged to
+# $T/devbridge-calls; `logs` prints $T/logs; a send exits $T/mac.rc with $T/mac.err), so
+# nothing reaches the real Mac.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+    mkdir -p "$T/home" "$T/fake"
+    cat > "$T/fake/devbridge" <<EOF
+#!/bin/bash
+echo "devbridge \$*" >> "$T/devbridge-calls"
+if [ "\$1" = logs ]; then cat "$T/logs" 2>/dev/null; exit 0; fi
+if [ -f "$T/mac.err" ]; then cat "$T/mac.err" >&2; fi
+exit \$(cat "$T/mac.rc" 2>/dev/null || echo 0)
+EOF
+    chmod +x "$T/fake/devbridge"
+}
+
+# trace <args>… — agent-jump-trace in the sandbox: stdout in OUT, stderr in ERR, exit code in RC
+trace() {
+    RC=0
+    env HOME="$T/home" PATH="$T/fake:$PATH" "$BIN_DIR/agent-jump-trace" "$@" > "$T/out" 2> "$T/err" || RC=$?
+    OUT=$(cat "$T/out") ERR=$(cat "$T/err")
+}
+until_file() { cat "$T/home/.cache/agent-sessions/jump-trace-until" 2>/dev/null || true; }
+calls() { cat "$T/devbridge-calls" 2>/dev/null || true; }
+# lib <bash code> — run it with agent-trace-lib sourced, in the sandbox HOME
+lib() { env -u JUMP_TRACE HOME="$T/home" PATH="$T/fake:$PATH" bash -c ". \"$BIN_DIR/agent-trace-lib\"; $1"; }
+log_lines() { cat "$T/home/.cache/devbridge/jump-trace.log" 2>/dev/null || true; }
+LINE_RE='^\[[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}\] [0-9]+\.[0-9]{3} '
+
+# steps_of <show output> — the first jump's lines as "<host> <tool> <step>", comma-separated
+steps_of() { sed -n 2,6p <<< "$1" | sed -E 's/^ +[0-9]+ ms +\+ *[0-9]+ +//' | awk '{print $1, $2, $3}' | paste -sd ","; }
+
+# ============================================================================
+# Scenarios
+# ============================================================================
+
+scenario_on_traces_for_a_while_here_and_tells_the_mac() {
+    echo "Scenario: on --for 30m writes the end (now + 30 min) and sends the Mac's jump-trace handler the same; status says until when"
+
+    # given
+    fresh
+    local before; before=$(date +%s)
+
+    # when
+    trace on --for 30m
+
+    # then
+    check "exit 0 (got $RC: $ERR)" '[ "$RC" -eq 0 ]'
+    check "the end is now + 1800 s (got $(until_file))" \
+        '[ "$(until_file)" -ge $((before + 1800)) ] && [ "$(until_file)" -le $((before + 1805)) ]'
+    check "the Mac told the same end (got: $(calls))" '[ "$(calls)" = "devbridge send --port 19998 jump-trace until=$(until_file)" ]'
+    check "it says so (got: $OUT)" '[[ "$OUT" == "tracing jumps until "*" here; the Mac too" ]]'
+    trace status
+    check "status: on until (got: $OUT)" '[[ "$OUT" == "on until "* ]]'
+}
+
+scenario_on_says_when_the_mac_lacks_the_handler_or_sleeps() {
+    echo "Scenario: the Mac without a jump-trace handler, or not answering: said, tracing on here all the same"
+
+    # given
+    fresh; echo 1 > "$T/mac.rc"
+    echo "[2026-12-02 20:00:00] No handler found: /Users/a/.config/devbridge/handlers/jump-trace" > "$T/mac.err"
+
+    # when
+    trace on
+
+    # then
+    check "exit 0, on here (got $RC, $(until_file))" '[ "$RC" -eq 0 ] && [ "$(until_file)" -gt "$(date +%s)" ]'
+    check "no handler said (got: $OUT)" '[[ "$OUT" == *"; the Mac has no jump-trace handler yet" ]]'
+
+    # when: the Mac asleep
+    echo "[2026-12-02 20:00:00] Connection timed out to localhost:19998" > "$T/mac.err"
+    trace on
+
+    # then
+    check "asleep said (got: $OUT)" '[[ "$OUT" == *"; the Mac didn'"'"'t answer (asleep?): its switch unchanged" ]]'
+}
+
+scenario_an_end_on_another_day_carries_its_date() {
+    echo "Scenario: an end on another day (on --for 1d) carries its date, in on's line and status's (Augustin read \"on until 20:31\" as that night, 12-02: it was the next day's); an end later today, the time alone"
+
+    # given
+    fresh
+
+    # when
+    trace on --for 1d
+    local on_line="$OUT"
+    trace status
+
+    # then
+    local want; want=$(date -d "@$(until_file)" '+%m-%d %H:%M')
+    check "on names the date (got: $on_line)" '[[ "$on_line" == "tracing jumps until $want here; "* ]]'
+    check "status names it too (got: $OUT)" '[ "$OUT" = "on until $want" ]'
+
+    # when: an end a minute from now
+    local soon; soon=$(( $(date +%s) + 60 ))
+    echo "$soon" > "$T/home/.cache/agent-sessions/jump-trace-until"
+    trace status
+
+    # then (not checked when that minute crosses midnight)
+    if [ "$(date -d "@$soon" +%F)" = "$(date +%F)" ]; then
+        check "today: the time alone (got: $OUT)" '[ "$OUT" = "on until $(date -d "@$soon" +%H:%M)" ]'
+    fi
+}
+
+scenario_off_stops_here_and_on_the_mac() {
+    echo "Scenario: off writes 0 here and sends the Mac until=0; status says off"
+
+    # given
+    fresh; trace on; : > "$T/devbridge-calls"
+
+    # when
+    trace off
+
+    # then
+    check "exit 0, 0 here (got $RC, $(until_file))" '[ "$RC" -eq 0 ] && [ "$(until_file)" = 0 ]'
+    check "the Mac told until=0 (got: $(calls))" '[ "$(calls)" = "devbridge send --port 19998 jump-trace until=0" ]'
+    trace status
+    check "status: off (got: $OUT)" '[ "$OUT" = off ]'
+}
+
+scenario_the_lib_traces_a_chain_while_on() {
+    echo "Scenario: tracing on, a chain's first tool makes the trace id <host>-<epoch ms> and exports it; each jump_trace appends one line: [time] <epoch.ms> <host> <id> <tool> <step> [k=v]"
+
+    # given
+    fresh; trace on
+
+    # when
+    lib 'jump_trace_start dev_a && jump_trace agent-mac-jump start jump=back && bash -c "echo \$JUMP_TRACE" > '"$T"'/child-id'
+
+    # then
+    local line; line=$(log_lines)
+    check "one line, its format (got: $line)" \
+        '[ "$(log_lines | wc -l)" -eq 1 ] && grep -qE "${LINE_RE}dev_a dev_a-[0-9]+ agent-mac-jump start jump=back$" <<< "$line"'
+    check "the id exported to what it runs (got: $(cat "$T/child-id"))" \
+        '[ -n "$(cat "$T/child-id")" ] && grep -qF " $(cat "$T/child-id") " <<< "$line"'
+}
+
+scenario_the_lib_keeps_a_given_id_and_is_silent_when_off() {
+    echo "Scenario: a later tool of a chain keeps the id it's given (\$JUMP_TRACE), even with tracing off here; off and no id: no line, jump_trace_start returns 1"
+
+    # given: tracing off
+    fresh; trace off
+    local rc=0
+
+    # when: no id
+    lib 'jump_trace_start dev_b; echo "rc=$?" > '"$T"'/rc; jump_trace agent-jump start'
+
+    # then
+    check "off: start returns 1 (got: $(cat "$T/rc"))" '[ "$(cat "$T/rc")" = rc=1 ]'
+    check "off: no line" '[ -z "$(log_lines)" ]'
+
+    # when: an id given
+    env HOME="$T/home" JUMP_TRACE=mac-1796000000123 bash -c ". \"$BIN_DIR/agent-trace-lib\"; jump_trace_start dev_b; jump_trace agent-jump tmux pane=%9" || rc=$?
+
+    # then
+    check "the given id kept (got: $(log_lines))" 'grep -qE "${LINE_RE}dev_b mac-1796000000123 agent-jump tmux pane=%9$" <<< "$(log_lines)"'
+}
+
+scenario_the_lib_works_without_epochrealtime() {
+    echo "Scenario: a bash without \$EPOCHREALTIME (the Mac's /bin/bash 3.2): the time from perl, the same format"
+
+    # given
+    fresh; trace on
+
+    # when
+    lib 'unset EPOCHREALTIME; jump_trace_start mac && jump_trace jump-back start'
+
+    # then
+    check "the line, ms from perl (got: $(log_lines))" 'grep -qE "${LINE_RE}mac mac-[0-9]+ jump-back start$" <<< "$(log_lines)"'
+}
+
+scenario_show_prints_each_jump_as_a_timeline() {
+    echo "Scenario: show reads both sides' lines (devbridge logs), keeps the jump-trace ones, and prints each jump as a timeline (ms since its first line, each step's delta), then the slowest steps"
+
+    # given: two jumps, the Mac's and the devserver's lines interleaved, other sources around
+    fresh
+    cat > "$T/logs" <<'EOF'
+12-02 20:00:01  mac         bridge       [127.0.0.1:1] Received: jump-back from=dev_a:%5
+12-02 20:00:01  dev_a       jump-trace   1796270401.100 dev_a dev_a-1796270401100 agent-mac-jump start jump=back
+12-02 20:00:01  mac         jump-trace   1796270401.250 mac dev_a-1796270401100 jump-back start
+12-02 20:00:01  dev_a       jump-trace   1796270401.180 dev_a dev_a-1796270401100 agent-mac-jump request
+12-02 20:00:01  mac         jump-trace   1796270401.300 mac dev_a-1796270401100 jump-back focus window=7
+12-02 20:00:01  dev_a       jump-trace   1796270401.420 dev_a dev_a-1796270401100 agent-mac-jump end rc=0
+12-02 20:05:00  mac         jump-trace   1796270700.000 mac mac-1796270700000 agent-jump-click start
+12-02 20:05:00  mac         jump-trace   1796270700.090 mac mac-1796270700000 agent-jump-click end rc=0
+EOF
+
+    # when
+    trace show --since 1h
+
+    # then
+    check "exit 0 (got $RC: $ERR)" '[ "$RC" -eq 0 ]'
+    check "logs asked for the window (got: $(calls))" '[ "$(calls)" = "devbridge logs --since 1h -n 100000" ]'
+    check "the first jump's head: its total, 320 ms (got: $(head -1 <<< "$OUT"))" \
+        '[ "$(head -1 <<< "$OUT")" = "dev_a-1796270401100  total 320 ms" ]'
+    check "its steps in time order across hosts (got: $(steps_of "$OUT"))" \
+        '[ "$(steps_of "$OUT")" = "dev_a agent-mac-jump start,dev_a agent-mac-jump request,mac jump-back start,mac jump-back focus,dev_a agent-mac-jump end" ]'
+    check "each with ms since the first and its delta (the Mac's start: 150, +70)" \
+        'grep -qE "^ +150 ms +\+ +70 +mac +jump-back +start$" <<< "$OUT"'
+    check "the second jump after it (got: $(grep "total" <<< "$OUT" | tail -1))" \
+        '[ "$(grep "total" <<< "$OUT" | tail -1)" = "mac-1796270700000  total 90 ms" ]'
+    check "the slowest step first in the summary: agent-mac-jump end, +120 (got: $(grep -A1 "^slowest" <<< "$OUT" | tail -1))" \
+        'grep -A1 "^slowest" <<< "$OUT" | tail -1 | grep -qE "^ +120 ms avg +120 max +x1 +agent-mac-jump end$"'
+}
+
+scenario_show_with_nothing_traced_says_so() {
+    echo "Scenario: show with no jump-trace line in the window: says so, exit 2"
+
+    # given
+    fresh; echo "12-02 20:00:01  mac         bridge       [127.0.0.1:1] OK: notify" > "$T/logs"
+
+    # when
+    trace show
+
+    # then
+    check "exit 2 (got $RC)" '[ "$RC" -eq 2 ]'
+    check "said (got: $OUT)" '[[ "$OUT" == "no traced jump"* ]]'
+}
+
+scenario_bad_usage_exits_1() {
+    echo "Scenario: no command, an unknown one, a bad duration, a stray argument: usage, exit 1, nothing changed"
+
+    local args
+    for args in "" "start" "on --for soon" "on --for" "off now" "show --since x"; do
+        # given
+        fresh
+
+        # when
+        # shellcheck disable=SC2086
+        trace $args
+
+        # then
+        check "'$args': exit 1, nothing written (got $RC, '$(until_file)')" '[ "$RC" -eq 1 ] && [ -z "$(until_file)" ]'
+    done
+
+    # when
+    fresh; trace --help
+
+    # then
+    check "--help: exit 0 and the usage" '[ "$RC" -eq 0 ] && grep -q "^Usage: agent-jump-trace on" <<< "$OUT"'
+}
+
+run_suite "agent-jump-trace tests" "$@"

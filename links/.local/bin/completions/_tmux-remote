@@ -1,0 +1,26 @@
+#compdef tmux-remote
+
+local curcontext=$curcontext state line
+typeset -A opt_args
+_arguments -C \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--timeout[SSH timeout in seconds]:seconds:' \
+    '(--all)--server[run tmux on that server]:server:_agent_servers' \
+    '(--server)--all[here and every remote, each line prefixed]' \
+    '1:subcommand or tmux command:->cmd' \
+    '*:: :->args' && return
+case $state in
+    cmd)
+        local -a subs
+        subs=('exec:run a command on a server' 'resolve-pane:server\:%N to server, host, pane'
+              'health:masters and tooling stamps' 'connect:open dead masters'
+              'servers:the server registry')
+        _describe -t subcommands subcommand subs ;;
+    args)
+        case $line[1] in
+            exec) _arguments '1:server:_agent_servers' '2:command:' ;;
+            resolve-pane) _arguments '1:pane (server\:%N):' ;;
+            health) _arguments '1:server:_agent_servers' ;;
+            connect) _arguments '--all[every dead master]' '--batch[never prompt]' '1:server:_agent_servers' ;;
+        esac ;;
+esac

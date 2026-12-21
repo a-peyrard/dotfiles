@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.9"
+# ///
+"""
+agent-next — jump to the agent session that needs you most (tmux: prefix N).
+
+Order: sessions waiting on you (red dot), a permission first (a command to run, a
+folder to trust: one key and the agent goes on), then a question; then finished-but-
+unread ones (gold dot); then idle ones (no dot); oldest first within each group.
+Working and snoozed sessions are skipped. Pressing again while on a candidate moves
+to the next one, wrapping. While you cycle (presses under 30 s apart) the order is
+the first press's: a session read on the way keeps its place, a new one joins at the
+end, one that stops needing you drops out. Landing on an unread session marks it
+read after the status bar's usual dwell.
+
+Usage: agent-next [client] [current-pane]
+       agent-next --dry-run [current-pane]
+  The binding passes '#{client_name}' '#{pane_id}'. --dry-run prints the order, each
+  with why and how long its dot has shown, an arrow on where a press from the pane
+  would go; it switches nothing, logs nothing and keeps no cycle.
+
+Reads only what agent-status-bar and agent-state already maintain: statusbar-dots.json (the
+bar's dot per pane and since when) and unread.json (pane ids: the mark now, the dot is the last
+poll's). The cycle's order: next-cycle.json beside them. Local tmux only. Each press goes to the
+transition log (agent-events --src next): target, reason, i/n, the pane pressed in, the order.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import NamedTuple
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from agent_sessions_common import append_event, unread_panes
+
+if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
+    print(__doc__.strip())
+    sys.exit(0)
+
+CACHE_DIR = Path.home() / ".cache" / "agent-sessions"
+DOTS_FILE = CACHE_DIR / "statusbar-dots.json"   # pane_id -> {dot, since, kind}: the bar's dots
+CYCLE_FILE = CACHE_DIR / "next-cycle.json"      # the order while you cycle: {at, order, last}
+CYCLE_SECONDS = 30   # a press closer than this to the last one keeps its order
+
+# reason -> its place in the jump order; "needs input": a red dot from a bar that doesn't say
+# what it waits on, with the questions
+GROUPS = {"permission": 0, "question": 1, "needs input": 1, "unread": 2, "idle": 3}
+
+
+def load_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (json.JSONDecodeError, OSError):
+        return default
+
+
+def save_json(path, data):
+    """Replace path with data (temp + rename: a reader gets the old file or the new one)."""
+    tmp = f"{path}.tmp.{os.getpid()}"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, path)
+
+
+def tmux(*args):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=2).stdout
+
+
+def live_panes():
+    """pane_id -> target (session:window.pane), what the message and the log show; the panes
+    snoozed (agent-notify snooze: @snooze_until, the epoch it wakes, still ahead) left out."""
+    out, now = {}, time.time()
+    for line in tmux("list-panes", "-a", "-F",
+                     "#{pane_id}\t#{session_name}:#{window_index}.#{pane_index}\t#{@snooze_until}").splitlines():
+        pane, target, until = (line.split("\t") + [""])[:3]
+        if target and not (until.isdigit() and int(until) > now):
+            out[pane] = target
+    return out
+
+
+class Candidate(NamedTuple):
+    target: str    # session:window.pane, what the message and the log show
+    pane: str
+    reason: str    # a GROUPS key
+    since: float   # since when the bar has shown its dot
+
+
+def reason_of(entry, unread):
+    """Why the bar's dot entry makes its pane a candidate (a GROUPS key), None for a working one.
+    unread: is the pane marked now (the dot is the last poll's)."""
+    dot = entry.get("dot")
+    if dot == "needs_input":
+        return entry.get("kind") if entry.get("kind") in GROUPS else "needs input"
+    if dot in ("unread", "idle"):
+        return "unread" if unread else "idle"
+    return None
+
+
+def candidates():
+    """[Candidate] in jump order, oldest dot first in each group."""
+    dots = load_json(DOTS_FILE, {})
+    unread = unread_panes()
+    panes = live_panes()
+
+    ranked = []
+    for pane, entry in dots.items():
+        target = panes.get(pane)
+        if target is None or not isinstance(entry, dict):
+            continue
+        reason = reason_of(entry, pane in unread)
+        if reason is None:
+            continue
+        ranked.append((GROUPS[reason], entry.get("since", 0), target, pane, reason))
+
+    ranked.sort()
+    return [Candidate(target, pane, reason, since) for _, since, target, pane, reason in ranked]
+
+
+def cycle_order(fresh):
+    """(order, last): the panes to walk and where the last press went. While you cycle (the last
+    press under CYCLE_SECONDS ago): its order, the panes gone since included (to find where you
+    were), new candidates at the end. Else the fresh order, no last."""
+    cycle = load_json(CYCLE_FILE, {})
+    if not isinstance(cycle, dict) or time.time() - cycle.get("at", 0) > CYCLE_SECONDS:
+        return fresh, None
+    kept = [pane for pane in cycle.get("order", []) if isinstance(pane, str)]
+    return kept + [pane for pane in fresh if pane not in kept], cycle.get("last")
+
+
+def next_after(order, start, live):
+    """The first live pane after start in order, wrapping; the first live one without a start."""
+    i = order.index(start) + 1 if start in order else 0
+    return next(pane for pane in order[i:] + order[:i] if pane in live)
+
+
+def next_jump(current):
+    """(the Candidate a press from current goes to, the order as it stands then); (None, [])
+    when nothing needs you. From the pane pressed in, else (pressed elsewhere while cycling)
+    from the last jump."""
+    cands = candidates()
+    if not cands:
+        return None, []
+    live = {c.pane: c for c in cands}
+    order, last = cycle_order([c.pane for c in cands])
+    start = current if current in order else last
+    pane = next_after(order, start, live)
+    return live[pane], [live[p] for p in order if p in live]
+
+
+def age_text(seconds):
+    """A compact duration: 45s, 12m, 3h, 2d."""
+    for unit, size in (("d", 86400), ("h", 3600), ("m", 60)):
+        if seconds >= 2 * size:
+            return f"{int(seconds // size)}{unit}"
+    return f"{max(int(seconds), 0)}s"
+
+
+def dry_run(current):
+    """Print the order, an arrow on where a press from current would go; change nothing."""
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)   # piped into head: no traceback
+    target, order = next_jump(current)
+    if not order:
+        print("nothing needs you")
+    now = time.time()
+    for i, c in enumerate(order, 1):
+        print(f"{'→' if c == target else ' '} {i}/{len(order)} {c.target} {c.reason} {age_text(now - c.since)}")
+
+
+def main():
+    if len(sys.argv) > 1 and sys.argv[1] == "--dry-run":
+        return dry_run(sys.argv[2] if len(sys.argv) > 2 else "")
+
+    client = sys.argv[1] if len(sys.argv) > 1 else ""
+    current = sys.argv[2] if len(sys.argv) > 2 else ""
+    client_flag = ["-c", client] if client else []
+
+    # Each press goes to the transition log (src next): what it did can be checked later.
+    target, order = next_jump(current)
+    if target is None:
+        append_event(src="next", n=0, pressed_in=current)
+        tmux("display-message", *client_flag, "agent-next: nothing needs you")
+        return
+
+    save_json(CYCLE_FILE, {"at": time.time(), "order": [c.pane for c in order], "last": target.pane})
+    i, n = order.index(target) + 1, len(order)
+    append_event(src="next", pane=target.pane, target=target.target, reason=target.reason, i=i, n=n,
+                 order=[c.target for c in order], pressed_in=current)
+    tmux("switch-client", *client_flag, "-t", target.pane)
+    tmux("display-message", *client_flag, f"agent-next → {target.target} · {target.reason} · {i}/{n}")
+
+
+if __name__ == "__main__":
+    main()

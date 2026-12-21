@@ -1,28 +1,72 @@
-#!/bin/bash
-# swarm-hook-stop — Signal readiness after each LLM turn
+#!/usr/bin/env bash
+# swarm-hook-stop — Mark the end of each LLM turn of a swarm worker
 #
-# Called from the Stop hook. If this session is part of a swarm
-# (SWARM_ID and SWARM_NAME are set), fires a "ready" signal so
-# the master knows the sub-session is idle and accepting input.
+# Called from the Stop hook. If this session is part of a swarm (SWARM_ID and
+# SWARM_NAME are set), touches <swarm folder>/.turnend-<name> (swarm_dir <id>), so
+# swarm-wait can fail fast when the worker ends a turn without responding.
+# codex's hooks pass --runtime codex: its side sessions (the thread-title generator,
+# whose Stop comes before the turn's end; a codex run in another worker's pane, with
+# that worker's SWARM_ID) are skipped (agent-hooks-lib's codex_side_call, on the
+# payload on stdin). It also records the worker's session (the payload's session_id) in
+# <swarm folder>/session-<name>.txt at each turn end: swarm-resume brings a worker back with
+# it, even one gone before any snapshot.
 #
-# The master only waits for this signal once (after spawn). Subsequent
-# signals are harmless — tmux wait-for -S on an unconsumed channel
-# just sets a flag that nobody reads.
+# The boot handshake doesn't depend on this hook: swarm-wait-boot reads the
+# worker pane's agent-state, which muse writes too (muse's hooks get no SWARM_ID).
 
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-    echo "Usage: swarm-hook-stop"
+    echo "Usage: swarm-hook-stop [--runtime codex]"
     echo ""
-    echo "Claude Code Stop hook for swarm sub-sessions. Signals readiness"
-    echo "after each LLM turn so the master knows the sub-session is idle."
+    echo "Stop hook (claude, codex) for swarm sub-sessions. Marks the end of"
+    echo "each LLM turn, so swarm-wait fails fast on a turn without a response."
+    echo "--runtime codex: codex's side sessions (its thread-title generator,"
+    echo "a codex run in another worker's pane) mark nothing."
     echo ""
     echo "Reads SWARM_ID and SWARM_NAME from environment. Not run manually."
     exit 0
 fi
 
+runtime=""
+if [[ "${1:-}" == "--runtime" ]]; then runtime="${2:-}"; shift 2; fi
+
+# Kill switch (per process): AGENT_SESSIONS_HOOKS=0 in the agent's environment.
+[ "${AGENT_SESSIONS_HOOKS:-}" = 0 ] && exit 0
+
+# Fail open, but never silently: every bail leaves a dead letter.
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib" 2>/dev/null || {
+    deadletter() { :; }
+    swarm_dir() { printf '/tmp/swarm/%s\n' "$1"; }
+    swarm_root() { echo /tmp/swarm; }
+}
+
 swarm_id="${SWARM_ID:-}"
 swarm_name="${SWARM_NAME:-}"
 
-[ -z "$swarm_id" ] && exit 0
-[ -z "$swarm_name" ] && exit 0
+# Neither set: not a swarm worker, nothing to do.
+[ -z "$swarm_id" ] && [ -z "$swarm_name" ] && exit 0
+if [ -z "$swarm_id" ] || [ -z "$swarm_name" ]; then
+    deadletter stop "$runtime" "SWARM_ID='$swarm_id' SWARM_NAME='$swarm_name': one is missing, the master is never told"
+    exit 0
+fi
 
-tmux wait-for -S "swarm-${swarm_id}-${swarm_name}-ready" 2>/dev/null || true
+# Not the worker's own codex: not a turn end of the worker, and not a failure.
+payload=""; [ -t 0 ] || payload=$(cat)   # a hook's payload; nothing to wait for at a terminal
+[ "$runtime" = codex ] && codex_side_call "$payload" && exit 0
+
+# Mark turn-end so swarm-wait can fail-fast if the agent finished its turn
+# without writing a response + running swarm-respond (e.g. it just printed the
+# answer inline). swarm-send clears this marker before each follow-up round.
+swarm_dir="$(swarm_dir "$swarm_id")"
+mkdir -p "$swarm_dir" 2>/dev/null
+touch "${swarm_dir}/.turnend-${swarm_name}" 2>/dev/null ||
+    deadletter stop "$runtime" "turn-end marker not written in $swarm_dir"
+
+# The worker's session, for swarm-resume (written whole: a reader never sees half of it)
+session=$(jq -r '.session_id // empty' <<< "$payload" 2>/dev/null) || session=""
+if [ -n "$session" ]; then
+    { printf '%s\n' "$session" > "${swarm_dir}/.session-${swarm_name}.tmp" &&
+        mv -f "${swarm_dir}/.session-${swarm_name}.tmp" "${swarm_dir}/session-${swarm_name}.txt"; } 2>/dev/null ||
+        deadletter stop "$runtime" "session not recorded in $swarm_dir"
+fi
+exit 0

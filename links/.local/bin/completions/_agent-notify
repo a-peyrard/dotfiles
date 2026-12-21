@@ -1,0 +1,21 @@
+#compdef agent-notify
+
+local curcontext=$curcontext state line
+typeset -A opt_args
+_arguments -C \
+    '(- *)'{-h,--help}'[show the help]' \
+    '--runtime[the harness (muse, codex pass it)]:runtime:(claude muse codex)' \
+    '--pane[the pane, when the caller is not in it]:pane:_agent_panes' \
+    '1:event:(init notification stop needs-input cancel mode quiet snooze orchestrator asks)' \
+    '*:: :->args' && return
+case $state in
+    args)
+        case $line[1] in
+            mode) _arguments '1:mode:(off slack native auto)' ;;
+            quiet) _arguments '1:state:(on off)' '--pane[the pane to mute]:pane:_agent_panes' ;;
+            snooze) _arguments '1:state:(on off toggle)' '--pane[the pane to park]:pane:_agent_panes' \
+                '--client[say it on this tmux client, not on stdout]:tmux client:' ;;
+            orchestrator) _arguments '1:state:(on off)' '--pane[the pane to mark]:pane:_agent_panes' ;;
+            asks) _arguments '1:state:(on off)' ;;
+        esac ;;
+esac

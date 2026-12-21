@@ -1,0 +1,152 @@
+# Agent-session tooling: what agent-sync ships to other devservers and verifies.
+# $HOME-relative paths, one per line; a trailing / means the whole directory.
+# Host config (hook blocks in ~/.claude/settings.json, ~/.config/muse/settings.json, and
+# ~/.codex/hooks.json, which agent-codex-hooks merges) is merged per host, not copied, so it is
+# deliberately not listed.
+
+.local/bin/agent-tooling.manifest
+.local/bin/agent-tooling.private-files
+.local/bin/agent-tooling.private-files.site
+.local/bin/agent-tooling.devserver-only
+.local/bin/agent-sync
+.local/bin/agent-test-lib
+.local/bin/agent-test-lib-test
+.local/bin/agent-sync-test
+.local/bin/agent-doctor
+.local/bin/agent-doctor-test
+.local/bin/agent-freeze
+.local/bin/agent-freeze-test
+.local/bin/agent-hooks-lib
+.local/bin/agent-servers-lib
+.local/bin/agent-bash4-lib
+.local/bin/agent-site-lib
+.local/bin/agent_site.py
+.local/bin/agent-hooks-test
+.local/bin/agent-lib-test
+.local/bin/agent-inject
+.local/bin/agent-inbox
+.local/bin/agent-inbox-test
+.local/bin/agent-inject-test
+.local/bin/agent-next
+.local/bin/agent-next-test
+.local/bin/agent-switch
+.local/bin/agent_switch.py
+.local/bin/agent-switch-test
+.local/bin/agent-notify
+.local/bin/agent-sessions-mark-unread
+.local/bin/agent-sessions-test
+.local/bin/agent-sessions-test-test
+.local/bin/agent-sessions-tui
+.local/bin/agent-tower
+.local/bin/agent_tower.py
+.local/bin/agent_tower_probe.py
+.local/bin/agent-tower-test
+.local/bin/agent-tower-fixtures/
+.local/bin/agent-state
+.local/bin/agent-status-bar
+.local/bin/agent-thaw
+.local/bin/agent-unread-test
+.local/bin/agent-urgent
+.local/bin/agent-urgent-test
+.local/bin/agent-jump
+.local/bin/agent-jump-test
+.local/bin/agent-mac-jump
+.local/bin/agent-mac-jump-test
+.local/bin/agent-jump-trace
+.local/bin/agent-jump-trace-test
+.local/bin/agent-trace-lib
+.local/bin/agent-refresh
+.local/bin/agent-refresh-test
+.local/bin/agent_sessions_common.py
+.local/bin/debate-round
+.local/bin/debate-test
+.local/bin/debate-verdicts
+.local/bin/swarm-close
+.local/bin/swarm-resume
+.local/bin/swarm-attach
+.local/bin/swarm-hook-session-end
+.local/bin/swarm-hook-stop
+.local/bin/swarm-list
+.local/bin/swarm-name
+.local/bin/swarm-nudge
+.local/bin/swarm-poll
+.local/bin/swarm-reap
+.local/bin/buck2-idle-reap
+.local/bin/buck2-idle-reap-test
+.local/bin/local-git-backup
+.local/bin/local-git-backup-test
+.local/bin/swarm-respond
+.local/bin/swarm-send
+.local/bin/swarm-tell
+.local/bin/swarm-tell-test
+.local/bin/agent-peer
+.local/bin/agent-peer-test
+.local/bin/agent-peer-test-lib
+.local/bin/agent_peer.py
+.local/bin/swarm-sessions
+.local/bin/swarm-spawn
+.local/bin/swarm-test
+.local/bin/swarm-trust
+.local/bin/swarm-wait
+.local/bin/swarm-wait-boot
+.local/bin/tmux-remote
+.local/bin/devs
+.local/bin/devs-test
+.local/bin/tmux-remote-test
+.local/bin/tmux-status-lines
+.local/bin/tmux-status-lines-test
+.local/bin/tmux-status-share
+.local/bin/tmux-status-share-test
+.local/bin/agent_swap.py
+.local/bin/tmux-layout-legacy
+.local/bin/tmux-layout-legacy-test
+.local/bin/agent-user-manager-restart
+.local/bin/agent-user-manager-restart-test
+
+# Our skills (/swarm, /debate…) and debate personas. Since the agents layout the skills live in
+# ~/.agents/skills, each linked from ~/.claude/skills: listed by that path, agent-sync compares the
+# link and the files behind it
+.claude/skills/swarm/
+.claude/skills/debate/
+.claude/skills/agent-doctor/
+.claude/skills/agent-tour/
+.claude/skills/urgent-ping/
+.claude/skills/quiet-mode/
+.claude/skills/todolist/
+.claude/skills/session-refresh/
+.claude/personas/
+# The server registry (F20): servers.toml, the same on every host
+.config/agent-sessions/servers.toml
+.local/bin/agent-capture
+.local/bin/agent-detect-test
+.local/bin/agent_detect.py
+.local/bin/agent-detect
+.local/bin/agent-detect-fixtures/
+.local/bin/agent-native-fixtures/
+.local/bin/agent-hooks-fixtures/
+.local/bin/agent-metrics-fixtures/
+.local/bin/agent-events
+.local/bin/agent-events-test
+.local/bin/agent-notify-test
+.local/bin/agent-metrics-test
+.local/bin/agent-sessions-tui-test
+.local/bin/agent-thaw-test
+.local/bin/agent-docs-test
+.local/bin/completions/
+.local/bin/agent-completions-test
+.local/bin/agent-copy
+.local/bin/agent-copy-test
+.local/bin/agent-copy-fixtures/
+# The ~/.agents layout (run agents-codex-2026-11-09): run on each host, then the doctor checks it
+.local/bin/agents-layout
+.local/bin/agents-layout-test
+.local/bin/agent-codex-hooks
+.local/bin/agent-codex-hooks-test
+# Codex's hooks template (Q5): the devservers' sync carries it with .config; listed so agent-sync verifies it
+# landed before it runs agent-codex-hooks --apply on each host
+.config/agent-sessions/codex-hooks.json
+.local/bin/agent-muse-hooks
+.local/bin/agent-muse-hooks-test
+# Muse's hooks template: its commands start with ~/, agent-muse-hooks writes them with each host's
+# home (the laptop's differs); listed so agent-sync verifies it landed
+.config/agent-sessions/muse-hooks.json

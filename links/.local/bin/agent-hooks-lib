@@ -1,0 +1,716 @@
+# agent-hooks-lib — shared by the agent-session hooks (agent-state, agent-notify,
+# swarm-hook-stop, swarm-hook-session-end), the other bash writers of their files
+# (agent-sessions-mark-unread, agent-thaw) and the bash tools that need the agent
+# engines. The Python twin is agent_sessions_common.py.
+# Sourced, not run; the hooks use a no-op fallback so a host without it behaves as before:
+#
+#   . "${BASH_SOURCE[0]%/*}/agent-hooks-lib" 2>/dev/null || deadletter() { :; }
+#
+# The hooks fail open: they exit 0 whatever happens, so a broken hook never blocks
+# the agent. That also made every failure silent (N7: the muse env-scrub bug was
+# found by accident). deadletter makes each bail visible.
+#
+#   deadletter <event> <runtime> <reason>
+#       Appends one tab-separated line to ~/.cache/agent-sessions/hooks-deadletter.log:
+#       time, hook (the name it was called by), event, runtime (- if none), reason,
+#       and the comms of the hook's first three ancestors (parent first, "<"-joined).
+#       Keeps the last AGENT_DEADLETTER_MAX lines (500). Never fails.
+#
+#   unread_edit [--protected] <jq args...>
+#       Rewrites ~/.cache/agent-sessions/unread.json (--protected: unread-protected.json,
+#       prefix u's marks that auto-read skips) through a jq filter, holding
+#       unread.lock (flock; the Python writers take the same lock) and replacing the
+#       file (temp + mv), so simultaneous writers never lose each other's changes
+#       (N5) and readers never see half a file. A corrupt file counts as [].
+#       The marks are pane ids (%N): a mark stays with its pane when the window moves.
+#       A file from before 2026-11-14 holds positions (session:window.pane): each is
+#       turned into the pane there now before the filter runs, one naming no pane
+#       dropped (kept as they are while tmux doesn't answer); agent_sessions_common's
+#       update_unread does the same.
+#       Returns 1, file untouched, if the lock isn't free within 5 s or jq fails.
+#       e.g. unread_edit --arg p "$TMUX_PANE" 'if index($p) then . else . + [$p] end'
+#
+#   unread_marks [--protected]
+#       Prints the marks of unread.json (--protected: unread-protected.json), a JSON
+#       array of pane ids. Without a readable file: prints [] and returns 1 (a caller
+#       may take that as "unknown"). A file from before is converted on the way
+#       (unread_edit). The Python twin is unread_panes.
+#
+#   event_log <key> <value> ...
+#       Appends one JSON line to the transition log (F12), $AGENT_EVENTS_LOG or
+#       ~/.cache/agent-sessions/events.jsonl: {"t": <epoch s.µs>, "host": <short
+#       hostname>, <key>: <value>, ...}; the value null is JSON null. Callers log
+#       changes only. One write per line, so concurrent writers never interleave; no
+#       fork unless the log's dir is missing. Never fails: a failed append is a dead
+#       letter. Twin of agent_sessions_common.append_event.
+#
+#   event_log_rotate
+#       Moves the log to <log>.1 once it passes AGENT_EVENTS_MAX_BYTES (2000000),
+#       holding events.lock (never waiting for it); one old generation is kept.
+#       Forks, so hooks call it off their hot path.
+#
+#   agent_servers [--listing]
+#       The remote-server registry (F20), one "alias fqdn source [key=value...]" line
+#       each (servers.toml's attributes: theme, ssh_tunnel, forward, reverse, laptop,
+#       ssh_agent; lists comma-joined), from the
+#       one parser, agent_sessions_common.servers() (a Python start, ~60 ms):
+#       $TMUX_REMOTE_SERVERS ("alias:fqdn ...") if set, whole (source env); else
+#       ~/.config/agent-sessions/servers.toml's entries (source file; a laptop entry only
+#       on the laptop); without it, none. --listing: the table `tmux-remote servers` prints.
+#
+#   pane_where <pane>
+#       The pane's place as a reader names it: window.pane, its session first (oncall:3.1) when
+#       the tmux server has more than one session (window 3 alone is ambiguous then); nothing
+#       when tmux doesn't answer. TMUX_SOCKET, as the hooks pass it. The pings' w:<place>;
+#       swarm-sessions names windows the same way (agent_sessions_common.status_rows' where).
+#
+#   host_alias
+#       This host's name in servers.toml (dev_a); empty when it has none.
+#   pane_workspace <pane>
+#       The pane's tmux session (its workspace); empty when unknown. TMUX_SOCKET too.
+#   jump_link <pane> [session id]
+#       The line a Slack ping ends with, for a click in Slack to bring that session forward
+#       (agent-notify's Slack pings, agent-urgent): "\n" + the first line of
+#       ~/.config/agent-sessions/jump-link, {alias} {pane} {session} {workspace} filled in,
+#       URL-encoded. Nothing without the template, the pane or this host's alias.
+#
+#   swarm_dir <id>
+#       Swarm <id>'s folder here: $SWARM_ROOT/<id> (default ~/.cache/agent-sessions/swarm),
+#       else $LEGACY_SWARM_ROOT/<id> (default /tmp/swarm) when that one exists and the root's
+#       has no panes.txt: swarms started before 2026-11-18 keep it until they end, even once a
+#       follow-up prompt for one is written in the root. Out of /tmp since the devservers'
+#       tmpwatch deleted a live swarm's files there after 4 days.
+#   swarm_root, swarm_legacy_root
+#       Those two roots here.
+#   swarm_dir_sh <id>
+#       The shell code that sets d to that folder where it runs: a command sent to another
+#       host starts with it, so the folder is that host's (its home, its roots).
+#
+#   agent_composer_text <server> <pane>
+#       What sits in an agent pane's composer (claude, muse: the lines between the last two
+#       rule lines they draw, minus the "❯" prompt; codex, which draws none: its "›" line
+#       drawn bold alone and those under it up to a blank one, unless dim: its placeholder),
+#       read with tmux-remote capture-pane -e on <server> (local for this host); empty when
+#       the composer is, when there is no such layout (an open dialog), or when the pane
+#       can't be read.
+#
+#   agent_pane_lock <pane> [<seconds>]
+#       Takes the lock every sender holds while it types into a pane of this host (agent-inject
+#       from its checks to its verified submit), waiting up to <seconds> (60) for it: two
+#       senders' prompts never land in one composer. Held until the process exits (or
+#       agent_pane_unlock). One lock per pane of each tmux server (a private -L one too).
+#       Returns 1 when it isn't free in time; 0 without flock(1) (nothing to lock with).
+#
+#   notify_policy <category> <quiet> <still> <focused> <since_last> [muted] [snoozed] [others]
+#       agent-notify's one decision (F11), a pure function. category: finished (a turn
+#       ended), needs_input (a dialog waits), reminder (still unread a while later);
+#       quiet 1: a swarm-spawn --quiet worker; still 1: still true now (unread / needs
+#       input); focused 1: someone is looking at its window; since_last: seconds since
+#       this pane's last ping of this category (-1: never); muted 1: the pane's own mute
+#       (agent-notify quiet), finished and reminder only; snoozed 1: the pane parked
+#       (agent-notify snooze), every category; others 1: an orchestrator's turn someone else
+#       started (agent-notify orchestrator, T1), finished and reminder only. Prints "send", or
+#       "skip <why>": quiet, snoozed, muted, not his turn, resolved, focused, duplicate (inside
+#       the category's gap: AGENT_NOTIFY_GAP_FINISHED 5 s, _NEEDS_INPUT 120 s, _REMINDER 600 s).
+#
+#   snooze_active <epoch>
+#       Is a pane's snooze (its @snooze_until, the epoch it ends: agent-notify snooze) still
+#       on: returns 0 for a number past now, 1 otherwise (none, or run out).
+#
+#   turn_origin <prompt's first line>
+#       Who started a turn, from the first line of its prompt (T1, the 2026-12-11 workflow
+#       study): notification (claude's "<task-notification>"), post (swarm-tell's "📨 from
+#       …"), lead (claude's own "<agent-message from=…>"; a bracketed header naming its
+#       sender: swarm-send's "[from x | ws:w]", and the headers of their own it leaves as they
+#       are: "[Swarm FYI from …]", "[x → orchestrator]", "[watcher | ws:w | time]", swarm-wait's
+#       "[swarm] …"), else him: his nvim header ("[nvim … | 3 buffers]"), a shell line he
+#       pasted ("[root@host ~]#"), and a header that names no sender (failing open: his ping
+#       is never lost). Sets TURN_ORIGIN: no fork, for agent-state's prompt hook (the hot path).
+#
+#   turn_stamp <session id> <turn key> <prompt's first line>
+#       agent-state's prompt hook: writes "<origin> <key>" (turn_origin's) to the session's
+#       turn stamp, /tmp/agent-state-$USER/<session id>/turn. The key is the turn's id in the
+#       payload (claude's prompt_id, codex's turn_id; empty for muse). A prompt that rides a
+#       running turn (claude fires the hook again, with that turn's prompt_id) makes the turn
+#       his when it's his, and never takes a turn from him. No fork; a failed write leaves a
+#       dead letter.
+#
+#   turn_of <session id> <turn key>
+#       agent-notify: who started the turn that ended (turn_stamp's origin), into TURN_ORIGIN;
+#       unknown with no stamp, or one whose key isn't <turn key> (another turn's: one that came
+#       with no prompt hook). An empty key on either side matches (muse's; codex's reminder).
+#
+#   resolve_pane_from_ancestry
+#       The tmux pane this process runs in, from its process ancestry, for hooks that
+#       get no $TMUX_PANE (muse scrubs its hooks' env). Prints "<pane> [<socket>]";
+#       returns 0 found, 1 not in tmux (or a nested agent), 2 in tmux but unresolved.
+#       server_socket <tmux server pid> is its helper. Details at the function.
+#
+#   session_title <pane title> <host> <short host> [<runtime>]
+#       The session's name for a ping's header: the pane title without claude's spinner
+#       prefix; empty while it is tmux's default title, the host name (an agent not named
+#       yet, e.g. a fresh muse: its pings were titled with the FQDN, finding 12). codex
+#       titles its pane "[spinner ][[ ! ] Action Required | ]<thread title> | <project>":
+#       its name is the thread title, empty before it has one (the project alone).
+#
+#   codex_side_session <transcript path> <cache dir>
+#       Is this codex hook call from a side session, not the pane's own codex? Codex runs
+#       its thread-title generator as a second session in the same process (transcript_path
+#       null; its Stop comes before the turn's end), and a codex run in another agent's pane
+#       (codex exec, codex debug) fires hooks naming that pane. Returns 0 for a side session:
+#       an empty transcript path, or $TMUX_PANE's agent isn't codex (agent_pane_engine, found
+#       at the session's first call and kept in <cache dir>/engine: no fork after it).
+#
+#   codex_side_call <hook payload>
+#       codex_side_session for a codex hook call's JSON payload: its transcript_path, and its
+#       session_id's cache dir, agent-state's (/tmp/agent-state-$USER/<session_id>). For the
+#       hooks that read nothing else from it (swarm-hook-stop, swarm-hook-session-end). A
+#       payload without a session_id counts as a side session.
+#
+#   AGENT_ENGINES             the agent engines by process name, "<comm>=<engine>" each;
+#   AGENT_ENGINE_COMMS        their process names, space-separated
+#   agent_engine <comm>       sets AGENT_ENGINE to the engine of a name or a path (no fork);
+#       returns 1, AGENT_ENGINE empty, for another program
+#   agent_engine_of <comm>    the same, printed
+#       A session is a tmux pane whose pane process parents one of these comms. Twin of
+#       ENGINE_OF in agent_sessions_common.py; agent-lib-test checks that they agree. Plain
+#       strings, no associative array: on the Mac a fresh agent's shell may find /bin/bash
+#       (3.2) first, which refuses declare -A as this file is sourced.
+#   agent_pane_engine <pane>  the engine of the agent the pane's process parents:
+#       claude|codex|muse, or unknown (a shell); nothing if there's no such pane
+#   resume_cmd_for <runtime> <session_id>  the command that resumes that session (claude
+#       --resume, muse resume, codex resume); returns 1 for a runtime it doesn't know. agent-thaw
+#       types it, agent-freeze's manifest prints it.
+#
+# The kill switch AGENT_SESSIONS_HOOKS=0 is checked inline by each hook, so it works
+# without this file. Muse hands its hooks a scrubbed environment, so it can't reach
+# muse's hooks.
+
+# codex: its launcher and the real binary, both named codex; musecode, tbh: muse's aliases,
+# symlinks to its binary
+AGENT_ENGINES="claude=claude codex=codex muse=muse muse.real=muse musecode=muse tbh=muse"
+AGENT_ENGINE_COMMS=""
+for _agent_pair in $AGENT_ENGINES; do AGENT_ENGINE_COMMS+="${AGENT_ENGINE_COMMS:+ }${_agent_pair%%=*}"; done
+unset _agent_pair
+
+# Add a new agent by appending one case here (its hooks run agent-state with --runtime <name>).
+resume_cmd_for() {
+    case "$1" in
+        claude)   echo "claude --resume $2" ;;
+        muse)     echo "muse resume $2" ;;
+        codex)    echo "codex resume $2" ;;
+        *) return 1 ;;
+    esac
+}
+
+# claude's title mark, ✳ or a braille spinner (U+2800-U+28FF) while it works, as UTF-8 bytes
+# for a sed under LC_ALL=C: glibc's C.UTF-8 refuses a [⠀-⣿] range ("Invalid collation
+# character", the title lost), and C alone read it as bytes, taking a leading É too (2026-11-20)
+CLAUDE_TITLE_MARK=$'^((\xe2[\xa0-\xa3][\x80-\xbf])|(\xe2\x9c\xb3))* *'
+
+session_title() {
+    local t
+    t=$(printf '%s\n' "$1" | LC_ALL=C sed -E "s/$CLAUDE_TITLE_MARK//")
+    # claude marks its title (✳, or a spinner while it works): one it didn't mark is another
+    # program's (Vim's "Thanks for flying Vim", left by an editor claude opened: 2026-11-12)
+    if [ "${4:-claude}" = claude ] && [ "$t" = "$1" ]; then t=""; fi
+    if [ "$t" = "$2" ] || [ "$t" = "$3" ]; then t=""; fi
+    if [ "${4:-}" = codex ]; then
+        t=$(printf '%s\n' "$t" | sed 's/^\[ [.!] \] Action Required | //')
+        case "$t" in *" | "*) t="${t% | *}" ;; *) t="" ;; esac
+    fi
+    printf '%s' "$t"
+}
+
+agent_engine() {
+    local c="${1##*/}" rest=" $AGENT_ENGINES "
+    AGENT_ENGINE=""
+    case "$rest" in *" $c="*) ;; *) return 1 ;; esac   # quoted: a name's [ or * is no pattern
+    rest="${rest#*" $c="}"
+    AGENT_ENGINE="${rest%% *}"
+}
+agent_engine_of() { [ -n "${1##*/}" ] || return 1; agent_engine "$1"; echo "$AGENT_ENGINE"; }
+
+agent_pane_engine() {
+    local pane_pid ppid comm
+    pane_pid=$(tmux display-message -t "$1" -p '#{pane_pid}' 2>/dev/null) || return 0
+    [ -n "$pane_pid" ] || return 0
+    while read -r ppid comm; do
+        [ "$ppid" = "$pane_pid" ] && [ -n "$comm" ] || continue
+        if agent_engine "$comm"; then echo "$AGENT_ENGINE"; return 0; fi
+    done < <(ps -eo ppid=,comm= 2>/dev/null)
+    echo unknown
+}
+
+codex_side_session() {
+    [ -n "$1" ] || return 0
+    local engine="" f="$2/engine"
+    [ -f "$f" ] && read -r engine < "$f"
+    if [ -z "$engine" ]; then
+        engine=$(agent_pane_engine "$TMUX_PANE")
+        { mkdir -p "$2" && printf '%s\n' "$engine" > "$f"; } 2>/dev/null
+    fi
+    [ "$engine" != codex ]
+}
+
+codex_side_call() {
+    local session_id transcript_path
+    { read -r session_id; read -r transcript_path; } < <(jq -r '.session_id // "", .transcript_path // ""' <<< "$1" 2>/dev/null)
+    [ -n "$session_id" ] || return 0
+    codex_side_session "$transcript_path" "/tmp/agent-state-$USER/$session_id"
+}
+
+deadletter() {
+    local log="$HOME/.cache/agent-sessions/hooks-deadletter.log"
+    local max="${AGENT_DEADLETTER_MAX:-500}"
+    local chain="" pid=$PPID comm stat i n
+    {
+        # /proc reads, no forks: this can run on every PreToolUse of a broken session.
+        for i in 1 2 3; do
+            read -r comm < "/proc/$pid/comm" || break
+            chain+="${chain:+<}$comm"
+            read -r stat < "/proc/$pid/stat" || break
+            stat="${stat##*) }"            # drop "pid (comm) ": comm may hold spaces
+            read -r _ pid _ <<< "$stat"    # then: state ppid …
+            [ "${pid:-0}" -gt 1 ] || break
+        done
+        mkdir -p "${log%/*}"
+        printf '%(%Y-%m-%dT%H:%M:%S%z)T\t%s\t%s\t%s\t%s\t%s\n' -1 \
+            "${0##*/}" "${1:--}" "${2:--}" "${3:--}" "$chain" >> "$log"
+        n=$(wc -l < "$log")
+        if [ "$n" -gt "$max" ]; then
+            tail -n "$max" "$log" > "$log.$$" && mv "$log.$$" "$log"
+        fi
+    } 2>/dev/null || true
+}
+
+# A converted marks file, as _unread_read prints it: pane ids only
+_UNREAD_PANE_IDS='^\[("%[0-9]+"(,"%[0-9]+")*)?\]$'
+
+# _unread_read <file> — the marks a file holds (its strings, compact JSON); [] and 1 if
+# it can't be read, [] if it holds no list
+_unread_read() {
+    local marks rc=0
+    marks=$(jq -c 'if type == "array" then map(select(type == "string")) else [] end' "$1" 2>/dev/null) || rc=1
+    printf '%s\n' "${marks:-[]}"
+    return $rc
+}
+
+# _unread_converted <marks> — the marks with each position (a file from before) turned into
+# the pane at that position now; one naming no pane dropped. Unchanged while tmux doesn't
+# answer (nothing to map them to: they wait for the next write). No fork for pane ids only.
+_unread_converted() {
+    local panes
+    if [[ $1 =~ $_UNREAD_PANE_IDS ]] ||
+        ! panes=$(timeout 1 tmux ${TMUX_SOCKET:+-S "$TMUX_SOCKET"} list-panes -a \
+            -F "#{session_name}:#{window_index}.#{pane_index}"$'\t'"#{pane_id}" 2>/dev/null); then
+        printf '%s\n' "$1"
+        return
+    fi
+    jq -c --arg panes "$panes" '
+        ($panes | split("\n") | map(split("\t") | select(length == 2) | {(.[0]): .[1]}) | add // {}) as $at
+        | map(if test("^%[0-9]+$") then . else $at[.] end | select(. != null)) | unique' <<< "$1"
+}
+
+unread_edit() {
+    local dir="$HOME/.cache/agent-sessions" rc=0 name=unread.json
+    if [ "${1:-}" = --protected ]; then name=unread-protected.json; shift; fi
+    local file="$dir/$name" tmp="$dir/$name.tmp.$$"
+    mkdir -p "$dir" || return 1
+    (
+        flock -w 5 9 || exit 1
+        current=$(_unread_converted "$(_unread_read "$file")")
+        jq "$@" <<< "$current" > "$tmp" && mv "$tmp" "$file"
+    ) 9>>"$dir/unread.lock" || rc=1
+    rm -f "$tmp"
+    return $rc
+}
+
+unread_marks() {
+    local file="$HOME/.cache/agent-sessions/unread.json" marks
+    if [ "${1:-}" = --protected ]; then file="$HOME/.cache/agent-sessions/unread-protected.json"; fi
+    if ! marks=$(_unread_read "$file"); then
+        printf '%s\n' "$marks"
+        return 1
+    fi
+    if [[ ! $marks =~ $_UNREAD_PANE_IDS ]] && unread_edit "$@" .; then
+        marks=$(_unread_read "$file")
+    fi
+    printf '%s\n' "$marks"
+}
+
+event_log() {
+    local log="${AGENT_EVENTS_LOG:-$HOME/.cache/agent-sessions/events.jsonl}" line k v
+    printf -v line '{"t":%s,"host":"%s"' "${EPOCHREALTIME/,/.}" "${HOSTNAME%%.*}"
+    while [ $# -ge 2 ]; do
+        k="$1" v="$2"; shift 2
+        if [ "$v" = null ]; then line+=",\"$k\":null"; continue; fi
+        v="${v//\\/\\\\}"; v="${v//\"/\\\"}"
+        v="${v//$'\n'/\\n}"; v="${v//$'\t'/\\t}"; v="${v//$'\r'/\\r}"
+        v="${v//[$'\x01'-$'\x1f']/}"
+        line+=",\"$k\":\"$v\""
+    done
+    { [ -d "${log%/*}" ] || mkdir -p "${log%/*}"; printf '%s}\n' "$line" >> "$log"; } 2>/dev/null ||
+        deadletter "${EVENT:-}" "${RUNTIME:-}" "transition log not written: $log"
+    return 0
+}
+
+event_log_rotate() {
+    local log="${AGENT_EVENTS_LOG:-$HOME/.cache/agent-sessions/events.jsonl}"
+    local max="${AGENT_EVENTS_MAX_BYTES:-2000000}"
+    # The size is read under the lock: a rotation that just ran leaves a small log.
+    (
+        flock -n 9 || exit 0
+        size=$(stat -c %s "$log" 2>/dev/null) && [ "$size" -gt "$max" ] && mv -f "$log" "$log.1"
+    ) 2>/dev/null 9>>"${log%/*}/events.lock"
+    return 0
+}
+
+# agent_servers [args]: in agent-servers-lib (bash 3.2 safe, so agent-mac-jump sources it too)
+. "${BASH_SOURCE[0]%/*}/agent-servers-lib"
+
+pane_where() {
+    local where sessions
+    where=$(timeout 1 tmux ${TMUX_SOCKET:+-S "$TMUX_SOCKET"} display-message -t "$1" \
+        -p '#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null) || return 0
+    sessions=$(timeout 1 tmux ${TMUX_SOCKET:+-S "$TMUX_SOCKET"} list-sessions 2>/dev/null | wc -l)
+    [ "$sessions" -gt 1 ] || where="${where#*:}"   # a session's name has no ":"
+    printf '%s\n' "$where"
+}
+
+host_alias() { python3 "${BASH_SOURCE[0]%/*}/agent_sessions_common.py" servers --alias 2>/dev/null; }
+
+pane_workspace() {
+    timeout 1 tmux ${TMUX_SOCKET:+-S "$TMUX_SOCKET"} display-message -t "$1" -p '#{session_name}' 2>/dev/null || true
+}
+
+# jump_link: the Mac's half is its link listener (a Mac-only tool); its link syntax is a file edit, so the
+# template's first line is taken whole. {workspace} lets the listener focus the tab at once, as a
+# native ping's click does.
+jump_link() {
+    local pane="$1" session="${2:-}" template="$HOME/.config/agent-sessions/jump-link" alias line
+    [ -s "$template" ] && [ -n "$pane" ] || return 0
+    alias=$(host_alias)
+    [ -n "$alias" ] || return 0
+    line=$(head -1 "$template")
+    line=${line//\{alias\}/$(jq -rn --arg v "$alias" '$v | @uri')}
+    line=${line//\{pane\}/$(jq -rn --arg v "$pane" '$v | @uri')}
+    line=${line//\{session\}/$(jq -rn --arg v "$session" '$v | @uri')}
+    line=${line//\{workspace\}/$(jq -rn --arg v "$(pane_workspace "$pane")" '$v | @uri')}
+    printf '\n%s' "$line"
+}
+
+# The swarm roots as shell code, expanded where it runs (swarm_dir_sh, swarm-close's tombstones)
+SWARM_ROOT_SH='${SWARM_ROOT:-$HOME/.cache/agent-sessions/swarm}'
+LEGACY_SWARM_ROOT_SH='${LEGACY_SWARM_ROOT:-/tmp/swarm}'
+
+swarm_dir_sh() {
+    local id
+    id=$(printf '%q' "$1")
+    printf 'd="%s/%s"; [ -f "$d/panes.txt" ] || [ ! -d "%s/%s" ] || d="%s/%s"' \
+        "$SWARM_ROOT_SH" "$id" "$LEGACY_SWARM_ROOT_SH" "$id" "$LEGACY_SWARM_ROOT_SH" "$id"
+}
+
+swarm_dir() {
+    local d
+    eval "$(swarm_dir_sh "$1")"
+    printf '%s\n' "$d"
+}
+
+swarm_root() { eval "printf '%s\n' \"$SWARM_ROOT_SH\""; }
+swarm_legacy_root() { eval "printf '%s\n' \"$LEGACY_SWARM_ROOT_SH\""; }
+
+# swarm_server_here <server> — whether a swarm server ("local" or a servers.toml alias) is this
+# host: "local", or a name tmux-remote resolves here (this host's alias). A swarm tool that took
+# this host's alias for another host's went through tmux-remote to reach itself (swarm-wait-boot
+# ran itself again that way, 291,104 deep, 12-14) or skipped its local work (swarm-resume refused,
+# swarm-close kept the pings).
+swarm_server_here() {
+    [ "$1" = local ] || { [ -n "$1" ] && [ "$(tmux-remote resolve-pane "$1:%0" 2>/dev/null | cut -f1)" = local ]; }
+}
+
+# swarm_panes <panes.txt> — its lines (name:server:pane), a server that is this host written
+# local (swarm_server_here): how the swarm tools read panes.txt, so a worker named by this host's
+# alias (swarm-spawn --server <this host> wrote it; an ask from the laptop leaves it) is a local
+# one. Nothing when the file is missing.
+swarm_panes() {
+    local pname server pane
+    [ -f "$1" ] || return 0
+    while IFS=: read -r -u 3 pname server pane || [ -n "$pname" ]; do
+        swarm_server_here "$server" && server=local
+        printf '%s:%s:%s\n' "$pname" "$server" "$pane"
+    done 3< "$1"
+}
+
+# swarm_tmux <server> <tmux args...> — tmux on that host: this one's directly (no tmux-remote on
+# PATH needed), another through tmux-remote
+swarm_tmux() {
+    local server="$1"
+    shift
+    if [ "$server" = local ]; then tmux "$@"; else tmux-remote --server "$server" "$@"; fi
+}
+
+# swarm_worker_alive <server> <pane> <swarm id> <name> — whether worker <name> of that swarm still
+# runs in that pane, on that host ("local" or a servers.toml alias): the pane exists and carries
+# swarm-spawn's tag @swarm_worker <id>/<name>. After a tmux restart panes.txt's numbers name other
+# panes, untagged: never taken for the worker, so nothing is typed into them or killed. The one
+# liveness check of the tools that reach a worker through its swarm's panes.txt.
+swarm_worker_alive() {
+    [ "$(swarm_tmux "$1" display-message -p -t "$2" "$SWARM_WORKER_FORMAT" 2>/dev/null)" = "$2 $(swarm_worker_tag "$3" "$4")" ]
+}
+
+# swarm_pane_exists <server> <pane> — whether that pane exists, whatever it runs: for what only
+# reads a pane's state and also serves sessions swarm-spawn didn't start, so untagged (an existing
+# one asked through the laptop's inbox or a throwaway panes.txt line): swarm-wait-boot.
+swarm_pane_exists() {
+    swarm_tmux "$1" list-panes -a -F '#{pane_id}' 2>/dev/null | grep -qxF "$2"
+}
+
+# pane_session_id <pane> — the session of the agent in that pane of this host's tmux: its newest
+# state file's session_id (empty if none). swarm-resume's fallback for a live worker; swarm-close
+# records it before closing one, so it can be resumed later.
+pane_session_id() {
+    local tmux_pid
+    tmux_pid=$(tmux display-message -p '#{pid}' 2>/dev/null) || return 0
+    jq -rs --arg p "$1" '[.[] | select(.pane_id == $p)] | sort_by(.status_since) | last | .session_id // empty' \
+        "$HOME"/.agent-sessions/state/"$tmux_pid"/*.json 2>/dev/null || true
+}
+
+# swarm_new_round_sh <name> — shell code, run in the swarm's folder, that starts a new round for
+# worker <name>: its last answer moved aside (response-<name>-r<N>.md: a swarm master,
+# 2026-11-20, round 1's was lost), its round markers and error file gone. swarm-send runs it
+# (here and on a remote worker's host), swarm-spawn too: a name used before mustn't hand its old
+# end to the new worker (a swarm orchestrator, 2026-11-19: swarm-wait returned a dead worker's
+# error at once).
+swarm_new_round_sh() {
+    local n
+    n=$(printf '%q' "$1")
+    printf '%s' "[ ! -f response-$n.md ] || { i=1; while [ -e response-$n-r\$i.md ]; do i=\$((i + 1)); done; mv -f response-$n.md response-$n-r\$i.md; }; rm -f .signaled-$n .turnend-$n error-$n.md .handed-$n .received-$n"
+}
+
+# tree_pids <root_pid> — the root and all its descendants on THIS host (swarm-close captures a
+# worker's tree before closing it: an agent that ignores the SIGHUP outlives its pane).
+tree_pids() {
+    local all="$1" frontier="$1" next pid
+    while [ -n "$frontier" ]; do
+        next=""
+        for pid in $frontier; do
+            next+=" $(ps -eo pid=,ppid= | awk -v p="$pid" '$2==p {print $1}')"
+        done
+        frontier=$(echo $next)
+        all+=" $frontier"
+    done
+    echo $all
+}
+
+# swarm_launcher_tail — the end of a worker's launcher, after its agent line: on any exit with no
+# response yet, the exit code and the pane's last lines go to error-<name>.md (atomically: a remote
+# swarm-wait polls with test -f), and swarm-wait wakes (swarm-spawn writes it; swarm-resume keeps it)
+swarm_launcher_tail() {
+    cat << 'LAUNCH_TAIL'
+rc=$?
+d="$SWARM_DIR"
+if [ ! -f "$d/response-$SWARM_NAME.md" ]; then
+    {
+        echo "Worker $SWARM_NAME exited with code $rc before responding. Last lines of its pane:"
+        echo
+        tmux capture-pane -p -t "$TMUX_PANE" -S -200 2>/dev/null | grep -v '^[[:space:]]*$' | tail -20 | sed 's/^/    /'
+    } > "$d/.error-$SWARM_NAME.tmp" && mv "$d/.error-$SWARM_NAME.tmp" "$d/error-$SWARM_NAME.md"
+    tmux wait-for -S "swarm-$SWARM_ID-$SWARM_NAME-done" 2>/dev/null
+fi
+exit $rc
+LAUNCH_TAIL
+}
+
+# What a worker's pane shows tmux (its number, then swarm-spawn's tag), and the tag itself,
+# swarm_worker_tag <swarm id> <name>: <id>/<name>
+SWARM_WORKER_FORMAT='#{pane_id} #{@swarm_worker}'
+swarm_worker_tag() { printf '%s/%s\n' "$1" "$2"; }
+
+# agent_swarm_of <agent pid> — the swarm id and worker name (tab-separated) in that agent's
+# environment (a spawned worker's launcher exports SWARM_ID and SWARM_NAME); nothing for an agent
+# outside any swarm. Linux (/proc).
+agent_swarm_of() {
+    local env sid
+    env=$(tr '\0' '\n' < "/proc/$1/environ" 2>/dev/null) || return 0
+    sid=$(sed -n 's/^SWARM_ID=//p' <<< "$env" | head -1)
+    [ -n "$sid" ] || return 0
+    printf '%s\t%s\n' "$sid" "$(sed -n 's/^SWARM_NAME=//p' <<< "$env" | head -1)"
+}
+
+# Claude draws its prompt as "❯" + a no-break space (U+00A0), which [[:space:]] doesn't
+# match, so it's turned into a space first. Codex tells its composer only by attributes, hence
+# -e (stripped for everything else): its "›" is bold alone (\033[1m), the user's prompts above
+# it bold and dim on a grey background, a dialog's "› 1." selector reversed; and its empty
+# composer shows a hint ("Ask Codex to do anything", or another), dim, where text would be.
+# Since codex 0.174 (a new session's screen) its composer sits between rule lines, as claude's
+# does, with that hint dim on the prompt line: a dim prompt line is a placeholder, not text.
+# A libevent warning painted at the cursor ("[warn] kq_dispatch: skipping fd=N errno=N: …", the
+# claude launcher on the Mac, 2026-12-11) isn't text either.
+agent_composer_text() {
+    tmux-remote --server "$1" capture-pane -e -p -t "$2" 2>/dev/null | awk '
+        function text(l) {
+            gsub("\302\240", " ", l); sub(/^(❯|›)/, "", l)
+            gsub(/\[warn\] kq_dispatch: skipping fd=[0-9]+ errno=[0-9]+(: [A-Za-z ]*)?/, "", l)
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", l)
+            return l
+        }
+        function placeholder(r) {
+            sub(/^(\033\[[0-9;]*m)*(❯|›)(\033\[[0-9;]*m)*(\302\240| )?/, "", r)
+            return r ~ /^\033\[2m/
+        }
+        /^\033\[1m›/ { codex = NR }
+        { raw[NR] = $0; gsub(/\033\[[0-9;:?]*[a-zA-Z]|\033\][^\007\033]*(\007|\033\\)/, ""); line[NR] = $0 }
+        /^──────────/ { prev = last; last = NR }
+        END {
+            if (prev) {
+                for (i = prev + 1; i < last; i++) {
+                    if (i == prev + 1 && placeholder(raw[i])) continue
+                    if ((l = text(line[i])) != "") print l
+                }
+                exit
+            }
+            if (!codex) exit
+            hint = raw[codex]; sub(/^\033\[1m›(\033\[[0-9;]*m)* ?/, "", hint)
+            if (hint ~ /^\033\[2m/) exit
+            for (i = codex; i <= NR && line[i] ~ /[^[:space:]]/; i++) if ((l = text(line[i])) != "") print l
+        }'
+}
+
+# The lock file is named after the tmux server's socket and the pane: pane numbers repeat
+# across servers (a test's private one has a %3 too).
+agent_pane_lock() {
+    local sock dir
+    command -v flock >/dev/null 2>&1 || return 0
+    sock=$(tmux display-message -p -t "$1" '#{socket_path}' 2>/dev/null) || sock=default
+    dir="${TMPDIR:-/tmp}/agent-pane-locks-$(id -u)"
+    mkdir -p "$dir" || return 1
+    exec {AGENT_PANE_LOCK_FD}>"$dir/$(printf '%s' "$sock" | cksum | cut -d' ' -f1)-${1#%}.lock" || return 1
+    flock -w "${2:-60}" "$AGENT_PANE_LOCK_FD"
+}
+agent_pane_unlock() {
+    [ -z "${AGENT_PANE_LOCK_FD:-}" ] || exec {AGENT_PANE_LOCK_FD}>&-
+    AGENT_PANE_LOCK_FD=""
+}
+
+snooze_active() {
+    [[ "${1:-}" =~ ^[0-9]+$ ]] && [ "$1" -gt "${EPOCHSECONDS:-$(date +%s)}" ]   # bash4-ok: date when empty
+}
+
+notify_policy() {
+    local category="$1" quiet="$2" still="$3" focused="$4" since="$5" muted="${6:-0}" snoozed="${7:-0}" others="${8:-}" gap
+    case "$category" in
+        finished) gap="${AGENT_NOTIFY_GAP_FINISHED:-5}" ;;
+        needs_input) gap="${AGENT_NOTIFY_GAP_NEEDS_INPUT:-120}" ;;
+        reminder) gap="${AGENT_NOTIFY_GAP_REMINDER:-600}" ;;
+        *) echo "skip unknown category $category"; return 0 ;;
+    esac
+    if [ "$quiet" = 1 ]; then echo "skip quiet"
+    # a parked pane (agent-notify snooze): nothing, a question neither
+    elif [ "$snoozed" = 1 ]; then echo "skip snoozed"
+    # a pane's own mute (agent-notify quiet): its routine pings, not a question waiting on you
+    elif [ "$muted" = 1 ] && [ "$category" != needs_input ]; then echo "skip muted"
+    # a turn he didn't start whose end isn't his answer (a question still is): others is why
+    # (agent-notify's his-asks rule, T1's orchestrator mark); 1: T1's word
+    elif [ -n "$others" ] && [ "$others" != 0 ] && [ "$category" != needs_input ]; then
+        if [ "$others" = 1 ]; then echo "skip not his turn"; else echo "skip $others"; fi
+    elif [ "$still" != 1 ]; then echo "skip resolved"
+    elif [ "$focused" = 1 ]; then echo "skip focused"
+    elif [ "$since" -ge 0 ] && [ "$since" -lt "$gap" ]; then echo "skip duplicate"
+    else echo send
+    fi
+}
+
+turn_origin() {
+    local line="${1#"${1%%[![:space:]]*}"}"
+    local header="${line%%]*}"   # a bracketed header: up to its "]"
+    case "$line" in
+        '<task-notification>'*) TURN_ORIGIN=notification ;;
+        '📨 from '*) TURN_ORIGIN=post ;;
+        '<agent-message '*) TURN_ORIGIN=lead ;;
+        '[nvim '*|'[nvim]'*) TURN_ORIGIN=him ;;
+        '['*)
+            case "$header" in
+                '[from '*|'[From '*|'[Swarm '*|'[swarm'|*'→'*|*' | '*|*' from '*|*' From '*) TURN_ORIGIN=lead ;;
+                *) TURN_ORIGIN=him ;;
+            esac
+            ;;
+        *) TURN_ORIGIN=him ;;
+    esac
+}
+
+turn_stamp() {
+    local f="/tmp/agent-state-$USER/$1/turn" was="" key=""
+    turn_origin "$3"
+    # a prompt riding his running turn (the same key) leaves it his
+    if [ "$TURN_ORIGIN" != him ] && [ -n "$2" ] && [ -f "$f" ]; then
+        read -r was key < "$f"
+        if [ "$key" = "$2" ] && [ "$was" = him ]; then TURN_ORIGIN=him; fi
+    fi
+    { [ -d "${f%/*}" ] || mkdir -p "${f%/*}"; printf '%s %s\n' "$TURN_ORIGIN" "$2" > "$f"; } 2>/dev/null ||
+        deadletter "${EVENT:-}" "${RUNTIME:-}" "turn stamp not written: $f"
+    # his prompt opens his ask (agent-notify's his-asks rule): the end of the work he asked for pings
+    if [ "$TURN_ORIGIN" = him ]; then : > "$(ask_file "$1")" 2>/dev/null || true; fi
+}
+
+# ask_file <session> — his open ask in that session: there from his prompt (turn_stamp) until the
+# ping that ends the work he asked for (agent-notify), beside the turn's stamp
+ask_file() { printf '/tmp/agent-state-%s/%s/ask\n' "$USER" "$1"; }
+
+turn_of() {
+    local f="/tmp/agent-state-$USER/$1/turn" origin="" key=""
+    TURN_ORIGIN=unknown
+    [ -f "$f" ] || return 0
+    read -r origin key < "$f"
+    if [ -n "$2" ] && [ -n "$key" ] && [ "$key" != "$2" ]; then return 0; fi
+    TURN_ORIGIN=${origin:-unknown}
+}
+
+# server_socket <tmux server pid> — the path of the unix socket it listens on: its
+# socket fds' inodes, looked up in /proc/net/unix. Works for -L, -S and TMUX_TMPDIR.
+server_socket() {
+    local inodes
+    inodes=$(find "/proc/$1/fd" -lname 'socket:*' -printf '%l\n' 2>/dev/null | tr -dc '0-9\n')
+    [ -n "$inodes" ] || return 1
+    awk 'NR == FNR { want[$1]; next } ($7 in want) && $8 ~ /^\// { print $8; exit }' \
+        <(echo "$inodes") /proc/net/unix 2>/dev/null
+}
+
+# Walk up from this hook process until an ancestor pid is a tmux pane's pid.
+# Muse scrubs the hook environment down to a fixed allowlist (HOME/PATH/PWD/
+# USER/TERM/SHELL/LANG) — TMUX and TMUX_PANE are not in it and
+# managed_hooks_env_vars does not extend it for user hooks. The process chain
+# survives though (hook -> muse.real -> muse -> pane pid), and pane_pid is the
+# same key agent-sessions-tui/agent-status-bar already use for membership.
+# Without $TMUX, bare tmux reaches the default server only. When the walk meets
+# another server (a private `tmux -L` one, say), the process just below it is one
+# of its panes: ask that server, through its socket.
+# Prints "<pane> [<socket>]" and returns 0 (the socket only when bare tmux can't
+# reach the server). Returns 2 when it meets a tmux server without finding a pane
+# (in tmux, yet unresolved: a failure). Returns 1 otherwise: it reached init (not
+# in tmux at all), or gave up after 8 steps, which only a nested agent needs
+# (auto-title's `claude --bare` inside a session): not ours, and resolving it
+# would file its state under the outer session's pane.
+resolve_pane_from_ancestry() {
+    local panes pid ppid comm match sock prev="" depth=0
+    panes=$(timeout 2 tmux list-panes -a -F '#{pane_pid} #{pane_id}' 2>/dev/null)
+
+    pid=$PPID
+    while [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null && [ $depth -le 8 ]; do
+        match=$(awk -v p="$pid" '$1 == p { print $2; exit }' <<< "$panes")
+        [ -n "$match" ] && [ $depth -lt 8 ] && { echo "$match"; return 0; }
+        read -r ppid comm <<< "$(ps -o ppid=,comm= -p "$pid" 2>/dev/null)"
+        if [[ "$comm" == tmux* ]]; then
+            [ -n "$prev" ] && sock=$(server_socket "$pid") && [ -n "$sock" ] || return 2
+            match=$(timeout 2 tmux -S "$sock" list-panes -a -F '#{pane_pid} #{pane_id}' 2>/dev/null |
+                awk -v p="$prev" '$1 == p { print $2; exit }')
+            [ -n "$match" ] || return 2
+            echo "$match $sock"
+            return 0
+        fi
+        prev=$pid
+        pid=$ppid
+        depth=$((depth + 1))
+    done
+    return 1
+}

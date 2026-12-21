@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+"""
+agent-copy — copy a command an agent printed (its inline code) to the clipboard, or any item on
+a pane's screen (hints).
+
+Usage:
+  agent-copy pick --pane P [--client C]             A menu of the inline code on the pane's
+                                                    screen, newest first (keys 1-9, then 0);
+                                                    the item chosen is copied (tmux: prefix y)
+  agent-copy at --pane P --x X --y Y [--client C]   Copy the inline code under that cell, whole
+                                                    (tmux: a double click); exit 1 if none there
+  agent-copy at --file F --width W --x X --y Y      The same on a saved screen: print it
+  agent-copy list (--pane P | --file F --width W)   The inline code, newest first, one per line
+  agent-copy copy --pane P --index N [--client C]   Copy item N of the pane's last menu
+  agent-copy hints --pane P [--client C] [--window]
+                                                    Lay the pane's screen over it in a popup, a
+                                                    label on each item: type one to copy, paste
+                                                    or open its item (tmux: prefix f); --window:
+                                                    every pane of P's window (tmux: prefix g)
+  agent-copy overlay --pane P [--client C] [--window]
+                                                    What that popup runs
+  agent-copy labels (--pane P [--window] | --file F --width W)
+                                                    The items hints labels, with their labels and
+                                                    kinds, in label order
+
+Inline code is text in the agents' inline-code colour: claude's 256-colour 153, muse's
+truecolour 138;190;183, codex's truecolour 166;227;161, read from the screen with its colours
+(tmux capture-pane -e). Codex's highlighted commands count too: its code blocks' lines and its
+• Ran commands, in its theme's shell colours (codex 0.167.1: command names, keywords, operators,
+flags, numbers, strings). Their plain words and $ (205;214;244, 243;139;168) belong to a command
+but make none alone (codex's diffs and status line use them too); a command cut with … (a • Ran
+too long for its row, or collapsed to its first line) and a span right after a · (the status
+line) aren't items; a code block with no language has no colour, so none. The agents break long
+lines themselves: a span that ends
+its row continues with the span that opens the next row (a long command, a long path), when
+claude's or muse's ends with a space or within 3 columns of the edge (there claude drops the
+space when the word before it ends in the last two columns: put back, unless the two pieces make
+one word longer than the row, which claude splits); codex's, wherever it ends (codex breaks after
+a /, a - or a |, at a space it drops and agent-copy puts back, or inside a word longer than a
+row), unless the next row's first word would have fit in the room left on the row, or the next
+row opens right of where the item began: codex gives each line of its answer its own row, so
+there the span ended its line (lines of inline code stay apart). A codex command line ending in \
+goes on with its next line: one item over its lines, copied with its line breaks (shown on one
+line with ⏎ in the menu and in list). Saved screens: agent-copy-fixtures/ (codex's VERSION: the
+codex they were captured on, which agent-doctor compares).
+
+Copying: tmux load-buffer -w, so the buffer and, with set-clipboard on, the terminal's clipboard
+(OSC 52: Ghostty's over ssh); the client shows what was copied. The menu's items are kept in
+~/.cache/agent-sessions/copy-<pane>.json.
+
+Hints' items: the inline code (whole, as above), text between backticks on a plain screen (a
+prompt's echo: claude and codex show it raw), URLs, paths (with :line), UUIDs, hashes, IPv4s,
+and what the site module names, if there is one (agent_site.py beside agent-copy, private: it
+names the site's internal tools; AGENT_SITE_PY overrides its path): repo paths (REPO_PATH, a
+regex), hosts (HOST) and ids (ID_URLS: an id's letter -> its page, {id} the id, {n} its number).
+The same text shares one label; labels are prefix-free, one letter (a s d f ...) for the lowest
+items on the screen, two past that. In the popup: a label copies its item, in capitals it pastes
+it into the pane too; Tab switches to open mode (a URL or an id's page, in the browser: open on a
+Mac, else the devserver's ~/.local/bin/xdg-open shim, else xdg-open); Space moves the labels (over
+the item's start, its end, just before it); Esc closes. With --window the popup covers the whole
+window (a zoomed one: its pane): each pane read and matched at its own width, the borders drawn,
+the other panes' items labelled first (you copy from them), P's last; capitals paste into P.
+The popup also closes when its client leaves the window (a left popup would hold the client: tmux
+then drops every later one) and after 60 s without a key (AGENT_COPY_IDLE=<seconds> changes it).
+When the client's name (its tty) also names a stopped client, a suspended tmux attach in the same
+terminal, the popup still goes to the live client and says which pid is stopped.
+Each use adds a line to ~/.cache/agent-sessions/hints.log: when, pane or window, the window's
+panes, what happened (copy, paste, open, cancel, left, idle, none); never the item.
+"""
+
+import argparse
+import importlib.util
+import json
+import os
+import re
+import select
+import shlex
+import subprocess
+import sys
+import termios
+import time
+import tty
+import unicodedata
+from datetime import datetime
+from pathlib import Path
+from typing import NamedTuple
+
+CODEX_CODE = ("2", "166", "227", "161")
+CODE_COLOURS = {("5", "153"), ("2", "138", "190", "183"), CODEX_CODE}
+# Codex highlights the shell commands it shows (its code blocks, • Ran) in its theme's colours
+# (codex 0.167.1): command names, keywords, operators, flags (and their - or --, \ and comments),
+# numbers; strings take its inline code's colour. They count as its inline code.
+CODEX_SHELL = {("2", "137", "180", "250"), ("2", "203", "166", "247"), ("2", "148", "226", "213"),
+               ("2", "235", "160", "172"), ("2", "147", "153", "178"), ("2", "250", "179", "135")}
+# Its plain words and $ colour its diffs and its status line too: part of a command, never one alone
+CODEX_WEAK = {("2", "205", "214", "244"), ("2", "243", "139", "168")}
+CODEX_TEXT = ("codex", "weak")  # the code of those cells
+CODEX = {CODEX_CODE, CODEX_TEXT}
+CODEX_BREAKS = ("/", "-", "|")  # codex breaks a line after these too, inside a word
+LINE_BREAK = "⏎"  # an item's line break, where the item is shown on one line
+EDGE = 3  # a row ending this close to the edge was broken by the agent, not ended
+MENU_ITEMS = 10
+LABEL_MAX = 70
+CACHE_DIR = Path.home() / ".cache" / "agent-sessions"
+SITE_PY = Path(__file__).with_name("agent_site.py")  # beside agent-copy as run, not resolved
+USAGE_LOG = CACHE_DIR / "hints.log"
+IDLE_SECONDS = 60  # an overlay with no key for this long closes (AGENT_COPY_IDLE overrides)
+POLL_SECONDS = 0.5  # how often a waiting overlay checks its client is still on its window
+
+ALPHABET = "asdfghjklqwertyuiopzxcvbnm"
+TRAILING = ".,;:!?)]}'\""  # punctuation that ends a sentence, not an item
+PLACEMENTS = ["start", "end", "before"]
+DIM = "\x1b[0;38;5;242m"
+MATCH = "\x1b[0;1;38;5;117m"
+LABEL = "\x1b[0;1;38;5;16;48;5;220m"
+LABEL_TYPED = "\x1b[0;1;38;5;16;48;5;208m"
+BADGE = "\x1b[0;1;38;5;16;48;5;117m"
+RESET = "\x1b[0m"
+# a border cell's glyph by which neighbours are borders: (up, down, left, right)
+BORDERS = {(True, True, False, False): "│", (True, False, False, False): "│", (False, True, False, False): "│",
+           (False, False, True, True): "─", (False, False, True, False): "─", (False, False, False, True): "─",
+           (True, True, False, True): "├", (True, True, True, False): "┤",
+           (False, True, True, True): "┬", (True, False, True, True): "┴"}
+
+SGR = re.compile(r"\x1b\[([0-9;:]*)m")
+OTHER_ESC = re.compile(r"\x1b(\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(\x07|\x1b\\)|.)")
+
+
+class Cell(NamedTuple):
+    """A character of a captured row: its column, and the inline-code colour it's in, if any."""
+    col: int
+    char: str
+    code: tuple[str, ...] | None
+
+
+class Span(NamedTuple):
+    """A run of inline code on one row: its first and last columns, its text and its colour."""
+    start: int
+    end: int
+    text: str
+    code: tuple[str, ...]
+
+
+class Match(NamedTuple):
+    """An item hints labels: its text, its kind (code, url, path...), its cells, a
+    (row, start_col, end_col) per row it's on, and the pane it's in."""
+    text: str
+    kind: str
+    cells: list[tuple[int, int, int]]
+    pane: str = ""
+
+
+class Pane(NamedTuple):
+    """A pane the overlay covers: its id, and its place and size in the window."""
+    id: str
+    left: int
+    top: int
+    width: int
+    height: int
+
+
+def apply_sgr(fg, params):
+    """The foreground colour after an SGR sequence: None (default) or a tuple."""
+    ps = params.replace(":", ";").split(";") if params else ["0"]
+    i = 0
+    while i < len(ps):
+        p = ps[i]
+        if p in ("", "0", "39"):
+            fg = None
+        elif p in ("38", "48") and i + 1 < len(ps):
+            n = 3 if ps[i + 1] == "5" else 5 if ps[i + 1] == "2" else 2
+            if p == "38":
+                fg = tuple(ps[i + 1:i + n])
+            i += n - 1
+        elif p.isdigit() and (30 <= int(p) <= 37 or 90 <= int(p) <= 97):
+            fg = ("basic", p)
+        i += 1
+    return fg
+
+
+def cell_width(ch):
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def parse_row(line):
+    """[Cell], one per character of a captured row."""
+    cells, fg, col, i = [], None, 0, 0
+    while i < len(line):
+        if line[i] == "\x1b":
+            m = SGR.match(line, i)
+            if m:
+                fg = apply_sgr(fg, m.group(1))
+                i = m.end()
+                continue
+            m = OTHER_ESC.match(line, i)
+            i = m.end() if m else i + 1
+            continue
+        cells.append(Cell(col, line[i], code_of(fg, line[i])))
+        col += cell_width(line[i])
+        i += 1
+    return cells
+
+
+def code_of(fg, char):
+    """A cell's code: its inline-code colour; codex's shell colours count as its inline code's,
+    its plain words and $ as CODEX_TEXT. Never a codex list bullet (teal, as its operators)."""
+    if char == "•":
+        return None
+    if fg in CODEX_SHELL:
+        return CODEX_CODE
+    if fg in CODEX_WEAK:
+        return CODEX_TEXT
+    return fg if fg in CODE_COLOURS else None
+
+
+def row_spans(cells):
+    """[Span] for each run of inline-code characters."""
+    spans, run = [], []
+    for c in cells + [Cell(-1, "", None)]:
+        if c.code:
+            run.append(c)
+        elif run:
+            spans.append(make_span(run))
+            run = []
+    return [s for s in spans if s]
+
+
+def make_span(run):
+    """The Span of a run of code cells. A codex run starts at its first character (not at the
+    space after a list bullet), and is CODEX_CODE when any of its cells is, else CODEX_TEXT."""
+    code = run[0].code
+    if code in CODEX:
+        run = run[next((i for i, c in enumerate(run) if not c.char.isspace()), len(run)):]
+        if not run:
+            return None
+        code = CODEX_CODE if any(c.code == CODEX_CODE for c in run) else CODEX_TEXT
+    return Span(run[0].col, run[-1].col, "".join(r.char for r in run), code)
+
+
+def screen_spans(screen, width):
+    """Spans joined across the rows the agent broke them over, oldest first:
+    [{"text", "cells": [(row, start_col, end_col)]}]. A codex command whose line ends in \\ goes
+    on with its next line (the text keeps both, and that line's indent). Not items: codex's plain
+    words and $ alone, a codex span cut with … (a • Ran too long for its row, or collapsed to its
+    first line), a span right after a · (codex's status line), and its rows below where codex
+    wrapped it."""
+    rows = [parse_row(line) for line in screen.split("\n")]
+    per_row = [row_spans(r) for r in rows]
+    taken = set()
+    out = []
+    for r, spans in enumerate(per_row):
+        for k, span in enumerate(spans):
+            if (r, k) in taken:
+                continue
+            if status_segment(span, rows[r]):
+                taken |= wrapped_rest(per_row, rows, r, k, width)
+                continue
+            cells, text, strong = [(r, span.start, span.end)], span.text, span.code != CODEX_TEXT
+            row, last = r, k
+            while continues(per_row[row][last], rows[row], width) and row + 1 < len(rows):
+                nxt = opening_span(rows[row + 1], per_row[row + 1])
+                if nxt is None:
+                    break
+                here, piece = per_row[row][last], per_row[row + 1][nxt]
+                if next_line_of_command(here):
+                    text += "\n" + " " * max(0, piece.start - span.start)
+                elif ends_its_line(here, rows[row + 1], width) or starts_deeper(here, piece, span):
+                    break
+                else:
+                    text += joint(here, rows[row], rows[row + 1], width)
+                row, last = row + 1, nxt
+                taken.add((row, last))
+                cells.append((row, piece.start, piece.end))
+                text += piece.text
+                strong = strong or piece.code != CODEX_TEXT
+            cut = span.code in CODEX and cut_short(text, rows[cells[-1][0]], cells[-1][2])
+            if strong and not cut:
+                out.append({"text": text.strip(), "cells": cells})
+    return [s for s in out if s["text"]]
+
+
+def cut_short(text, cells, end):
+    """Codex cut the command short with a …: at the edge of its row (a • Ran too long for it), or
+    after it (a • Ran collapsed to its first line, a heredoc's): the rest isn't on screen."""
+    after = "".join(c.char for c in cells if c.col > end).lstrip()
+    return text.rstrip().endswith("…") or after.startswith("…")
+
+
+def status_segment(span, cells):
+    """A codex span right after a ·: a segment of its status line (model · folder · session name,
+    the name in a colour of its own), not code."""
+    return span.code in CODEX and "".join(c.char for c in cells if c.col < span.start).rstrip().endswith("·")
+
+
+def wrapped_rest(per_row, rows, r, k, width):
+    """The (row, span index) pieces span k of row r goes on with on the rows below, where codex
+    wrapped it: its status line's session name at a narrow width (codex 0.175, 60 columns)."""
+    rest = set()
+    while continues(per_row[r][k], rows[r], width) and r + 1 < len(rows):
+        nxt = opening_span(rows[r + 1], per_row[r + 1])
+        if nxt is None or ends_its_line(per_row[r][k], rows[r + 1], width):
+            break
+        r, k = r + 1, nxt
+        rest.add((r, k))
+    return rest
+
+
+def next_line_of_command(span):
+    """A codex command line ending in \\: the command goes on with the next line."""
+    return span.code in CODEX and span.text.endswith("\\")
+
+
+def starts_deeper(span, piece, first):
+    """A codex row opening right of where the item began holds a line of its own (a command's
+    indented line): a row codex wrapped opens where the block does."""
+    return span.code in CODEX and piece.start > first.start
+
+
+def continues(span, cells, width):
+    """The agent broke this span. Claude's and muse's keep a trailing space (they colour one only
+    where they break a line), or reach the edge of the row; codex breaks a span anywhere on its
+    row (where the next word, or piece of a path, doesn't fit), so its span ends the row."""
+    if span.code in CODEX:
+        return not any(c.col > span.end and not c.char.isspace() for c in cells)
+    return span.text.endswith(" ") or span.end + 1 >= width - EDGE
+
+
+def ends_its_line(span, next_cells, width):
+    """A codex span that ends its row may end its line too: codex gives each line of its answer a
+    row of its own, and breaks a line only where the next word (or piece of a path) doesn't fit.
+    So it ended its line when the next row's first word, with a space before it, would have fit
+    in the room left on the row (real breaks leave 0-9 columns, live; or the next piece is one
+    long word). Claude's and muse's: continues() already asks for a space or the edge."""
+    if span.code not in CODEX:
+        return False
+    word = "".join(c.char for c in next_cells).split(maxsplit=1)[0]
+    return len(word) + 1 <= width - (span.end + 1)
+
+
+def joint(span, cells, next_cells, width):
+    """What the break took out of a span, put back when it's joined to the next row's: the space
+    codex drops where it breaks at one; nothing after a /, a - or a | (codex breaks after them too)
+    or inside a word longer than its row (it fills the row: no space, /, - or | to break at). Claude and
+    muse keep the space where they break, but claude drops it when the word before it ends in the
+    row's last two columns (no room left): put back, unless the row's last word and the next row's
+    first word make one word longer than the row (claude split it: nothing to put back)."""
+    if span.text.endswith(" "):
+        return ""
+    first = next(c.col for c in cells if not c.char.isspace())
+
+    if span.code not in CODEX:
+        tail = span.text.split(" ")[-1]
+        head = "".join(c.char for c in next_cells).split(maxsplit=1)[0]
+        return "" if len(tail) + len(head) > span.end + 1 - first else " "
+
+    if span.text.endswith(CODEX_BREAKS):
+        return ""
+    whole_row_word = span.start == first and span.end + 1 >= width - EDGE and not re.search(r"[ /|-]", span.text)
+    return "" if whole_row_word else " "
+
+
+def opening_span(cells, spans):
+    """Index of the span holding the row's first visible character, if there is one."""
+    first = next((c.col for c in cells if not c.char.isspace()), None)
+    return next((k for k, span in enumerate(spans) if span.start == first), None)
+
+
+def newest_first(spans):
+    seen, out = set(), []
+    for s in reversed(spans):
+        if s["text"] not in seen:
+            seen.add(s["text"])
+            out.append(s["text"])
+    return out
+
+
+def span_at(spans, x, y):
+    return next((s["text"] for s in spans for (r, c0, c1) in s["cells"] if r == y and c0 <= x <= c1), None)
+
+
+def tmux(*args, **kw):
+    return subprocess.run(["tmux", *args], capture_output=True, text=True, timeout=5, **kw)
+
+
+def pane_screen(pane):
+    width = tmux("display-message", "-p", "-t", pane, "#{pane_width}").stdout.strip()
+    screen = tmux("capture-pane", "-p", "-e", "-t", pane).stdout
+    return screen, int(width or 0)
+
+
+def say(client, msg):
+    tmux("display-message", *(["-c", client] if client else []), "-d", "2000", msg.replace("#", "##"))
+
+
+def stopped_namesake(client):
+    """The pid of the suspended client that client's name picks, or "": a stopped tmux attach in
+    the same terminal, kept under the tty's name, which -c <name> reaches and nobody sees
+    (2026-11-16: a devs tab typed its attach into the shell holding a stopped one)."""
+    if not client:
+        return ""
+    out = tmux("display-message", "-p", "-c", client, "#{client_flags} #{client_pid}").stdout.strip()
+    flags, _, pid = out.partition(" ")
+    return pid if "suspended" in flags.split(",") else ""
+
+
+def one_line(text):
+    """An item on one line (a command over several lines): its line breaks shown as ⏎."""
+    return text.replace("\n", LINE_BREAK)
+
+
+def shorten(text, n=LABEL_MAX):
+    text = one_line(text)
+    return text if len(text) <= n else text[:n - 1] + "…"
+
+
+def copy(text, client):
+    tmux("load-buffer", "-w", *(["-t", client] if client else []), "-", input=text)
+    say(client, "copied: " + shorten(text))
+
+
+def cache_file(pane):
+    return CACHE_DIR / f"copy-{pane.lstrip('%')}.json"
+
+
+def pick(pane, client):
+    screen, width = pane_screen(pane)
+    items = newest_first(screen_spans(screen, width))[:MENU_ITEMS]
+    if not items:
+        say(client, "agent-copy: no inline code on this pane")
+        return 0
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    cache_file(pane).write_text(json.dumps(items))
+    me = str(Path(__file__).resolve())
+    menu = []
+    for i, text in enumerate(items):
+        label = shorten(text).replace("#", "##")
+        if label.startswith("-"):
+            label = " " + label  # a name starting with - is a disabled item
+        cmd = " ".join(shlex.quote(a) for a in
+                       [me, "copy", "--pane", pane, "--index", str(i)] + (["--client", client] if client else []))
+        menu += [label, str((i + 1) % 10), 'run-shell -b "%s"' % cmd.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$")]
+    tmux("display-menu", *(["-c", client] if client else []), "-T", "#[align=centre] copy ", "-x", "C", "-y", "C", *menu)
+    return 0
+
+
+def load_site():
+    """The site module, or None without one."""
+    path = Path(os.environ.get("AGENT_SITE_PY") or SITE_PY)
+    if not path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("agent_site", path)
+    site = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(site)
+    return site
+
+
+def patterns(site):
+    """[(kind, regex)] in priority order (an earlier kind wins an overlap), the site's in place."""
+    paths = [r"(?<![\w./:~-])(?:~|\.{1,2})?/[\w.@%+~-]+(?:/[\w.@%+~-]+)+/?(?::\d+)?",
+             *([site.REPO_PATH] if site else []),
+             r"\b[\w.-]+(?:/[\w.-]+)+\.[A-Za-z]\w{0,5}(?::\d+)?\b"]
+    # text between backticks on a plain screen (a prompt's echo: claude and codex show it raw)
+    kinds = [("code", r"`(?P<item>[^`\s][^`]*)`"),
+             ("url", r"\bhttps?://[^\s<>\"'`]+"), ("path", "|".join(paths))]
+    if site:
+        kinds += [("host", site.HOST), ("id", rf"\b[{''.join(site.ID_URLS)}]\d{{4,}}\b")]
+    kinds += [("uuid", r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b"),
+              ("hash", r"\b(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{7,40}\b"),
+              ("ip", r"\b(?:\d{1,3}\.){3}\d{1,3}\b")]
+    return [(kind, re.compile(rx)) for kind, rx in kinds]
+
+
+def regex_matches(rows, kinds):
+    """[Match] for each (kind, regex), one row each, in priority order within a row: the regex's
+    item group if it has one (code between backticks), the sentence's punctuation trimmed off
+    the others."""
+    out = []
+    for r, cells in enumerate(rows):
+        text = "".join(c.char for c in cells)
+        for kind, rx in kinds:
+            for m in rx.finditer(text):
+                start, end = m.span("item" if "item" in rx.groupindex else 0)
+                while kind != "code" and end > start and text[end - 1] in TRAILING:
+                    end -= 1
+                if end - start < 2:
+                    continue
+                last = cells[end - 1]
+                out.append(Match(text[start:end], kind, [(r, cells[start].col, last.col + cell_width(last.char) - 1)]))
+    return out
+
+
+def overlaps(a, b):
+    return any(ra == rb and a0 <= b1 and b0 <= a1 for ra, a0, a1 in a.cells for rb, b0, b1 in b.cells)
+
+
+def find_matches(screen, width, site):
+    """The screen's rows ([Cell] each) and its items: the inline code, then each regex match
+    that overlaps no item kept before it."""
+    rows = [parse_row(line) for line in screen.split("\n")]
+    kept = [Match(s["text"], "code", s["cells"]) for s in screen_spans(screen, width)]
+    for m in regex_matches(rows, patterns(site)):
+        if not any(overlaps(m, k) for k in kept):
+            kept.append(m)
+    return rows, kept
+
+
+def label_set(n):
+    """n prefix-free labels, shortest first: the last p letters become two-letter prefixes."""
+    k = len(ALPHABET)
+    p = 0 if n <= k else min(k, -(-(n - k) // (k - 1)))
+    return (list(ALPHABET[:k - p]) + [a + b for a in ALPHABET[k - p:] for b in ALPHABET])[:n]
+
+
+def assign_labels(matches, pane=""):
+    """{text: label}; the text seen lowest on the screen gets the first label, an item in another
+    pane than pane before one in it (with --window: you copy from the others into yours)."""
+    rank = {}
+    for m in matches:
+        r, c0, _ = m.cells[0]
+        rank[m.text] = max(rank.get(m.text, (False, -1, -1)), (m.pane != pane, r, c0))
+    texts = sorted(rank, key=lambda t: rank[t], reverse=True)
+    return dict(zip(texts, label_set(len(texts))))
+
+
+def label_cell(m, label, placement):
+    """(row, col) of the label's first cell."""
+    r, c0, _ = m.cells[0]
+    if placement == "end":
+        r, _, c1 = m.cells[-1]
+        return r, max(c1 - len(label) + 1, 0)
+    if placement == "before" and c0 >= len(label):
+        return r, c0 - len(label)
+    return r, c0
+
+
+def render(rows, matches, labels, height, width, typed, mode, placement, note=""):
+    """The overlay's frame: the screen dimmed, its items lit, the labels still matching what was
+    typed over them, a badge (mode · placement) at the top right, the note under it."""
+    # a grid of (char, style); None after a wide character, the cell it covers
+    grid = [[(" ", DIM) for _ in range(width)] for _ in range(height)]
+    for r, cells in enumerate(rows[:height]):
+        for c in cells:
+            if c.col < width:
+                grid[r][c.col] = (c.char, DIM)
+                if cell_width(c.char) == 2 and c.col + 1 < width:
+                    grid[r][c.col + 1] = (None, DIM)
+
+    for m in matches:
+        for r, c0, c1 in m.cells:
+            for c in range(c0, min(c1, width - 1) + 1):
+                if r < height:
+                    grid[r][c] = (grid[r][c][0], MATCH)
+
+    for m in matches:
+        label = labels[m.text]
+        if not label.startswith(typed):
+            continue
+        r, c0 = label_cell(m, label, placement)
+        if r >= height:
+            continue
+        # a label over half a wide character blanks the character
+        if c0 > 0 and grid[r][c0][0] is None:
+            grid[r][c0 - 1] = (" ", DIM)
+        for i, ch in enumerate(label):
+            if c0 + i < width:
+                grid[r][c0 + i] = (ch, LABEL_TYPED if i < len(typed) else LABEL)
+        end = c0 + len(label)
+        if end < width and grid[r][end][0] is None:
+            grid[r][end] = (" ", MATCH)
+
+    badge = f" {mode} · {placement} "
+    for i, ch in enumerate(badge):
+        grid[0][width - len(badge) + i] = (ch, BADGE)
+    note = f" {note} "[:width] if note and height > 1 else ""
+    for i, ch in enumerate(note):
+        grid[1][width - len(note) + i] = (ch, BADGE)
+
+    lines = []
+    for row in grid:
+        out, style = [], None
+        for ch, st in row:
+            if ch is None:
+                continue
+            if st != style:
+                out.append(st)
+                style = st
+            out.append(ch)
+        lines.append("".join(out) + RESET)
+    return "\x1b[H\x1b[?25l" + "\r\n".join(lines)
+
+
+def read_keys(fd):
+    """The keys of one read: several when typed fast; any escape sequence (Esc, arrows) is ESC."""
+    data = os.read(fd, 64).decode(errors="replace")
+    if data.startswith("\x1b") or data in ("\x03", "\x04"):
+        return ["ESC"]
+    return list(data)
+
+
+def wait_keys(fd, still_here, idle):
+    """The keys of the next read (read_keys); LEFT as soon as still_here() is false (the client
+    left the overlay's window: tmux keeps the popup, which then holds the client, so every later
+    popup is refused), IDLE after idle seconds without one."""
+    deadline = time.monotonic() + idle
+    while not select.select([fd], [], [], POLL_SECONDS)[0]:
+        if not still_here():
+            return ["LEFT"]
+        if time.monotonic() >= deadline:
+            return ["IDLE"]
+    return read_keys(fd)
+
+
+def on_its_window(pane, client):
+    """Whether the client still shows the pane's window, as a function (always, with no client)."""
+    if not client:
+        return lambda: True
+    window = tmux("display-message", "-p", "-t", pane, "#{window_id}").stdout.strip()
+    return lambda: tmux("display-message", "-p", "-c", client, "#{window_id}").stdout.strip() == window
+
+
+def opener():
+    """What opens a URL in the browser: open on a Mac; on a devserver its xdg-open shim (to the
+    Mac's browser), in ~/.local/bin as tmux's PATH may not have it first, else xdg-open."""
+    if sys.platform == "darwin":
+        return "open"
+    shim = Path.home() / ".local" / "bin" / "xdg-open"
+    return str(shim) if shim.exists() else "xdg-open"
+
+
+def open_target(text, site):
+    """Open a URL, or a site id's page, in the browser: (the URL opened, None), or (None, why not;
+    "" when there's nothing to say)."""
+    m = re.fullmatch(r"([A-Z])(\d+)", text)
+    if site and m and m.group(1) in site.ID_URLS:
+        text = site.ID_URLS[m.group(1)].format(id=text, n=m.group(2))
+    if not text.startswith(("http://", "https://")):
+        return None, ""
+    try:
+        p = subprocess.run([opener(), text], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, type(e).__name__
+    if p.returncode != 0:
+        # the opener's last words (the xdg-open shim passes on devbridge's error), its timestamp off
+        last = ([line for line in p.stderr.splitlines() if line.strip()] or [f"exit {p.returncode}"])[-1]
+        return None, re.sub(r"^\[[^]]*\]\s*", "", last)
+    return text, None
+
+
+def shown_panes(pane, window=False):
+    """The panes the overlay covers: the pane alone; with window, every pane of its window (the
+    zoomed pane alone when the window is zoomed: what it shows)."""
+    geometry = "#{pane_left} #{pane_top} #{pane_width} #{pane_height}"
+    if window and tmux("display-message", "-p", "-t", pane, "#{window_zoomed_flag}").stdout.strip() != "1":
+        out = tmux("list-panes", "-t", pane, "-F", "#{pane_id} " + geometry).stdout
+        return [Pane(f[0], *map(int, f[1:])) for f in (line.split() for line in out.splitlines())]
+    return [Pane(pane, *map(int, tmux("display-message", "-p", "-t", pane, geometry).stdout.split()))]
+
+
+def extent(panes):
+    """(left, top, width, height) of the rectangle the panes fill."""
+    left, top = min(p.left for p in panes), min(p.top for p in panes)
+    return left, top, max(p.left + p.width for p in panes) - left, max(p.top + p.height for p in panes) - top
+
+
+def panes_screen(panes, site):
+    """The panes' rows ([Cell] each) and items, placed in the rectangle they fill: each pane read
+    as copy mode shows it (capture-pane -M) and matched at its own width."""
+    left, top, width, height = extent(panes)
+    rows = [[] for _ in range(height)]
+    matches = []
+    for p in panes:
+        x, y = p.left - left, p.top - top
+        screen = tmux("capture-pane", "-p", "-e", "-M", "-t", p.id).stdout
+        pane_rows, pane_matches = find_matches(screen, p.width, site)
+        for r, cells in enumerate(pane_rows[:p.height]):
+            rows[y + r] += [Cell(x + c.col, c.char, c.code) for c in cells if c.col < p.width]
+        for m in pane_matches:
+            cells = [(y + r, x + c0, x + c1) for r, c0, c1 in m.cells if r < p.height]
+            if cells:
+                matches.append(Match(m.text, m.kind, cells, p.id))
+
+    # the borders: every cell no pane covers, drawn by which of its neighbours are borders too
+    covered = {(p.top - top + r, p.left - left + c) for p in panes for r in range(p.height) for c in range(p.width)}
+    border = {(r, c) for r in range(height) for c in range(width)} - covered
+    for r, c in sorted(border):
+        sides = tuple(n in border for n in ((r - 1, c), (r + 1, c), (r, c - 1), (r, c + 1)))
+        rows[r].append(Cell(c, BORDERS.get(sides, "┼"), None))
+    return rows, matches
+
+
+def status_above(pane):
+    """The status lines above the panes: tmux's status (off, on, 2-5) when it's on top."""
+    status, position = tmux("display-message", "-p", "-t", pane, "#{status} #{status-position}").stdout.split()
+    lines = 0 if status == "off" else 1 if status == "on" else int(status)
+    return lines if position == "top" else 0
+
+
+def hints(pane, client, window):
+    """The overlay, in a popup laid over the panes it covers. display-popup's -y is the popup's
+    bottom edge plus one: the status lines above the panes, the panes' top, their height. Not
+    #{popup_pane_top}: with the status on top it puts a popup as tall as the window over the
+    status lines (measured, tmux 3.7b)."""
+    # a stopped namesake: no -c (tmux then takes its best attached client, the live one), and the
+    # overlay says so (not a message: tmux holds a popup back while one shows)
+    stopped, note = stopped_namesake(client), ""
+    if stopped:
+        note, client = f"stopped tmux client (pid {stopped}) shares {client}: kill {stopped}", None
+    left, top, width, height = extent(shown_panes(pane, window))
+    # the Python running this (tmux's PATH's python3), not /usr/bin's: too old for agent-copy
+    cmd = " ".join(shlex.quote(a) for a in
+                   (["env", f"AGENT_COPY_NOTE={note}"] if note else []) + [sys.executable, str(Path(__file__).absolute()), "overlay", "--pane", pane]
+                   + (["--client", client] if client else []) + (["--window"] if window else []))
+    # no timeout: display-popup returns when the popup closes
+    subprocess.run(["tmux", "display-popup", *(["-c", client] if client else []), "-t", pane, "-B", "-E",
+                    "-x", str(left), "-y", str(status_above(pane) + top + height), "-w", str(width), "-h", str(height),
+                    cmd], capture_output=True, text=True)
+    return 0
+
+
+def log_use(pane, window, outcome):
+    """A line in the usage log: when, pane or window (prefix f or g), the window's panes, what
+    happened; never the item. For a month of both keys, then keeping one or both (Augustin,
+    2026-11-11)."""
+    panes = tmux("display-message", "-p", "-t", pane, "#{window_panes}").stdout.strip() or "?"
+    line = f"{datetime.now().astimezone().isoformat(timespec='seconds')} {'window' if window else 'pane'} {panes} {outcome}\n"
+    try:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(USAGE_LOG, "a") as f:
+            f.write(line)
+    except OSError:
+        pass
+
+
+def overlay(pane, client, window):
+    log_use(pane, window, pick_and_act(pane, client, window))
+    return 0
+
+
+def pick_and_act(pane, client, window):
+    """Draw the overlay, read keys until they make a label, act on its item: what happened, copy,
+    paste, open, cancel, left (the client left the window) or idle (no key for the idle time);
+    none: nothing to pick."""
+    site = load_site()
+    panes = shown_panes(pane, window)
+    _, _, width, height = extent(panes)
+    rows, matches = panes_screen(panes, site)
+    if not matches:
+        say(client, "hints: nothing to pick " + ("in this window" if window else "on this pane"))
+        return "none"
+    labels = assign_labels(matches, pane)
+    by_label = {v: k for k, v in labels.items()}
+
+    # read keys until they make a label, drawing the overlay again after each read; close when
+    # the client leaves the window or after the idle time
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    still_here = on_its_window(pane, client)
+    note = os.environ.get("AGENT_COPY_NOTE", "")  # set by hints (a stopped namesake)
+    idle = float(os.environ.get("AGENT_COPY_IDLE") or IDLE_SECONDS)
+    typed, mode, placement = "", "copy", PLACEMENTS[0]
+    try:
+        tty.setraw(fd)
+        text = None
+        while text is None:
+            sys.stdout.write(render(rows, matches, labels, height, width, typed.lower(), mode, placement, note))
+            sys.stdout.flush()
+            for key in wait_keys(fd, still_here, idle):
+                if key == "ESC":
+                    return "cancel"
+                if key in ("LEFT", "IDLE"):
+                    return key.lower()
+                if key == "\t":
+                    mode = "open" if mode == "copy" else "copy"
+                elif key == " ":
+                    placement = PLACEMENTS[(PLACEMENTS.index(placement) + 1) % len(PLACEMENTS)]
+                elif key in ("\x7f", "\x08"):
+                    typed = typed[:-1]
+                elif key.isalpha() and any(label.startswith((typed + key).lower()) for label in by_label):
+                    typed += key
+                    text = by_label.get(typed.lower())
+                    if text is not None:
+                        break
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+
+    if mode == "open":
+        url, why = open_target(text, site)
+        say(client, f"opened: {shorten(url)}" if url else f"hints: can't open {shorten(text)}" + (f": {shorten(why)}" if why else ""))
+        return "open"
+    copy(text, client)
+    if any(ch.isupper() for ch in typed):
+        tmux("paste-buffer", "-p", "-t", pane)
+        return "paste"
+    return "copy"
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("action", nargs="?", choices=["pick", "at", "list", "copy", "hints", "overlay", "labels"])
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("--pane")
+    parser.add_argument("--client")
+    parser.add_argument("--file")
+    parser.add_argument("--width", type=int)
+    parser.add_argument("--x", type=int)
+    parser.add_argument("--y", type=int)
+    parser.add_argument("--index", type=int)
+    parser.add_argument("--window", action="store_true")
+    args = parser.parse_args()
+    if args.help:
+        print(__doc__.strip())
+        return 0
+    if (not args.action or not (args.pane or (args.file and args.width))
+            or (args.action == "at" and (args.x is None or args.y is None))
+            or (args.action == "copy" and args.index is None)
+            or (args.action in ("hints", "overlay") and not args.pane)):
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+
+    if args.action == "pick":
+        return pick(args.pane, args.client)
+    if args.action == "copy":
+        items = json.loads(cache_file(args.pane).read_text())
+        copy(items[args.index], args.client)
+        return 0
+    if args.action == "hints":
+        return hints(args.pane, args.client, args.window)
+    if args.action == "overlay":
+        return overlay(args.pane, args.client, args.window)
+    if args.action == "labels":
+        # a pane: as hints reads it (and its window's other panes, with --window)
+        if args.file:
+            _, matches = find_matches(open(args.file).read(), args.width, load_site())
+        else:
+            _, matches = panes_screen(shown_panes(args.pane, args.window), load_site())
+        for text, label in assign_labels(matches, args.pane or "").items():
+            kind = next(m.kind for m in matches if m.text == text)
+            print(f"{label:>2}  {kind:<4}  {one_line(text)}")
+        return 0
+
+    screen, width = (open(args.file).read(), args.width) if args.file else pane_screen(args.pane)
+    spans = screen_spans(screen, width)
+    if args.action == "list":
+        print("\n".join(one_line(text) for text in newest_first(spans)))
+        return 0
+    text = span_at(spans, args.x, args.y)
+    if text is None:
+        return 1
+    if args.file:
+        print(text)
+    else:
+        copy(text, args.client)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

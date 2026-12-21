@@ -1,0 +1,329 @@
+#!/usr/bin/env bash
+# agent-refresh — restart an agent session fresh in its own pane, its kick-off pasted (D6)
+#
+# Usage: agent-refresh --prompt <kick-off> [--pane <pane>] [--timeout <s>]
+#        agent-refresh --prompt <kick-off> --window [--pane <pane>] [--name <name>]
+#
+# The last step of the session-refresh skill (handoff, debrief, then a fresh session). The
+# session runs it as its last tool call; agent-refresh checks what it can at once (so the
+# session can still fix it), then leaves a helper, detached but inside the session's own process
+# tree, which waits for the turn to end and then:
+#   1. waits while the composer holds text (someone typing: up to AGENT_REFRESH_HOLD s) or a
+#      background shell runs (up to --timeout); gives up on an open dialog;
+#   2. types the runtime's restart command (claude and muse /clear, codex /new) and waits for a
+#      fresh session (claude: a new session id from its SessionStart hook; codex: its fresh
+#      screen; muse: its "run muse resume <old id>" line);
+#   3. puts the pane's @todo back if it went;
+#   4. pastes the kick-off (agent-inject, a verified submit); codex and muse lose their name on a
+#      restart, so swarm-name names them again first.
+# Pane, window, @todo, nvc's pairing and the swarm tag stay. Typing into the pane is the one way
+# today: only input runs /clear (the session-refresh design doc).
+# Each step goes to ~/.cache/agent-sessions/refresh/<pane>-<time>.log, beside a copy of the
+# kick-off (paste it by hand if the helper gives up).
+#
+# --window instead starts a successor now, in a window of its own (swarm-spawn --window, the
+# same runtime and folder, the card with --todo, no prompt so no swarm preamble), pastes the
+# kick-off once it's up and moves @todo off this pane; this session stays for you to close.
+# Its name: --name, else this session's with -2 (-3 after -2...).
+#
+# Exit: 0 scheduled (--window: the successor has its kick-off), 1 usage error, no such pane,
+#       no agent in it, a missing, empty or stale kick-off (older than an hour), 3 not now: a
+#       background shell runs, or a refresh is already pending for the pane.
+# Env: AGENT_REFRESH_POLL (s, 1), AGENT_REFRESH_HOLD (s, 90), AGENT_REFRESH_RESTART_TIMEOUT (s,
+#      30), AGENT_REFRESH_BOOT_TIMEOUT (s, 120: --window's successor)
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+usage() {
+    cat << 'HELP'
+Usage: agent-refresh --prompt <kick-off> [--pane <pane>] [--timeout <s>]
+       agent-refresh --prompt <kick-off> --window [--pane <pane>] [--name <name>]
+
+Restart an agent session (claude, codex, muse) fresh in its own pane and paste its kick-off:
+the last step of the session-refresh skill. Run it as the session's last tool call: a helper
+waits for the turn to end, types /clear (codex: /new), checks a fresh session started, and
+pastes the kick-off (codex and muse get their name back first). Pane, window, @todo, nvc's
+pairing and the swarm tag stay. It waits while someone types in the composer (90 s) or a
+background shell runs, and gives up on a dialog. Log and a copy of the kick-off:
+~/.cache/agent-sessions/refresh/.
+
+Options:
+  --prompt <file>   the kick-off prompt (written within the last hour)
+  --pane <pane>     the session's pane (default: $TMUX_PANE, this session's)
+  --timeout <s>     how long to wait for the turn to end and background shells (default 600)
+  --window          start a successor in a new window instead (swarm-spawn), give it the
+                    kick-off and the card (@todo); this session stays for you to close
+  --name <name>     --window: the successor's name (default: this session's, then -2, -3...)
+
+Exit codes:
+  0  scheduled (--window: the successor got its kick-off)
+  1  usage error, no such pane or no agent in it, a missing, empty or stale kick-off
+  3  not now: a background shell runs, or a refresh is already pending for the pane
+HELP
+}
+
+pane="${TMUX_PANE:-}" prompt="" timeout=600 window=false name="" drive=false log=""
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --window) window=true; shift ;;
+        --drive) drive=true; shift ;;
+        --pane|--prompt|--timeout|--name|--log)
+            if [ $# -lt 2 ]; then echo "agent-refresh: $1 needs a value" >&2; usage >&2; exit 1; fi
+            case "$1" in
+                --pane) pane="$2" ;; --prompt) prompt="$2" ;; --timeout) timeout="$2" ;;
+                --name) name="$2" ;; --log) log="$2" ;;
+            esac
+            shift 2 ;;
+        *) echo "agent-refresh: unknown argument $1" >&2; usage >&2; exit 1 ;;
+    esac
+done
+
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # agent_pane_engine, agent_composer_text, pane_session_id, session_title
+
+POLL="${AGENT_REFRESH_POLL:-1}"
+HOLD="${AGENT_REFRESH_HOLD:-90}"
+RESTART_TIMEOUT="${AGENT_REFRESH_RESTART_TIMEOUT:-30}"
+BOOT_TIMEOUT="${AGENT_REFRESH_BOOT_TIMEOUT:-120}"
+MAX_AGE=3600
+DIR="$HOME/.cache/agent-sessions/refresh"
+
+die() { local rc="$1"; shift; echo "agent-refresh: $*" >&2; exit "$rc"; }
+pane_alive() { tmux list-panes -a -F '#{pane_id}' 2>/dev/null | grep -qxF -- "$1"; }
+status_of() { agent-detect --pane "$1" --status 2>/dev/null | head -1; }
+
+# background_shells <pane> — what the screen's last lines say runs in the background, empty if
+# nothing: claude's "· 1 shell" (its footer, or its turn line's "· 1 shell still running"; a
+# shell survives a /clear, and its end notice would land in the fresh conversation); codex's
+# "  1 background terminal running · /ps to view…" above its composer (4th from the bottom, 0.175)
+background_shells() {
+    tmux capture-pane -p -t "$1" 2>/dev/null | grep -v '^[[:space:]]*$' | tail -6 |
+        grep -oE '· [0-9]+ shells?\b|^[[:space:]]+[0-9]+ background terminals? running' |
+        sed 's/^[[:space:]]*//' | head -1 || true
+}
+
+restart_command() { if [ "$1" = codex ]; then echo /new; else echo /clear; fi; }
+
+# session_name <pane> <runtime> — the name the session carries in its pane title, empty if none:
+# claude's title after its mark, codex's "<name> | <project>", muse's title unless it's the
+# folder's name or the host's (a muse not named)
+session_name() {
+    local t host short folder n
+    IFS=$'\t' read -r t host short folder < <(tmux display-message -t "$1" -p \
+        $'#{pane_title}\t#{host}\t#{host_short}\t#{pane_current_path}')
+    if [ "$2" = muse ]; then
+        n="$t"
+        if [ "$n" = "${folder##*/}" ] || [ "$n" = "$host" ] || [ "$n" = "$short" ]; then n=""; fi
+    else
+        n=$(session_title "$t" "$host" "$short" "$2")
+    fi
+    printf '%s' "$n"
+}
+
+# next_name <name> — lab → lab-2, lab-2 → lab-3
+next_name() {
+    if [[ "$1" =~ ^(.*)-([0-9]+)$ ]]; then echo "${BASH_REMATCH[1]}-$((BASH_REMATCH[2] + 1))"
+    else echo "$1-2"; fi
+}
+
+# ── The helper (--drive): runs detached, after the scheduling call returned ──────────────
+
+say() { echo "$(date +%T) $*"; }
+give_up() {
+    say "gave up: $*"
+    tmux display-message -t "$pane" "agent-refresh $pane gave up: $* (log: $log)" 2>/dev/null || true
+    exit 1
+}
+
+# restarted <runtime> <old session id> <screen before> — a fresh session shows in the pane
+restarted() {
+    local screen
+    case "$1" in
+        claude)
+            local sid
+            sid=$(pane_session_id "$pane")
+            [ -n "$sid" ] && [ "$sid" != "$2" ] ;;
+        codex)
+            screen=$(tmux capture-pane -p -t "$pane" 2>/dev/null)
+            [ "$screen" != "$3" ] &&
+                agent-detect --pane "$pane" --engine codex --explain 2>/dev/null | grep -qx 'rule: codex / fresh session' ;;
+        muse)
+            screen=$(tmux capture-pane -p -t "$pane" 2>/dev/null)
+            [ "$screen" != "$3" ] && grep -q "To continue this session, run muse resume ${2}" <<< "$screen" ;;
+    esac
+}
+
+# wait_turn_end — until the pane is idle twice in a row, its composer empty and nothing in the
+# background; gives up on a dialog, a composer holding text past HOLD, or the timeout
+wait_turn_end() {
+    local deadline=$((SECONDS + timeout)) idle=0 hold_until="" said_shells=""
+    while :; do
+        [ "$SECONDS" -lt "$deadline" ] || give_up "the turn didn't end within ${timeout}s"
+        pane_alive "$pane" || give_up "the pane is gone"
+        case "$(status_of "$pane")" in
+            needs_input) give_up "a dialog is open in the pane: nothing typed" ;;
+            idle) idle=$((idle + 1)) ;;
+            *) idle=0 ;;
+        esac
+        if [ "$idle" -ge 2 ]; then
+            local shells text
+            shells=$(background_shells "$pane")
+            text=$(agent_composer_text local "$pane")
+            if [ -n "$shells" ]; then
+                [ -n "$said_shells" ] || say "waiting: $shells in the background"
+                said_shells=1
+            elif [ -n "$text" ]; then
+                if [ -z "$hold_until" ]; then
+                    hold_until=$((SECONDS + HOLD))
+                    say "waiting: the composer holds text (someone typing), up to ${HOLD}s"
+                fi
+                [ "$SECONDS" -lt "$hold_until" ] || give_up "the composer still holds text after ${HOLD}s (someone typing)"
+            else
+                return 0
+            fi
+        fi
+        sleep "$POLL"
+    done
+}
+
+# deliver <runtime> <name> — the kick-off into the fresh session: named first when it lost its
+# name (codex, muse), else pasted when the composer is empty (waits HOLD s for it)
+deliver() {
+    if [ "$1" != claude ] && [ -n "$2" ]; then
+        env -u SWARM_ID -u SWARM_NAME swarm-name --runtime "$1" "$pane" "$2" < "$prompt" ||
+            give_up "swarm-name didn't deliver the kick-off (exit $?)"
+        return 0
+    fi
+    local until=$((SECONDS + HOLD)) rc
+    while :; do
+        rc=0
+        agent-inject "$pane" "$prompt" --if-composer-empty || rc=$?
+        [ "$rc" -eq 0 ] && return 0
+        [ "$rc" -eq 5 ] && [ "$SECONDS" -lt "$until" ] || give_up "the kick-off wasn't pasted (agent-inject exit $rc)"
+        sleep "$POLL"
+    done
+}
+
+drive() {
+    trap 'rm -f "$DIR/pending-${pane#%}"' EXIT
+    local runtime cmd todo sname old_sid before deadline
+    runtime=$(agent_pane_engine "$pane")
+    cmd=$(restart_command "$runtime")
+    say "refresh of $pane ($runtime): waiting for its turn to end"
+    wait_turn_end
+
+    todo=$(tmux show -pqv -t "$pane" @todo 2>/dev/null || true)
+    sname=$(session_name "$pane" "$runtime")
+    old_sid=$(pane_session_id "$pane")
+    before=$(tmux capture-pane -p -t "$pane" 2>/dev/null)
+    say "turn ended: typing $cmd"
+    tmux send-keys -t "$pane" -l "$cmd" && sleep 0.3 && tmux send-keys -t "$pane" Enter
+
+    deadline=$((SECONDS + RESTART_TIMEOUT))
+    until restarted "$runtime" "$old_sid" "$before"; do
+        [ "$SECONDS" -lt "$deadline" ] || give_up "the restart didn't take within ${RESTART_TIMEOUT}s ($cmd sent): kick-off not pasted"
+        sleep "$POLL"
+    done
+    say "fresh session"
+
+    if [ -n "$todo" ] && [ "$(tmux show -pqv -t "$pane" @todo 2>/dev/null || true)" != "$todo" ]; then
+        tmux set -p -t "$pane" @todo "$todo"
+        say "@todo set again: $todo"
+    fi
+
+    deliver "$runtime" "$sname"
+    say "done: kick-off delivered${sname:+ (name: $sname)}"
+}
+
+# ── The call: checks, then the successor or the helper ─────────────────────────────────
+
+# check_call — what agent-refresh refuses at once, in the session's turn, so it can still fix it
+check_call() {
+    [ -n "$prompt" ] || { echo "agent-refresh: --prompt <kick-off> is required" >&2; usage >&2; exit 1; }
+    [ -s "$prompt" ] || die 1 "the kick-off $prompt is missing or empty"
+    [ $(( $(date +%s) - $(stat -c %Y "$prompt") )) -le "$MAX_AGE" ] ||
+        die 1 "the kick-off $prompt is over an hour old: write a fresh one"
+    [ -n "$pane" ] || die 1 "no pane: --pane, or run it in the session's own pane"
+    pane_alive "$pane" || die 1 "no pane $pane"
+    runtime=$(agent_pane_engine "$pane")
+    case "$runtime" in
+        claude|codex|muse) ;;
+        *) die 1 "no agent runs in $pane (claude, codex or muse)" ;;
+    esac
+    prompt=$(realpath "$prompt")
+}
+
+# start_successor — --window: a successor in a window of its own (its swarm when this session
+# is a worker), the kick-off once it's up, the card moved to it
+start_successor() {
+    local cur id cwd todo new deadline where
+    if [ -z "$name" ]; then
+        cur=$(session_name "$pane" "$runtime")
+        [ -z "$cur" ] || name=$(next_name "$cur")
+    fi
+    [ -n "$name" ] || die 1 "the session in $pane has no name: give the successor one, --name"
+    id="swarm-$(date +%s)"
+    if [ "$pane" = "${TMUX_PANE:-}" ] && [ -n "${SWARM_ID:-}" ]; then id="$SWARM_ID"; fi
+    cwd=$(tmux display-message -t "$pane" -p '#{pane_current_path}')
+    todo=$(tmux show -pqv -t "$pane" @todo 2>/dev/null || true)
+
+    new=$(swarm-spawn --id "$id" --name "$name" --window --runtime "$runtime" --cwd "$cwd" --loud \
+        ${todo:+--todo "$todo"} | tail -1) || die 1 "swarm-spawn failed"
+    [[ "$new" == %* ]] || die 1 "swarm-spawn gave no pane ($new)"
+
+    # up: its composer ready, and codex or muse named by swarm-spawn's launcher (swarm-name)
+    deadline=$((SECONDS + BOOT_TIMEOUT))
+    until [ "$(agent-detect --pane "$new" 2>/dev/null)" = idle ] &&
+        { [ "$runtime" = claude ] || [ "$(session_name "$new" "$runtime")" = "$name" ]; }; do
+        [ "$SECONDS" -lt "$deadline" ] || die 1 "the successor $name ($new) wasn't up within ${BOOT_TIMEOUT}s: paste $prompt there"
+        sleep "$POLL"
+    done
+    agent-inject "$new" "$prompt" --if-composer-empty || die 1 "the kick-off wasn't pasted into $new: paste $prompt there"
+
+    [ -z "$todo" ] || tmux set -p -u -t "$pane" @todo
+    where=$(tmux display-message -t "$new" -p '#{session_name}:#{window_index}')
+    echo "agent-refresh: successor $name in $where ($new) has the kick-off; close this session when you like"
+}
+
+# schedule_helper — the same pane: refused while a background shell runs or a refresh is
+# pending; else the helper (--drive), detached inside this process tree, on a copy of the kick-off
+schedule_helper() {
+    local bg pending stamp copy
+    bg=$(background_shells "$pane")
+    [ -z "$bg" ] || die 3 "a background shell runs in $pane ($bg): stop it (or wait for it) first; its end notice would land in the fresh session"
+    mkdir -p "$DIR"
+    pending="$DIR/pending-${pane#%}"
+    if [ -e "$pending" ] && [ $(( $(date +%s) - $(stat -c %Y "$pending") )) -le $((timeout + 300)) ]; then
+        die 3 "a refresh is already pending for $pane (log: $(cat "$pending"))"
+    fi
+
+    stamp=$(date +%Y%m%d-%H%M%S)
+    log="$DIR/${pane#%}-$stamp.log"
+    copy="$DIR/${pane#%}-$stamp.kickoff.md"
+    cp "$prompt" "$copy"
+    echo "$log" > "$pending"
+    # forked into a session of its own, so the turn's end doesn't take it: setsid -f, else the
+    # same through python (macOS has no setsid(1))
+    local detach=(setsid -f)
+    command -v setsid >/dev/null || detach=(python3 -c 'import os, sys
+if os.fork():
+    os._exit(0)
+os.setsid()
+os.execvp(sys.argv[1], sys.argv[1:])')
+    "${detach[@]}" "${BASH_SOURCE[0]}" --drive --pane "$pane" --prompt "$copy" --timeout "$timeout" --log "$log" \
+        >> "$log" 2>&1 < /dev/null
+    echo "agent-refresh: $pane restarts once this turn ends: $(restart_command "$runtime"), then the kick-off (log: $log)"
+}
+
+if $drive; then
+    drive
+    exit 0
+fi
+
+check_call
+if $window; then
+    start_successor
+else
+    schedule_helper
+fi

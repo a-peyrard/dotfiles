@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""agent-muse-hooks — install our agent-session hooks into muse's settings.json, keeping the rest.
+
+Usage: agent-muse-hooks [--dry-run] [--remove] [--template FILE] [--settings FILE]
+       agent-muse-hooks --apply [--remove] [--template FILE] [--settings FILE]
+       agent-muse-hooks -h | --help
+
+Muse reads its hooks from the "hooks" key of ~/.config/muse/settings.json, beside its other
+settings, in codex's shape: event → matcher groups → handlers. Ours come from a template,
+~/.config/agent-sessions/muse-hooks.json, whose commands start with ~/: they're written with this
+host's home, since muse runs a command as is. So one template serves the devservers (their sync
+carries ~/.config, and they share a home) and the laptop, whose home differs (run it there).
+
+  --dry-run          the default: print what --apply would change; writes nothing
+  --apply            write settings.json: our groups out, the template's in; every other key
+                     and the other tools' hooks kept; the old file kept as
+                     settings.json.bak-<YYYYmmdd-HHMMSS>. Nothing to change: nothing written
+  --remove           take our hooks out instead of installing them
+  --template FILE    default ~/.config/agent-sessions/muse-hooks.json
+  --settings FILE    default ~/.config/muse/settings.json (start muse once to make it)
+
+Ours: a handler whose program is named like one the template runs (agent-state, agent-notify),
+wherever it lives. The merge is agent-codex-hooks's, loaded from beside this file.
+
+Exit: 0 done or nothing to do, 1 a file that can't be read or isn't hooks JSON, 2 usage.
+Tests: agent-muse-hooks-test.
+"""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import socket
+import sys
+from pathlib import Path
+
+HOME = Path.home()
+TEMPLATE = HOME / ".config/agent-sessions/muse-hooks.json"
+SETTINGS = HOME / ".config/muse/settings.json"
+USAGE = __doc__.split("\n\n", 2)[1]
+
+
+def codex_hooks():
+    """agent-codex-hooks as a module: from the folder this file was run from (a link's own
+    folder, ~/.local/bin), else its target's."""
+    for folder in dict.fromkeys([Path(os.path.abspath(__file__)).parent, Path(os.path.realpath(__file__)).parent]):
+        path = folder / "agent-codex-hooks"
+        if path.is_file():
+            loader = importlib.machinery.SourceFileLoader("agent_codex_hooks", str(path))
+            module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+            loader.exec_module(module)
+            return module
+    sys.exit("agent-muse-hooks: no agent-codex-hooks beside it (it holds the merge)")
+
+
+def with_home(template):
+    """The template with each command's leading ~/ made this home's."""
+    for groups in template["hooks"].values():
+        for g in groups:
+            for h in g["hooks"]:
+                if h["command"].startswith("~/"):
+                    h["command"] = str(HOME) + h["command"][1:]
+    return template
+
+
+def load_settings(path, ch):
+    """muse's settings, checked: a JSON object whose hooks, if any, are hooks JSON."""
+    try:
+        data = json.loads(Path(path).read_text())
+    except FileNotFoundError:
+        raise ch.BadFile(f"{ch.tilde(path)}: no such file (start muse once, or give --settings)")
+    except (OSError, ValueError) as e:
+        raise ch.BadFile(f"{ch.tilde(path)}: {e}")
+    if not isinstance(data, dict):
+        raise ch.BadFile(f"{ch.tilde(path)}: not a JSON object")
+    if "hooks" in data:
+        ch.load_hooks(path, missing_ok=False)  # the same check as codex's hooks.json
+    return data
+
+
+def usage_error(message):
+    print(f"agent-muse-hooks: {message}\n\n{USAGE}", file=sys.stderr)
+    return 2
+
+
+def main(argv):
+    apply = remove = False
+    template, path = TEMPLATE, SETTINGS
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a in ("-h", "--help"):
+            print(__doc__.split("\n\n", 1)[1].rstrip())
+            return 0
+        if a == "--apply":
+            apply = True
+        elif a == "--dry-run":
+            apply = False
+        elif a == "--remove":
+            remove = True
+        elif a == "--template" and args:
+            template = Path(args.pop(0)).expanduser()
+        elif a == "--settings" and args:
+            path = Path(args.pop(0)).expanduser()
+        else:
+            return usage_error(f"unknown argument, or a flag without its value: {a}")
+
+    ch = codex_hooks()
+    try:
+        tmpl = with_home(ch.load_hooks(template, missing_ok=False))
+        current = load_settings(path, ch)
+    except ch.BadFile as e:
+        print(f"agent-muse-hooks: {e}", file=sys.stderr)
+        return 1
+    new, tools = ch.merge({**current, "hooks": current.get("hooks", {})}, tmpl, remove)
+
+    # What changes; the dry run stops there
+    print(f"agent-muse-hooks · {socket.gethostname()} · {'remove' if remove else 'install'}"
+          + ("" if apply else " · dry run (nothing written)"))
+    if not remove:
+        print(f"  template       {ch.tilde(template)}")
+    if new == current or (not current.get("hooks") and not new["hooks"]):
+        print(f"nothing to do: {ch.tilde(path)} " + ("has none of our hooks" if remove else "has the template's hooks"))
+        return 0
+    n = ch.report(current, new, tools, path, True, label="settings.json")
+    if not apply:
+        print(f"\n{n} change(s): run agent-muse-hooks " + ("--remove --apply" if remove else "--apply"))
+        return 0
+
+    backup = ch.write(path, new)
+    print(f"\nwrote {ch.tilde(path)}" + (f" (the old one: {ch.tilde(backup)})" if backup else "")
+          + ("" if remove else "; muse's next session runs them"))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

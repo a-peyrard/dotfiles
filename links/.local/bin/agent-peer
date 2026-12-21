@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""agent-peer — post into a local claude session's own inbox, outside its composer.
+
+Usage: agent-peer post --pane %N [--priority next|now|later] [--wait S] <file|->
+       agent-peer find --pane %N
+       agent-peer delivered --pane %N --uuid U
+       agent-peer -h | --help
+
+  post       send the text (a file, or - for stdin) to the claude session in pane %N, through
+             the inbox its SendMessage tool uses: his composer is never touched, an open dialog
+             only delays it, a busy session takes it inside its running turn (priority next,
+             the default), an idle one starts a turn. Prints the uuid sent. --wait S: wait up
+             to S seconds until its transcript holds that uuid (delivered).
+  find       print the session in pane %N as JSON: pid, session_id, name, status (busy, idle,
+             waiting), mode (its permission mode, from its transcript), socket, transcript.
+  delivered  exit 0 when the transcript of the session in pane %N holds an entry with uuid U.
+
+This host only (a pane on another host: tmux-remote exec <alias> agent-peer …). The record,
+the key and the transcript are under $CLAUDE_CONFIG_DIR, else ~/.claude (agent_peer.py).
+
+Exit (the outcome set swarm-tell shares; none is agent-inject's 4 or 5):
+  0  accepted: its socket took the connection and the post (claude answers nothing, a refused
+     token included: --wait, the uuid in its transcript, is the proof: observed)
+  1  usage; delivered: the uuid isn't there
+  2  no session: no claude session in that pane
+  3  unreachable: nothing went (no socket, connect refused, no key of its process): resend is
+     safe
+  6  held: it runs in bypassPermissions and would hold the post for approval: nothing sent
+  7  uncertain (--wait): accepted, not observed in time (a dialog open, a long tool call):
+     claude keeps it queued; don't resend
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import agent_peer  # noqa: E402
+
+EXIT_OF = agent_peer.EXIT_OF
+EXIT_USAGE = 1
+
+
+class Parser(argparse.ArgumentParser):
+    """Usage errors exit 1: argparse's 2 is the outcome set's "no session"."""
+
+    def error(self, message: str) -> None:
+        self.exit(EXIT_USAGE, f"{self.prog}: {message}\n")
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    parser = Parser(prog="agent-peer", add_help=False)
+    parser.add_argument("command", choices=("post", "find", "delivered"))
+    parser.add_argument("--pane", required=True)
+    parser.add_argument("--priority", choices=agent_peer.PRIORITIES, default="next")
+    parser.add_argument("--wait", type=float, default=0)
+    parser.add_argument("--uuid")
+    parser.add_argument("file", nargs="?")
+    return parser.parse_args(argv)
+
+
+def read_text(source: str | None) -> str:
+    if source in (None, "-"):
+        return sys.stdin.read()
+    try:
+        return Path(source).read_text()
+    except OSError as e:
+        raise SystemExit(f"agent-peer: can't read {source}: {e.strerror}") from e
+
+
+def cmd_post(args: argparse.Namespace, peer: agent_peer.Peer) -> int:
+    uuid = agent_peer.post(peer, read_text(args.file).rstrip("\n"), args.priority, args.uuid)
+    print(uuid)
+    if args.wait and not agent_peer.wait_delivered(peer, uuid, args.wait):
+        print(
+            f"accepted, not observed within {args.wait:g}s: queued in {peer.name or peer.pid}'s "
+            "own queue (a dialog open, or a long tool call); don't resend",
+            file=sys.stderr,
+        )
+        return EXIT_OF[agent_peer.UNCERTAIN]
+
+    return 0
+
+
+def main(argv: list[str]) -> int:
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 1
+    args = parse(argv)
+
+    try:
+        peer = agent_peer.find_by_pane(args.pane)
+        if args.command == "find":
+            print(peer.as_json())
+            return 0
+        if args.command == "delivered":
+            return 0 if args.uuid and agent_peer.delivered(peer, args.uuid) else 1
+        return cmd_post(args, peer)
+    except agent_peer.NoSessionError as e:
+        print(f"agent-peer: {e}", file=sys.stderr)
+        return EXIT_OF[agent_peer.NO_SESSION]
+    except agent_peer.HeldError as e:
+        print(f"agent-peer: nothing sent: {e}", file=sys.stderr)
+        return EXIT_OF[agent_peer.HELD]
+    except agent_peer.InboxError as e:
+        print(f"agent-peer: {e}", file=sys.stderr)
+        return EXIT_OF[agent_peer.UNREACHABLE]
+    except agent_peer.UncertainError as e:
+        print(f"agent-peer: {e}; don't resend", file=sys.stderr)
+        return EXIT_OF[agent_peer.UNCERTAIN]
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

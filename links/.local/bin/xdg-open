@@ -1,0 +1,12 @@
+#!/bin/sh
+# xdg-open shim for devservers: open http(s) URLs in the Mac browser via devbridge.
+# Other targets (files, mailto:) are unsupported here — fail loudly.
+case "$1" in
+    http://*|https://*)
+        # wait for the Mac's answer (10 s at most), so a failure says so (sent and forgotten, the
+        # Mac's missing open-url handler went unseen from 2026-10-28 to 11-12)
+        timeout 10 devbridge send open-url "url=$1"; rc=$?
+        [ $rc -eq 124 ] && echo "xdg-open (devbridge shim): the Mac didn't answer within 10 s: $1" >&2
+        exit $rc ;;
+    *) echo "xdg-open (devbridge shim): only http(s) URLs are supported: $1" >&2; exit 1 ;;
+esac

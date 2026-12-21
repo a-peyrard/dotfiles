@@ -1,0 +1,286 @@
+#!/usr/bin/env bash
+# agent-state — Agent state tracking for coding-agent sessions
+# Usage: agent-state [--runtime <name>] <session-start|prompt-submit|pre-tool-use|stop|notification|interrupt|session-end>
+# Reads hook JSON from stdin. Writes state files consumed by agent-status-bar and agent-sessions-tui.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    echo "Usage: agent-state [--runtime <name>] <event>"
+    echo ""
+    echo "Agent state tracking for coding-agent sessions (claude, muse, codex)."
+    echo "Writes JSON state files consumed by agent-status-bar and"
+    echo "agent-sessions-tui."
+    echo ""
+    echo "Events:"
+    echo "  session-start   Initialize state (idle)"
+    echo "  prompt-submit   Mark as working"
+    echo "  pre-tool-use    Update with current tool name"
+    echo "  post-tool-use   Reset to working (no tool)"
+    echo "  stop            Mark as waiting, detect unread transitions"
+    echo "  notification    Handle idle_prompt and other notifications"
+    echo "  interrupt       Mark as idle, no unread (codex: Esc during a turn)"
+    echo "  session-end     Clean up state files"
+    echo ""
+    echo "Options:"
+    echo "  --runtime <name>  Record which harness owns this session, so"
+    echo "                    agent-freeze/agent-thaw can pick the right resume"
+    echo "                    verb. Omit for claude (a file without it is claude's)."
+    echo "                    codex: calls from its side sessions (no transcript, or"
+    echo "                    a pane whose agent isn't codex) are ignored."
+    echo ""
+    echo "Reads hook JSON from stdin. Designed as a Claude Code-style hook."
+    exit 0
+fi
+
+# Optional --runtime <name>: muse session ids are UUIDs, indistinguishable from
+# Claude's, so muse passes this explicitly; claude omits it (agent-freeze reads a
+# file without it as claude's).
+RUNTIME=""
+if [[ "${1:-}" == "--runtime" ]]; then
+    RUNTIME="$2"
+    shift 2
+fi
+
+EVENT="$1"
+input=$(cat)
+
+# Kill switch (per process): AGENT_SESSIONS_HOOKS=0 in the agent's environment.
+[ "${AGENT_SESSIONS_HOOKS:-}" = 0 ] && exit 0
+
+# Fail open, but never silently: every bail leaves a dead letter.
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib" 2>/dev/null || deadletter() { :; }
+bail() { deadletter "$EVENT" "$RUNTIME" "$1"; exit 0; }
+
+# One jq: the session id, the transcript path (F13), the turn's key and its prompt's first line
+# (the turn stamp, T1), one per line (a path may hold spaces)
+{ read -r session_id; read -r transcript_path; read -r turn_key; read -r first_line; } < <(echo "$input" |
+    jq -r '.session_id // "", .transcript_path // "", .prompt_id // .turn_id // "", (.prompt // "" | split("\n")[0])')
+[ -z "$session_id" ] && bail "no session_id in the hook payload"
+
+STATE_BASE="$HOME/.agent-sessions/state"
+CACHE_DIR="/tmp/agent-state-$USER/$session_id"
+
+# ── Tmux detection ───────────────────────────────────────────────────────────
+
+# Cached pane/session for this session_id, written by the first non-hot-path
+# event. Sourced up front so the hot path can use it without forking — muse
+# never supplies TMUX_PANE, so without this its PreToolUse would always bail.
+# A $TMUX_PANE that names another pane wins, and the cache goes: the session was
+# resumed there with its id (codex resume keeps it; a crash left no SessionEnd to
+# clear the cache).
+if [ -f "$CACHE_DIR/tmux-env" ]; then
+    env_pane="${TMUX_PANE:-}"
+    source "$CACHE_DIR/tmux-env"
+    if [ -n "$env_pane" ] && [ "$env_pane" != "$TMUX_PANE" ]; then
+        TMUX_PANE="$env_pane" TMUX_SESSION="" TMUX_SOCKET=""
+        rm -f "$CACHE_DIR/tmux-env"
+    fi
+fi
+
+# tm <tmux args> — tmux (1 s timeout) on the server this session's pane belongs to:
+# $TMUX_SOCKET once the ancestry walk found it on a server bare tmux doesn't reach,
+# else wherever bare tmux goes.
+tm() { timeout 1 tmux ${TMUX_SOCKET:+-S "$TMUX_SOCKET"} "$@"; }
+
+# No `tmux display-message -p` fallback: unscoped, it answers with the pane the user
+# is looking at, not this hook's (N16). The ancestry walk (agent-hooks-lib's
+# resolve_pane_from_ancestry) is the only other source.
+resolve_tmux_pane() {
+    [ -n "$TMUX_PANE" ] && return 0
+    local found
+    found=$(resolve_pane_from_ancestry) || return
+    read -r TMUX_PANE TMUX_SOCKET <<< "$found"
+}
+
+# Not in tmux at all (a claude run by a service, say): not a session of ours and
+# not a failure, so no dead letter.
+# Hot-path events (PreToolUse, UserPromptSubmit) never fork: they rely on the
+# env var, or on the pane cached by SessionStart. Without either, only $TMUX
+# tells tmux from not-tmux.
+case "$EVENT" in
+    pre-tool-use|post-tool-use|prompt-submit)
+        if [ -z "$TMUX_PANE" ]; then
+            [ -n "$TMUX" ] && bail "no tmux pane: \$TMUX set, but no \$TMUX_PANE and none cached"
+            exit 0
+        fi
+        ;;
+    *)
+        rc=0
+        resolve_tmux_pane || rc=$?
+        [ $rc -eq 1 ] && exit 0
+        [ $rc -eq 0 ] || bail "no tmux pane: under a tmux server, but no ancestor is one of its panes"
+        ;;
+esac
+
+# Codex's side sessions (its thread-title generator, a codex run in another agent's pane)
+# fire hooks naming the pane: not ours, and not a failure, so no dead letter.
+[ "$RUNTIME" = codex ] && codex_side_session "$transcript_path" "$CACHE_DIR" && exit 0
+
+# ── Tmux env cache ───────────────────────────────────────────────────────────
+
+load_tmux_env() {
+    # Pane + session name are safe to cache (identity, set once). The server PID
+    # is NOT — caching it sends state to a dead pid dir when a session survives a
+    # tmux server restart (resurrect), making it invisible to the status bar/TUI.
+
+    # TMUX_PID: derive from $TMUX (2nd comma field = live server pid) when we
+    # have it — pure string ops, no fork, hot-path safe, never stale. Otherwise
+    # ask tmux, scoped to our own pane: an unscoped display-message answers for
+    # whatever the attached client is looking at, not for us.
+    if [ -n "$TMUX" ]; then
+        TMUX_PID="${TMUX#*,}"; TMUX_PID="${TMUX_PID%%,*}"
+    fi
+    [[ "$TMUX_PID" =~ ^[0-9]+$ ]] || TMUX_PID=$(tm display-message -t "$TMUX_PANE" -p '#{pid}' 2>/dev/null)
+    [[ "$TMUX_PID" =~ ^[0-9]+$ ]] || bail "no tmux server pid for pane $TMUX_PANE"
+
+    if [ -z "${TMUX_SESSION:-}" ]; then
+        TMUX_SESSION=$(tm display-message -t "$TMUX_PANE" -p '#{session_name}' 2>/dev/null) ||
+            bail "no tmux session name for pane $TMUX_PANE"
+    fi
+
+    if [ -n "$TMUX_SESSION" ] && [ ! -f "$CACHE_DIR/tmux-env" ]; then
+        mkdir -p "$CACHE_DIR"
+        printf 'TMUX_SESSION=%s\nTMUX_PANE=%s\n' "$TMUX_SESSION" "$TMUX_PANE" > "$CACHE_DIR/tmux-env"
+        [ -n "${TMUX_SOCKET:-}" ] && printf 'TMUX_SOCKET=%s\n' "$TMUX_SOCKET" >> "$CACHE_DIR/tmux-env"
+    fi
+}
+
+load_tmux_env
+
+# ── State file helpers ───────────────────────────────────────────────────────
+
+STATE_DIR="$STATE_BASE/$TMUX_PID"
+STATE_FILE="$STATE_DIR/$session_id.json"
+
+UNREAD_LOG="$HOME/.cache/agent-sessions/unread.log"
+
+write_state() {
+    local status="$1" current_tool="${2:-null}"
+    mkdir -p "$STATE_DIR" 2>/dev/null
+    local tmp="${STATE_FILE}.tmp.$$"
+    if ! jq -n \
+        --arg sid "$session_id" \
+        --arg pid "$TMUX_PANE" \
+        --argjson tpid "$TMUX_PID" \
+        --arg ts "$TMUX_SESSION" \
+        --arg st "$status" \
+        --arg ss "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        --arg ct "$current_tool" \
+        --arg rt "$RUNTIME" \
+        --arg tp "$transcript_path" \
+        '{session_id:$sid, pane_id:$pid, tmux_pid:$tpid, tmux_session:$ts,
+          status:$st, status_since:$ss,
+          current_tool:(if $ct == "null" then null else $ct end)}
+         + (if $rt == "" then {} else {runtime:$rt} end)
+         + (if $tp == "" then {} else {transcript_path:$tp} end)' \
+        2>/dev/null > "$tmp" || ! mv "$tmp" "$STATE_FILE"; then
+        rm -f "$tmp"
+        bail "state write failed: $STATE_FILE"
+    fi
+    log_change "$status" "$current_tool"
+}
+
+# log_change <status> <tool> — one transition-log line (F12) when this session's status
+# changes; tools alone don't count. The last status is cached next to tmux-env and read
+# without a fork: this runs on every PreToolUse.
+log_change() {
+    local last="" f="$CACHE_DIR/last-status"
+    [ -f "$f" ] && read -r last < "$f"
+    [ "$1" = "$last" ] && return 0
+    event_log src hook pane "$TMUX_PANE" session "$session_id" runtime "${RUNTIME:-null}" \
+        event "$EVENT" from "${last:-null}" to "$1" tool "$2"
+    { [ -d "$CACHE_DIR" ] || mkdir -p "$CACHE_DIR"; printf '%s\n' "$1" > "$f"; } 2>/dev/null || true
+}
+
+read_prev_status() {
+    [ -f "$STATE_FILE" ] && jq -r '.status // empty' "$STATE_FILE" 2>/dev/null
+}
+
+read_prev_tool() {
+    [ -f "$STATE_FILE" ] && jq -r '.current_tool // empty' "$STATE_FILE" 2>/dev/null
+}
+
+# mark_unread <where> — mark this pane unread (working→idle), under unread.lock (F9): its
+# pane id, which stays with it when its window moves; the log shows <where>, its position
+mark_unread() {
+    unread_edit --arg p "$TMUX_PANE" 'if index($p) then . else . + [$p] end' ||
+        deadletter "$EVENT" "$RUNTIME" "unread.json not updated for $TMUX_PANE (lock busy, or no jq)"
+    echo "$(date +%H:%M:%S) HOOK:stop UNREAD+ $1 (working→idle transition)" >> "$UNREAD_LOG"
+}
+
+resolve_pane_target() {
+    tm display-message -t "$TMUX_PANE" -p '#{session_name}:#{window_index}.#{pane_index}' 2>/dev/null
+}
+
+# ── Event handlers ───────────────────────────────────────────────────────────
+
+case "$EVENT" in
+    session-start)
+        write_state "idle"
+        ;;
+
+    prompt-submit)
+        write_state "working"
+        # who started this turn, for agent-notify on an orchestrator's pane
+        turn_stamp "$session_id" "$turn_key" "$first_line"
+        ;;
+
+    pre-tool-use)
+        tool_name=$(echo "$input" | jq -r '.tool_name // empty')
+        if [ "$tool_name" = "AskUserQuestion" ] || [ "$tool_name" = request_user_input ]; then
+            write_state "waiting" "$tool_name"
+        else
+            write_state "working" "$tool_name"
+        fi
+        ;;
+
+    post-tool-use)
+        write_state "working"
+        ;;
+
+    stop)
+        prev_status=$(read_prev_status)
+        write_state "waiting"
+        event_log_rotate
+        if [ "$prev_status" = "working" ]; then
+            target=$(resolve_pane_target)
+            mark_unread "${target:-$TMUX_PANE}"
+        fi
+        ;;
+
+    notification)
+        notification_type=$(echo "$input" | jq -r '.notification_type // empty')
+        prev_tool=$(read_prev_tool)
+        if [ "$prev_tool" = "AskUserQuestion" ] || [ "$prev_tool" = "ExitPlanMode" ]; then
+            # Still asking (claude notifies a few seconds after a question opens): the tool is
+            # what tells the bar and agent-inject it waits on the user. Its answer
+            # (PostToolUse) or the turn's end (Stop, also on Esc) clears it.
+            write_state "waiting" "$prev_tool"
+        elif [ "$notification_type" = "idle_prompt" ] && [ -f "$STATE_FILE" ]; then
+            prev_status=$(jq -r '.status // empty' "$STATE_FILE" 2>/dev/null)
+            if [ "$prev_status" = "working" ]; then
+                write_state "acknowledged" "$notification_type"
+            else
+                write_state "waiting" "$notification_type"
+            fi
+        else
+            write_state "waiting" "$notification_type"
+        fi
+        ;;
+
+    interrupt)
+        write_state "idle"
+        ;;
+
+    session-end)
+        log_change "ended" "null"
+        rm -f "$STATE_FILE"
+        rm -rf "$CACHE_DIR"
+        ;;
+
+    *)
+        bail "unknown event"
+        ;;
+esac
+
+exit 0

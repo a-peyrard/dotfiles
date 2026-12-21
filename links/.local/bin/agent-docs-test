@@ -1,0 +1,96 @@
+#!/usr/bin/env bash
+# agent-docs-test — the shipped skills show commands that exist, with flags they accept (F19)
+#
+# Usage: agent-docs-test              Run all scenarios
+#        agent-docs-test <name>       Run a specific scenario
+#        agent-docs-test --list       List available scenarios
+#
+# The skills agent-sync ships (the manifest's .claude/skills/<name>/, every .md in them, a link to
+# ~/.agents/skills/<name> followed) are
+# what agents read to drive the tools: a renamed flag or tool there fails silently. For
+# each command of ours a doc shows (swarm-*, debate-*, agent-*, tmux-remote), cut at
+# | ; & ` ): every --flag after it must appear in that tool's --help, and a name that isn't
+# a tool here, followed by a flag, is a missing command. Prose mentions without a flag
+# (agent-session, debate-summary.md) are not commands.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+
+# doc_problems <bin> <doc>... — one line per problem: "<doc>: <tool> <flag> unknown" or
+# "<doc>: no command <name>"
+doc_problems() {
+    local bin="$1" doc tool rest flag help; shift
+    for doc in "$@"; do
+        grep -oE '(^|[ `(])((swarm|debate|agent)-[a-z-]+|tmux-remote)( [^`|;&)]*)?' "$doc" |
+        sed -E 's/^[ `(]//' | while read -r tool rest; do
+            if [ ! -x "$bin/$tool" ]; then
+                if grep -qE -- '(^| )--[a-z]' <<< "$rest"; then echo "$doc: no command $tool"; fi
+                continue
+            fi
+            help=$("$bin/$tool" --help 2>&1 || true)
+            for flag in $(grep -oE -- '--[a-z][a-z-]*' <<< "$rest" | sort -u); do
+                grep -qF -- "$flag" <<< "$help" || echo "$doc: $tool $flag unknown"
+            done
+        done
+    done
+}
+
+scenario_the_checker_finds_a_stale_flag_and_a_missing_command() {
+    echo "Scenario: the checker itself: a flag the tool doesn't know and a missing command are found; prose names and known flags are not"
+
+    # given: a tool knowing --id and --name; a doc using it right, with a stale flag, a
+    # missing command, and prose
+    T="$(mktemp -d)"
+    printf '#!/bin/bash\necho "Usage: swarm-x --id <id> --name <n>"\n' > "$T/swarm-x"; chmod +x "$T/swarm-x"
+    cat > "$T/doc.md" <<'EOF'
+Run `swarm-x --id a --name b`, then `swarm-x --id a --gone 1 | tee log`.
+Or `swarm-missing --id a`. The agent-session tooling writes debate-summary.md.
+EOF
+
+    # when
+    local out
+    out=$(doc_problems "$T" "$T/doc.md")
+
+    # then
+    check "the stale flag (got: $out)" 'grep -qx "$T/doc.md: swarm-x --gone unknown" <<< "$out"'
+    check "the missing command" 'grep -qx "$T/doc.md: no command swarm-missing" <<< "$out"'
+    check "nothing else: known flags, the piped part, prose" '[ "$(grep -c . <<< "$out")" -eq 2 ]'
+}
+
+scenario_the_shipped_skills_use_real_commands_and_flags() {
+    echo "Scenario: the skills the manifest ships (every .md in them) only show commands that exist here, with flags they accept"
+
+    # given
+    local docs=() d f
+    for d in $(sed -n 's#^\.claude/skills/\([^/]*\)/$#\1#p' "$BIN_DIR/agent-tooling.manifest"); do
+        docs+=("$HOME/.claude/skills/$d/SKILL.md")
+        # the trailing /: since the agents layout ~/.claude/skills/<name> is a link to ~/.agents/skills/<name>
+        while IFS= read -r f; do docs+=("$f"); done < <(find "$HOME/.claude/skills/$d/" -mindepth 2 -name '*.md' 2>/dev/null | sort)
+    done
+
+    # when
+    local out
+    out=$(doc_problems "$BIN_DIR" "${docs[@]}")
+
+    # then
+    local shipped unchecked=""
+    shipped=$(sed -n 's#^\.claude/skills/\([^/]*\)/$#\1#p' "$BIN_DIR/agent-tooling.manifest")
+    for d in $shipped; do
+        printf '%s\n' "${docs[@]}" | grep -q "/skills/$d/" || unchecked="$unchecked $d"
+    done
+    check "every skill the manifest ships is checked (unchecked:${unchecked:- none})" '[ -z "$unchecked" ]'
+    check "every doc present" 'for d in "${docs[@]}"; do [ -f "$d" ] || exit 1; done'
+    local all=0
+    for d in $shipped; do all=$((all + $(find -L "$HOME/.claude/skills/$d" -name "*.md" 2>/dev/null | wc -l))); done
+    check "every .md in them, behind a link too (${#docs[@]} of $all)" '[ "${#docs[@]}" -eq "$all" ]'
+    check "they name commands (not a vacuous pass)" \
+        '[ "$(cat "${docs[@]}" | grep -oE "(swarm|debate)-[a-z-]+ --[a-z]" | wc -l)" -gt 10 ]'
+    check "no problems (got: ${out:-none})" '[ -z "$out" ]'
+}
+
+run_suite "agent-docs tests" "$@"

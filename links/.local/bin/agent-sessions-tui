@@ -1,0 +1,1265 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["textual>=1.0"]
+# ///
+"""
+agent-sessions-tui — ae-inspired TUI for managing concurrent coding-agent sessions in tmux.
+
+Discovers Claude Code, Muse and Codex processes in tmux panes, shows their status in a
+chat-app-like interface, and lets you jump to them or send input.
+"""
+
+from __future__ import annotations
+
+import sys
+
+if len(sys.argv) > 1 and sys.argv[1] in ("--help", "-h"):
+    print("Usage: agent-sessions-tui")
+    print()
+    print("Rich TUI (Textual-based) for managing concurrent agent sessions (claude, muse, codex)")
+    print("in tmux. Shows session status, metrics, and live pane preview.")
+    print()
+    print("Keys:")
+    print("  q          Quit")
+    print("  Enter      Jump to selected session's tmux pane")
+    print("  j/k        Navigate sessions")
+    print("  u          Toggle unread flag")
+    print("  t          Cycle color theme")
+    print("  Tab        Toggle sidebar/preview focus")
+    print("  r          Refresh session list")
+    print("  1-9,a-m    Quick-select session by index")
+    print()
+    print("Requires: tmux, uv (auto-installs textual dependency)")
+    sys.exit(0)
+
+import json
+import os
+
+# Force true color support — tmux/SSH don't always set COLORTERM
+os.environ.setdefault("COLORTERM", "truecolor")
+
+import re
+import subprocess
+import threading
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from enum import IntEnum
+from pathlib import Path
+
+from rich.text import Text
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from agent_sessions_common import MEMBER_COMMS, capture_screen, claude_native_status, codex_context_pct, codex_usage, engine_of, muse_context_limits, muse_context_pct, muse_transcript, muse_usage, newest_state_by_pane, pane_status, screen_history, unread_panes, update_unread
+from textual import events, work
+from textual.app import App, ComposeResult
+from textual.binding import Binding
+from textual.containers import Horizontal, Vertical
+from textual.css.query import NoMatches
+from textual.widgets import ListItem, ListView, RichLog, Static
+
+
+# ── Theme ──────────────────────────────────────────────────────────────────────
+
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+
+class Status(IntEnum):
+    NEEDS_INPUT = 1
+    WORKING = 2
+    IDLE = 3
+
+
+@dataclass(frozen=True)
+class Theme:
+    name: str
+    bg: str            # base background (cards, sidebar, screen)
+    surface: str       # elevated surfaces (title bar, key bar)
+    border: str        # borders, separators
+    text: str          # primary text
+    text_dim: str      # secondary/dim text
+    primary: str       # accent color (keybindings, title icon)
+    highlight_bg: str  # selected card background
+    highlight_bar: str # left bar on selected card
+    attention: str     # needs-input text color
+    attention_bg: str  # needs-input card background
+    unread_bg: str     # unread card background
+    unread_dot: str    # unread dot color
+    working: str       # working status color
+    idle: str          # idle status color
+    hover: str         # card hover background
+
+
+THEMES: dict[str, Theme] = {
+    "Phosphor": Theme(
+        name="Phosphor", bg="#101014", surface="#181820", border="#303040",
+        text="#ccccd6", text_dim="#787d87", primary="#00ff88",
+        highlight_bg="#122850", highlight_bar="#4285f4",
+        attention="#9ea6e3", attention_bg="#3d1014",
+        unread_bg="#302010", unread_dot="#ff7b3a",
+        working="#d77757", idle="#507850", hover="#16161d",
+    ),
+    "Tokyo Night": Theme(
+        name="Tokyo Night", bg="#1a1b26", surface="#24283b", border="#3b4261",
+        text="#c0caf5", text_dim="#565f89", primary="#7aa2f7",
+        highlight_bg="#283457", highlight_bar="#7aa2f7",
+        attention="#bb9af7", attention_bg="#2a1f3a",
+        unread_bg="#252a3a", unread_dot="#e0af68",
+        working="#ff9e64", idle="#9ece6a", hover="#1f2335",
+    ),
+    "Catppuccin": Theme(
+        name="Catppuccin", bg="#1e1e2e", surface="#313244", border="#45475a",
+        text="#cdd6f4", text_dim="#6c7086", primary="#cba6f7",
+        highlight_bg="#45475a", highlight_bar="#cba6f7",
+        attention="#f5c2e7", attention_bg="#302030",
+        unread_bg="#2a2a3a", unread_dot="#fab387",
+        working="#fab387", idle="#a6e3a1", hover="#262637",
+    ),
+    "Gruvbox": Theme(
+        name="Gruvbox", bg="#282828", surface="#3c3836", border="#504945",
+        text="#ebdbb2", text_dim="#928374", primary="#fabd2f",
+        highlight_bg="#504945", highlight_bar="#fabd2f",
+        attention="#d3869b", attention_bg="#3c1f1f",
+        unread_bg="#3c3428", unread_dot="#fe8019",
+        working="#fe8019", idle="#b8bb26", hover="#32302f",
+    ),
+    "Nord": Theme(
+        name="Nord", bg="#2e3440", surface="#3b4252", border="#4c566a",
+        text="#eceff4", text_dim="#7b88a1", primary="#88c0d0",
+        highlight_bg="#434c5e", highlight_bar="#88c0d0",
+        attention="#b48ead", attention_bg="#3a2e3a",
+        unread_bg="#343a48", unread_dot="#ebcb8b",
+        working="#d08770", idle="#a3be8c", hover="#353c4a",
+    ),
+    "Dracula": Theme(
+        name="Dracula", bg="#282a36", surface="#44475a", border="#6272a4",
+        text="#f8f8f2", text_dim="#6272a4", primary="#bd93f9",
+        highlight_bg="#44475a", highlight_bar="#bd93f9",
+        attention="#ff79c6", attention_bg="#3a2030",
+        unread_bg="#303040", unread_dot="#ffb86c",
+        working="#ffb86c", idle="#50fa7b", hover="#2e3044",
+    ),
+    "Rosé Pine": Theme(
+        name="Rosé Pine", bg="#191724", surface="#1f1d2e", border="#403d52",
+        text="#e0def4", text_dim="#6e6a86", primary="#ebbcba",
+        highlight_bg="#26233a", highlight_bar="#ebbcba",
+        attention="#c4a7e7", attention_bg="#2a1828",
+        unread_bg="#221f30", unread_dot="#f6c177",
+        working="#f6c177", idle="#9ccfd8", hover="#1e1b2a",
+    ),
+}
+
+# Active theme — module-level reference used by all rendering code
+T: Theme = THEMES["Phosphor"]
+
+
+def _status_meta() -> dict["Status", tuple[str, str]]:
+    return {
+        Status.NEEDS_INPUT: ("●", T.attention),
+        Status.WORKING:     ("●", T.idle),  # green dot, same as tmux statusline
+        Status.IDLE:        ("",  T.idle),   # no icon for idle
+    }
+
+
+# ── Data Types ─────────────────────────────────────────────────────────────────
+
+# Quick-select keys: 1-9 then letters (avoiding q,r,u,p,j,k,tab bindings)
+_QUICK_SELECT = "123456789asdfghlzxcvbnm"
+
+@dataclass
+class Session:
+    target: str       # tmux pane target, e.g. "0:1.0"
+    pane_id: str      # tmux pane id, e.g. "%5"
+    name: str
+    status: Status
+    context_pct: str = ""
+    cost: str = ""
+    turns: str = ""
+    preview_lines: list[str] = field(default_factory=list)
+    current_tool: str = ""
+    claude_pid: int = 0
+    engine: str = "claude"  # "claude" | "muse" | "codex"
+
+
+# ── Discovery & Status Detection ──────────────────────────────────────────────
+
+
+def _run(cmd: list[str], timeout: float = 5.0) -> str:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout
+    except (subprocess.TimeoutExpired, FileNotFoundError):
+        return ""
+
+
+def _get_self_pane() -> str:
+    return _run(["tmux", "display-message", "-p", "#{session_name}:#{window_index}.#{pane_index}"]).strip()
+
+
+def _extract_metrics(captured: str) -> tuple[str, str, str]:
+    ctx = cost = turns = ""
+    if m := re.search(r"🧠\s*(\d+%)", captured):
+        ctx = m.group(1)
+    if m := re.search(r"💰\s*\$([0-9.]+)", captured):
+        cost = f"${m.group(1)}"
+    if m := re.search(r"💬\s*(\d+)", captured):
+        turns = m.group(1)
+    return ctx, cost, turns
+
+
+# Muse's and codex's metrics come from their transcript (F13; codex: the rollout its hooks
+# name, README step 13): transcript path → its reader's last result, so each refresh reads only
+# what was appended.
+_TRANSCRIPT_USAGE: dict = {}
+
+
+def _transcript_metrics(engine: str, hook_state) -> tuple[str, str, str]:
+    """Context % (codex: as its /status counts it) and turns from the session's transcript; no
+    cost (neither shows one)."""
+    if engine == "muse":
+        path = muse_transcript(hook_state)
+        read, pct_of = muse_usage, lambda usage: muse_context_pct(usage, muse_context_limits())
+    elif engine == "codex":
+        path = (hook_state or {}).get("transcript_path")
+        read, pct_of = codex_usage, codex_context_pct
+    else:
+        raise ValueError(f"no transcript reader for {engine!r}")
+    if not path:
+        return "", "", ""
+
+    usage = _TRANSCRIPT_USAGE[path] = read(path, _TRANSCRIPT_USAGE.get(path)) or {}
+    pct = pct_of(usage)
+    return (f"{pct}%" if pct is not None else ""), "", (str(usage["turns"]) if usage.get("turns") else "")
+
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+# codex titles its pane "[spinner ][[ ! ] Action Required | ]<thread title> | <project>"
+# (agent-hooks-lib's session_title, README § 3.3): its card shows the thread title, or the
+# project alone before it has one
+_CODEX_TITLE = re.compile(r"^[⠀-⣿]*\s*(?:\[ [.!] \] Action Required \| )?(.*?)(?: \| [^|]*)?$")
+
+
+def _strip_ansi(s: str) -> str:
+    return _ANSI_RE.sub("", s)
+
+
+from rich.style import Style as RichStyle
+
+
+def _clean_ansi_bg(text: Text) -> Text:
+    """Remove dark/gray backgrounds from parsed Text, keep colorful ones.
+
+    Works at the Rich style level so compound ANSI sequences are handled correctly.
+    """
+    new_spans = []
+    for span in text._spans:
+        style = span.style
+        if isinstance(style, str):
+            new_spans.append(span)
+            continue
+        if style.bgcolor:
+            try:
+                tc = style.bgcolor.get_truecolor()
+                r, g, b = tc.red, tc.green, tc.blue
+                if max(r, g, b) < 50 and (max(r, g, b) - min(r, g, b)) < 25:
+                    # Dark gray/black — strip the background, keep everything else
+                    style = RichStyle(
+                        color=style.color, bold=style.bold, dim=style.dim,
+                        italic=style.italic, underline=style.underline,
+                        overline=style.overline, strike=style.strike,
+                        blink=style.blink, reverse=style.reverse,
+                    )
+            except (AttributeError, TypeError):
+                pass
+        new_spans.append(span._replace(style=style))
+    text._spans = new_spans
+    return text
+
+
+def _is_chrome(line: str) -> bool:
+    """Detect tmux status bar, INSERT mode, bell notification lines."""
+    return bool(re.search(r"🧠|💰|💬|-- INSERT --|🔔", _strip_ansi(line)))
+
+
+_STATUS = {"working": Status.WORKING, "needs_input": Status.NEEDS_INPUT, "idle": Status.IDLE}
+
+
+def discover_sessions(self_pane: str, prev: dict[str, Session] | None = None) -> list[Session]:
+    pane_output = _run(
+        ["tmux", "list-panes", "-a", "-F",
+         "#{session_name}:#{window_index}.#{pane_index}\t#{pane_pid}\t#{pane_title}\t#{pane_id}"]
+    )
+    if not pane_output.strip():
+        return []
+
+    prev = prev or {}
+
+    # Batch: get all child processes in one ps call
+    pane_infos = []
+    pane_pids = set()
+    for line in pane_output.strip().splitlines():
+        parts = line.split("\t", 3)
+        if len(parts) < 4:
+            continue
+        target, pane_pid_str, title, pane_id = parts
+        if target == self_pane:
+            continue
+        pane_infos.append((target, pane_pid_str, title, pane_id))
+        pane_pids.add(pane_pid_str)
+
+    if not pane_infos:
+        return []
+
+    ps_output = _run(["ps", "-eo", "pid=,ppid=,comm="])
+    # Build parent→child map for agent processes, then walk to deepest descendant
+    claude_children: dict[str, list[tuple[str, str]]] = {}  # ppid → [(pid, cmd)]
+    for ps_line in ps_output.splitlines():
+        ps_line = ps_line.strip()
+        if not ps_line:
+            continue
+        parts = ps_line.split(None, 2)
+        if len(parts) == 3:
+            pid, ppid, cmd = parts
+            if cmd.rsplit("/", 1)[-1] in MEMBER_COMMS:
+                claude_children.setdefault(ppid, []).append((pid, cmd))
+
+    # For each pane, find the deepest agent descendant
+    child_info: dict[str, tuple[str, str]] = {}  # pane_pid → (deepest_pid, cmd)
+    for pane_pid in pane_pids:
+        if pane_pid not in claude_children:
+            continue
+        pid, cmd = claude_children[pane_pid][0]
+        # Walk down: claude often spawns a child claude, session file is on the inner one
+        while pid in claude_children:
+            pid, cmd = claude_children[pid][0]
+        child_info[pane_pid] = (pid, cmd)
+
+    # Hook state: each pane's newest state file, and its mtime; claude's own status
+    hook_states = newest_state_by_pane()
+    native = claude_native_status({pane_id: pane_pid for _, pane_pid, _, pane_id in pane_infos}, ps_output)
+    history = screen_history()
+    now = datetime.now(timezone.utc).timestamp()
+
+    sessions = []
+    for target, pane_pid_str, title, pane_id in pane_infos:
+        if pane_pid_str not in child_info:
+            continue
+
+        claude_pid_str, child_cmd = child_info[pane_pid_str]
+        engine = engine_of(child_cmd)
+
+        if engine == "codex":
+            name = _CODEX_TITLE.match(title).group(1)
+        else:
+            m = re.match(r"^[✳⠂⠐⠈⠁⠄⠠⠃⠅⠆⠇⠉⠊⠋⠌⠍⠎⠏⠑⠒⠓⠔⠕⠖⠗⠘⠙⠚⠛⠜⠝⠞⠟]+\s+(.*)", title)
+            name = m.group(1) if m else title
+
+        # Its status: pane_status, the bar's way (the bar's screen history included)
+        hook_state, mtime = hook_states.get(pane_id, (None, 0.0))
+        captured = _run(["tmux", "capture-pane", "-t", target, "-p", "-S", "-12"])
+        screen = []
+        def get_screen(p=pane_id, cache=screen):
+            if not cache:
+                cache.append(capture_screen(p))
+            return cache[0]
+        status = _STATUS[pane_status(pane_id, engine, hook_states.get(pane_id), now, get_screen, history,
+                                     native=native.get(pane_id))]
+        current_tool = (hook_state or {}).get("current_tool") or ""
+
+        # claude: its statusline; muse, codex: their transcript
+        ctx = cost = turns = ""
+        if engine == "claude":
+            ctx, cost, turns = _extract_metrics(captured)
+            # Carry over metrics from previous refresh if current capture missed them
+            if not ctx and not cost and not turns and target in prev:
+                p = prev[target]
+                ctx, cost, turns = p.context_pct, p.cost, p.turns
+        elif engine in ("muse", "codex"):
+            ctx, cost, turns = _transcript_metrics(engine, hook_state)
+
+        sessions.append(Session(
+            target=target, pane_id=pane_id, name=name, status=status,
+            context_pct=ctx, cost=cost, turns=turns,
+            preview_lines=[],
+            current_tool=current_tool,
+            claude_pid=int(claude_pid_str),
+            engine=engine,
+        ))
+
+    # Sort by tmux pane order (session:window.pane)
+    def pane_sort_key(s: Session) -> tuple:
+        # (0, n) for numbers, (1, name) for names: a session named 0 and one named by
+        # swarm-spawn --new-session must compare
+        parts = s.target.replace(":", ".").split(".")
+        return tuple((0, int(p)) if p.isdigit() else (1, p) for p in parts)
+
+    sessions.sort(key=pane_sort_key)
+    return sessions
+
+
+# ── Unread Tracking ──────────────────────────────────────────────────────────
+
+
+_CACHE_DIR = Path.home() / ".cache" / "agent-sessions"
+
+_LOG_FILE = _CACHE_DIR / "unread.log"
+_LOG_ENABLED = True
+
+
+def _log(msg: str) -> None:
+    if not _LOG_ENABLED:
+        return
+    try:
+        _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        with open(_LOG_FILE, "a") as f:
+            f.write(f"{datetime.now().strftime('%H:%M:%S')} TUI: {msg}\n")
+    except OSError:
+        pass
+
+
+_THEME_FILE = _CACHE_DIR / "theme.json"
+
+
+def _load_theme_name() -> str:
+    try:
+        return json.loads(_THEME_FILE.read_text()).get("theme", "Phosphor")
+    except (json.JSONDecodeError, OSError):
+        return "Phosphor"
+
+
+def _save_theme_name(name: str) -> None:
+    _CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    _THEME_FILE.write_text(json.dumps({"theme": name}))
+
+
+def _set_theme(name: str) -> None:
+    """Set the active theme globally."""
+    global T
+    T = THEMES.get(name, THEMES["Phosphor"])
+
+
+# Initialize theme from persisted setting
+_set_theme(_load_theme_name())
+
+
+# ── Widgets ────────────────────────────────────────────────────────────────────
+
+
+class SessionCard(ListItem):
+    """Multi-line session card. Uses render() for proper background highlight."""
+
+    DEFAULT_CSS = """
+    SessionCard {
+        height: 6;
+        padding: 0 1;
+    }
+    """
+
+    def __init__(self, session: Session, spinner_frame: int = 0, index: int = 0, unread: bool = False) -> None:
+        super().__init__()
+        self.session = session
+        self._spinner_frame = spinner_frame
+        self._target = session.target
+        self._index = index
+        self._unread = unread
+        self.styles.background = self._card_bg(highlighted=False)
+
+    def _card_bg(self, highlighted: bool) -> str:
+        if highlighted:
+            return T.highlight_bg
+        if self.session.status == Status.NEEDS_INPUT:
+            return T.attention_bg
+        if self._unread and self.session.status == Status.IDLE:
+            return T.unread_bg
+        return T.bg
+
+    def render(self) -> Text:
+        s = self.session
+        icon, color = _status_meta()[s.status]
+        hl = self.highlighted
+        unread = self._unread and s.status != Status.NEEDS_INPUT
+        bar = "▎" if hl else " "
+        bar_style = f"bold {T.highlight_bar}" if hl else ""
+        text = Text()
+
+        # Line 1: top spacing
+        text.append(bar, style=bar_style)
+        text.append("\n")
+
+        # Line 2: bar + index + icon + [unread dot] + name
+        text.append(bar, style=bar_style)
+        text.append(" ")
+
+        if self._index < len(_QUICK_SELECT):
+            text.append(f"{_QUICK_SELECT[self._index]} ", style=T.text_dim)
+
+        if s.status == Status.WORKING:
+            # Blinking green dot — alternate visibility
+            if self._spinner_frame % 6 < 4:
+                text.append("● ", style=f"bold {T.idle}")
+            else:
+                text.append("  ", style="")
+        elif s.status == Status.NEEDS_INPUT:
+            text.append("● ", style=f"bold {T.attention}")
+        elif unread:
+            text.append("● ", style=T.unread_dot)
+        else:
+            text.append("  ", style="")
+
+        name_color = "#ffffff" if hl or unread else T.text
+        text.append(s.name, style=f"bold {name_color}")
+        # Engine badge — Claude is the default and stays unbadged.
+        badge = {"muse": "mu", "codex": "cx"}.get(s.engine)
+        if badge:
+            text.append(f"  {badge}", style=T.primary)
+        text.append("\n")
+
+        # Line 3: bar + status description
+        text.append(bar, style=bar_style)
+        text.append("  ")
+
+        if s.current_tool and s.status == Status.WORKING:
+            text.append(s.current_tool, style=T.text_dim)
+        elif s.status == Status.NEEDS_INPUT:
+            text.append("needs your input", style=T.attention)
+        elif s.status == Status.WORKING:
+            text.append("working...", style=T.text_dim)
+        elif unread:
+            text.append("unread", style=T.unread_dot)
+        else:
+            text.append("idle", style=T.text_dim)
+        text.append(f"  {s.target}", style=T.text_dim)
+        text.append("\n")
+
+        # Line 4: bar + metrics
+        text.append(bar, style=bar_style)
+        text.append("  ")
+        metrics = []
+        if s.context_pct:
+            metrics.append(f"🧠 {s.context_pct}")
+        if s.cost:
+            metrics.append(f"💰 {s.cost}")
+        if s.turns:
+            metrics.append(f"💬 {s.turns}")
+        text.append(" · ".join(metrics) if metrics else "", style=T.text_dim)
+        text.append("\n")
+
+        # Line 5: bottom spacing with bar
+        text.append(bar, style=bar_style)
+
+        return text
+
+    def watch_highlighted(self, value: bool) -> None:
+        """Programmatically set background."""
+        self.styles.background = self._card_bg(value)
+
+    def update_session(self, session: Session, spinner_frame: int, unread: bool | None = None) -> None:
+        self.session = session
+        self._spinner_frame = spinner_frame
+        if unread is not None:
+            self._unread = unread
+        self.styles.background = self._card_bg(self.highlighted)
+        self.refresh()
+
+
+class PreviewPanel(RichLog):
+    """Live mirror of selected session's tmux pane. Auto-scrolls to bottom."""
+
+    DEFAULT_CSS = """
+    PreviewPanel {
+        height: 100%;
+        padding: 0 1;
+        scrollbar-size: 0 0;
+    }
+    """
+
+    _last_text: str = ""
+
+    @staticmethod
+    def _normalize(s: str) -> str:
+        s = re.sub(r"\x1b\[[^a-zA-Z]*[a-zA-Z]", "", s)  # strip ANSI
+        s = re.sub(r".*🔔.*", "", s)  # strip any bell notification line
+        s = re.sub(r"\n\s*\n", "\n", s).strip()  # collapse blank lines
+        return s
+
+    def update_live(self, ansi_content: str) -> None:
+        """Update with raw ANSI content from tmux capture-pane -e."""
+        stripped = self._normalize(ansi_content)
+        if stripped == self._last_text:
+            return
+        self._last_text = stripped
+        self.clear()
+        if not ansi_content.strip():
+            self.write(Text("No output", style=T.text_dim))
+            return
+        text = Text.from_ansi(ansi_content)
+        _clean_ansi_bg(text)
+        self.write(text)
+
+
+
+# ── Main App ───────────────────────────────────────────────────────────────────
+
+
+class SessionTracker(App[None]):
+
+    CSS = """
+    Screen { background: #101014; }
+    #title-bar {
+        dock: top; height: 3;
+        background: #181820; color: #ccccd6;
+        padding: 1 2;
+    }
+    #key-bar {
+        dock: bottom; height: 3;
+        background: #181820; color: #787d87;
+        padding: 1 1;
+    }
+    #main { height: 1fr; }
+    #sidebar {
+        width: 20%;
+        border-right: solid #303040;
+        background: #101014;
+    }
+    #session-list {
+        background: #101014;
+        scrollbar-size: 1 1;
+    }
+    #session-list > ListItem {
+        background: #101014;
+    }
+    #session-list > ListItem.-highlight {
+        background: #122850;
+    }
+    #session-list:focus > ListItem.-highlight {
+        background: #122850;
+    }
+    #session-list > ListItem:hover {
+        background: #16161d;
+    }
+    #preview-container {
+        width: 80%;
+        background: #101014;
+    }
+    """
+
+    ENABLE_COMMAND_PALETTE = False
+
+    BINDINGS = [
+        Binding("q", "quit", "Quit"),
+        Binding("r", "refresh", "Refresh"),
+        Binding("u", "toggle_unread", "Unread"),
+        Binding("t", "toggle_theme", "Theme", show=False),
+        Binding("p", "toggle_palette", "Palette", show=False),
+        Binding("tab", "toggle_focus", "Focus", priority=True),
+        Binding("j", "move_down", "Down", show=False),
+        Binding("k", "move_up", "Up", show=False),
+    ]
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._self_pane = _get_self_pane()
+        self._sessions: list[Session] = []
+        self._session_map: dict[str, Session] = {}
+        self._spinner_frame = 0
+        self._refresh_count = 0
+        self._preview_focused = False
+        self._palette_mode = False
+        self._theme_mode = False
+        self._preview_debounce = None
+        self._stop = threading.Event()
+        # Unread tracking (persisted to disk), by pane id: a mark stays with its pane
+        self._unread_panes: set[str] = unread_panes()
+        self._manual_unread_pane: str | None = None  # prevents dwell from clearing
+        self._read_pending_pane: str | None = None
+        self._read_pending_since: float = 0.0
+
+    def compose(self) -> ComposeResult:
+        yield Static("", id="title-bar")
+        with Horizontal(id="main"):
+            with Vertical(id="sidebar"):
+                yield ListView(id="session-list")
+            yield PreviewPanel(id="preview-container")
+        yield Static("", id="key-bar")
+
+    def on_mount(self) -> None:
+        self._apply_theme()
+        self._do_refresh()
+        self.query_one("#session-list", ListView).focus()
+        self._start_refresh_loop()
+        self.set_interval(0.1, self._tick_spinner)
+        self.set_interval(0.3, self._tick_preview)
+        self.set_interval(0.5, self._tick_dwell)
+
+    def _apply_theme(self) -> None:
+        """Apply the active theme to all widgets programmatically."""
+        try:
+            self.screen.styles.background = T.bg
+            title = self.query_one("#title-bar", Static)
+            title.styles.background = T.surface
+            title.styles.color = T.text
+            key = self.query_one("#key-bar", Static)
+            key.styles.background = T.surface
+            key.styles.color = T.text_dim
+            sidebar = self.query_one("#sidebar")
+            sidebar.styles.background = T.bg
+            sidebar.styles.border_right = ("solid", T.border)
+            lv = self.query_one("#session-list", ListView)
+            lv.styles.background = T.bg
+            preview = self.query_one("#preview-container")
+            preview.styles.background = T.bg
+        except NoMatches:
+            pass
+        self._update_title_bar(len(self._sessions))
+        self._update_key_bar()
+        # Refresh all cards with new theme colors
+        try:
+            lv = self.query_one("#session-list", ListView)
+            for child in lv.children:
+                if isinstance(child, SessionCard):
+                    child.styles.background = child._card_bg(child.highlighted)
+                    child.refresh()
+        except NoMatches:
+            pass
+
+    def _update_title_bar(self, count: int) -> None:
+        text = Text()
+        text.append(" ⚡ ", style=f"bold {T.primary}")
+        text.append("Agent Sessions", style=f"bold {T.text}")
+        if count:
+            text.append(f"  ({count})", style=T.text_dim)
+
+        # Status counts
+        counts: dict[Status, int] = {}
+        for s in self._sessions:
+            counts[s.status] = counts.get(s.status, 0) + 1
+        unread_count = sum(1 for s in self._sessions if s.pane_id in self._unread_panes)
+        # Subtract unread from idle so they don't double-count
+        idle_count = counts.get(Status.IDLE, 0) - unread_count
+        if Status.NEEDS_INPUT in counts:
+            text.append("  ● ", style=f"bold {T.attention}")
+            text.append(f"{counts[Status.NEEDS_INPUT]} needs input", style=T.text_dim)
+        if Status.WORKING in counts:
+            text.append("  ● ", style=f"bold {T.idle}")
+            text.append(f"{counts[Status.WORKING]} working", style=T.text_dim)
+        if unread_count:
+            text.append("  ● ", style=T.unread_dot)
+            text.append(f"{unread_count} unread", style=T.text_dim)
+        if idle_count > 0:
+            text.append(f"  {idle_count} idle", style=T.text_dim)
+        try:
+            self.query_one("#title-bar", Static).update(text)
+        except NoMatches:
+            pass
+
+    def _update_key_bar(self) -> None:
+        text = Text()
+        if self._preview_focused:
+            keys = [("Tab", "Sidebar"), ("↵", "Jump"), ("q", "Back")]
+            text.append(" 🔵 PREVIEW MODE ", style=f"bold {T.highlight_bar}")
+            text.append(" — keys forwarded to session ", style=T.text_dim)
+        else:
+            keys = [("q", "Quit"), ("↵", "Jump"), ("1-9/a-m", "Select"), ("u", "Unread"), ("t", "Theme"), ("Tab", "Preview"), ("r", "Refresh")]
+        for i, (key, label) in enumerate(keys):
+            if self._preview_focused and i == 0:
+                pass  # already added the mode indicator
+            else:
+                if text.plain:
+                    text.append(" · ", style=T.border)
+            text.append(f" {key} ", style=f"bold {T.primary}")
+            text.append(label, style=T.text_dim)
+        try:
+            self.query_one("#key-bar", Static).update(text)
+        except NoMatches:
+            pass
+
+    def _tick_spinner(self) -> None:
+        self._spinner_frame = (self._spinner_frame + 1) % len(SPINNER)
+        # Only update cards for working sessions (lightweight)
+        try:
+            lv = self.query_one("#session-list", ListView)
+            for child in lv.children:
+                if isinstance(child, SessionCard) and child.session.status == Status.WORKING:
+                    child.update_session(child.session, self._spinner_frame)
+        except NoMatches:
+            pass
+
+    @work(thread=True)
+    def _start_refresh_loop(self) -> None:
+        """Background thread: poll every 2s, post results to main thread."""
+        while not self._stop.wait(2.0):
+            try:
+                sessions = discover_sessions(self._self_pane, self._session_map)
+                self.call_from_thread(self._reconcile_list, sessions)
+            except Exception:
+                pass
+
+    def _do_refresh(self) -> None:
+        sessions = discover_sessions(self._self_pane, self._session_map)
+        self._reconcile_list(sessions)
+
+    def _reconcile_list(self, sessions: list[Session]) -> None:
+        if self._palette_mode or self._theme_mode:
+            return
+        self._refresh_count += 1
+        self._sessions = sessions
+        self._session_map = {s.target: s for s in sessions}
+
+        # Reload unread from disk — status-bar is the single writer for additions,
+        # TUI is read-only except for removals (sidebar dwell, manual toggle)
+        self._unread_panes = unread_panes()
+
+        lv = self.query_one("#session-list", ListView)
+
+        # Build map of existing cards by target
+        existing: dict[str, SessionCard] = {}
+        for child in lv.children:
+            if isinstance(child, SessionCard):
+                existing[child._target] = child
+
+        new_targets = [s.target for s in sessions]
+        old_targets = list(existing.keys())
+
+        if new_targets == old_targets:
+            # Same sessions in same order — update cards in place (preserves selection)
+            for s in sessions:
+                if s.target in existing:
+                    existing[s.target].update_session(s, self._spinner_frame, unread=s.pane_id in self._unread_panes)
+        else:
+            # Sessions changed — rebuild list
+            selected_target = None
+            if lv.highlighted_child and isinstance(lv.highlighted_child, SessionCard):
+                selected_target = lv.highlighted_child._target
+
+            lv.clear()
+            for i, s in enumerate(sessions):
+                card = SessionCard(s, self._spinner_frame, index=i, unread=s.pane_id in self._unread_panes)
+                card._target = s.target
+                lv.append(card)
+
+            # Restore selection
+            if selected_target and lv.children:
+                for i, child in enumerate(lv.children):
+                    if isinstance(child, SessionCard) and child._target == selected_target:
+                        lv.index = i
+                        break
+            elif lv.children:
+                lv.index = 0
+
+        # Force-refresh the highlighted card's visuals (fixes stale highlight
+        # after switching back from another tmux window)
+        hl_child = lv.highlighted_child
+        if isinstance(hl_child, SessionCard):
+            hl_child.styles.background = hl_child._card_bg(True)
+            hl_child.refresh()
+
+        self._update_title_bar(len(sessions))
+        self._tick_preview()
+
+    def _get_selected_session(self) -> Session | None:
+        lv = self.query_one("#session-list", ListView)
+        child = lv.highlighted_child
+        if isinstance(child, SessionCard):
+            return child.session
+        return None
+
+    def _tick_preview(self) -> None:
+        """Fast poll: live-capture the selected session's pane with ANSI colors."""
+        session = self._get_selected_session()
+        if not session:
+            return
+        try:
+            preview = self.query_one("#preview-container", PreviewPanel)
+        except NoMatches:
+            return
+        # -J joins wrapped lines, -S -200 captures scrollback to fill the preview
+        ansi = _run(["tmux", "capture-pane", "-e", "-p", "-J", "-S", "-200", "-t", session.target])
+        # Trim blank lines from bottom
+        lines = ansi.split("\n")
+        while lines and not _strip_ansi(lines[-1]).strip():
+            lines.pop()
+        # Strip tmux chrome: status bar, INSERT mode, bell notification
+        while lines and _is_chrome(lines[-1]):
+            lines.pop()
+        # Trim any new trailing blanks after stripping
+        while lines and not _strip_ansi(lines[-1]).strip():
+            lines.pop()
+        preview.update_live("\n".join(lines))
+
+    def _tick_dwell(self) -> None:
+        """Check dwell time: mark session as read after ~1.5s of staying on it.
+        Only counts time when the TUI's own window is active (someone is looking)."""
+        # Check if the TUI window is actually visible
+        tui_visible = _run(["tmux", "display-message", "-t", self._self_pane, "-p", "#{window_active}"]).strip() == "1"
+        if not tui_visible:
+            # Nobody looking — reset dwell so it starts fresh when they return
+            self._read_pending_since = 0.0
+            return
+
+        session = self._get_selected_session()
+        if not session:
+            return
+        pane = session.pane_id
+        now = datetime.now(timezone.utc).timestamp()
+        if pane != self._read_pending_pane:
+            # Selection changed — reset dwell timer, clear manual unread protection
+            if self._manual_unread_pane and self._manual_unread_pane != pane:
+                self._manual_unread_pane = None
+            self._read_pending_pane = pane
+            self._read_pending_since = now
+            return
+        if self._read_pending_since == 0.0:
+            # TUI just became visible — start fresh
+            self._read_pending_since = now
+            return
+        if self._manual_unread_pane == pane:
+            return  # manual unread — don't auto-clear
+        if pane not in self._unread_panes:
+            return  # already read
+        elapsed = now - self._read_pending_since
+        if elapsed >= 2.0:
+            self._unread_panes = update_unread(remove={pane})
+            _log(f"UNREAD- {session.target} (dwell 2.0s met in sidebar)")
+            self._refresh_card(pane)
+
+    def _refresh_card(self, pane: str) -> None:
+        """Refresh a single card's unread visual state (the card of that pane id)."""
+        try:
+            lv = self.query_one("#session-list", ListView)
+            for child in lv.children:
+                if isinstance(child, SessionCard) and child.session.pane_id == pane:
+                    child._unread = pane in self._unread_panes
+                    child.styles.background = child._card_bg(child.highlighted)
+                    child.refresh()
+                    break
+        except NoMatches:
+            pass
+
+    def on_list_view_highlighted(self, _event: ListView.Highlighted) -> None:
+        # Live theme preview
+        if self._theme_mode:
+            lv = self.query_one("#session-list", ListView)
+            child = lv.highlighted_child
+            if isinstance(child, ListItem):
+                idx = lv.index
+                theme_names = list(THEMES.keys())
+                if idx is not None and 0 <= idx < len(theme_names):
+                    _set_theme(theme_names[idx])
+                    self._apply_theme()
+            return
+
+        # Reset dwell timer on selection change
+        session = self._get_selected_session()
+        if session:
+            # Clear manual unread protection when navigating away
+            if self._manual_unread_pane and self._manual_unread_pane != session.pane_id:
+                self._manual_unread_pane = None
+            self._read_pending_pane = session.pane_id
+            self._read_pending_since = datetime.now(timezone.utc).timestamp()
+        try:
+            self.query_one("#preview-container", PreviewPanel)._last_text = ""
+        except NoMatches:
+            pass
+        self._tick_preview()
+
+    def action_toggle_focus(self) -> None:
+        self._preview_focused = not self._preview_focused
+        self._update_key_bar()
+        # Visual indicator: change sidebar border color
+        try:
+            sidebar = self.query_one("#sidebar")
+            if self._preview_focused:
+                sidebar.styles.border_right = ("solid", T.highlight_bar)
+            else:
+                sidebar.styles.border_right = ("solid", T.border)
+        except NoMatches:
+            pass
+
+    def on_key(self, event: events.Key) -> None:
+        """Handle enter for both modes, and forward keys in preview mode."""
+        if event.key == "enter":
+            event.prevent_default()
+            event.stop()
+            if self._preview_focused:
+                # Forward enter to the session pane
+                session = self._get_selected_session()
+                if session:
+                    _run(["tmux", "send-keys", "-t", session.target, "Enter"])
+                    self._tick_preview()
+            else:
+                # Jump to pane
+                self.action_jump()
+            return
+
+        # Quick-select: 1-9 then a,s,d,f,g,h,l,z,x,c,v,b,n,m for sessions 10+
+        if not self._preview_focused and event.character and event.character in _QUICK_SELECT:
+            idx = _QUICK_SELECT.index(event.character)
+            lv = self.query_one("#session-list", ListView)
+            if idx < len(lv.children):
+                lv.index = idx
+            event.prevent_default()
+            event.stop()
+            return
+
+        # In preview mode, forward q to the pane instead of quitting
+        if event.key == "q" and self._preview_focused:
+            event.prevent_default()
+            event.stop()
+            session = self._get_selected_session()
+            if session:
+                _run(["tmux", "send-keys", "-t", session.target, "-l", "q"])
+                self._tick_preview()
+            return
+
+        if not self._preview_focused:
+            return
+
+        # Don't forward tab — it exits preview mode
+        if event.key == "tab":
+            return
+
+        session = self._get_selected_session()
+        if not session:
+            return
+        # Map Textual key names to tmux send-keys format
+        key = event.key
+        key_map = {
+            "up": "Up", "down": "Down", "left": "Left", "right": "Right",
+            "escape": "Escape", "backspace": "BSpace", "delete": "DC",
+            "home": "Home", "end": "End", "pageup": "PPage", "pagedown": "NPage",
+            "space": "Space",
+        }
+        if key in key_map:
+            _run(["tmux", "send-keys", "-t", session.target, key_map[key]])
+        elif event.character and len(event.character) == 1:
+            _run(["tmux", "send-keys", "-t", session.target, "-l", event.character])
+        event.prevent_default()
+        event.stop()
+        self._tick_preview()
+
+    def action_move_down(self) -> None:
+        self.query_one("#session-list", ListView).action_cursor_down()
+
+    def action_move_up(self) -> None:
+        self.query_one("#session-list", ListView).action_cursor_up()
+
+    def action_refresh(self) -> None:
+        self._do_refresh()
+
+    def action_toggle_unread(self) -> None:
+        session = self._get_selected_session()
+        if not session:
+            return
+        pane = session.pane_id
+        if pane in self._unread_panes:
+            self._unread_panes = update_unread(remove={pane})
+            self._manual_unread_pane = None
+            _log(f"UNREAD- {session.target} (manual toggle in TUI)")
+        else:
+            self._unread_panes = update_unread(add={pane})
+            _log(f"UNREAD+ {session.target} (manual toggle in TUI)")
+            self._manual_unread_pane = pane
+        self._refresh_card(pane)
+
+    # ── Theme picker ────────────────────────────────────────────────────────
+
+    def action_toggle_theme(self) -> None:
+        self._theme_mode = not self._theme_mode
+        lv = self.query_one("#session-list", ListView)
+        lv.clear()
+        if self._theme_mode:
+            current_idx = 0
+            for i, (name, theme) in enumerate(THEMES.items()):
+                if name == T.name:
+                    current_idx = i
+                static = Static("")   # updated before it is mounted: a fresh item can\'t be queried
+                item = ListItem(static)
+                txt = Text()
+                txt.append("  ", style="")
+                # Color swatch showing key theme colors
+                txt.append("██", style=theme.bg)
+                txt.append("██", style=theme.surface)
+                txt.append("██", style=theme.primary)
+                txt.append("██", style=theme.working)
+                txt.append("██", style=theme.idle)
+                txt.append("██", style=theme.attention)
+                txt.append(f"  {name}", style=f"bold {theme.text}")
+                if name == T.name:
+                    txt.append(" ✓", style=f"bold {theme.primary}")
+                static.update(txt)
+                item.styles.height = 2
+                item.styles.background = theme.bg
+                lv.append(item)
+            if lv.children:
+                lv.index = current_idx
+        else:
+            # Exiting theme mode — persist the current theme
+            _save_theme_name(T.name)
+            self._apply_theme()
+            self._do_refresh()
+
+    # ── Palette preview ─────────────────────────────────────────────────────
+    _PALETTE = [
+        # ── Pastel reds/pinks ──
+        ("#f4a0a0", "pastel rose"),
+        ("#e8a0a0", "dusty pink"),
+        ("#d4908c", "pastel salmon"),
+        ("#c88080", "muted rose"),
+        ("#b87878", "mauve pink"),
+        # ── Pastel oranges/warm ──
+        ("#f4a460", "sandy brown"),
+        ("#e8c890", "champagne"),
+        ("#d0a060", "dusty gold"),
+        ("#c09050", "warm caramel"),
+        ("#b08050", "toffee"),
+        # ── Pastel yellows ──
+        ("#e8d8a0", "pastel butter"),
+        ("#d8c890", "oat"),
+        ("#c8b880", "pastel khaki"),
+        ("#b8a870", "sage gold"),
+        ("#a89868", "dusty wheat"),
+        # ── Pastel greens ──
+        ("#a0d8a0", "pastel mint"),
+        ("#90c890", "soft sage"),
+        ("#80b880", "muted fern"),
+        ("#78a878", "dusty green"),
+        ("#689868", "moss"),
+        # ── Pastel blues ──
+        ("#a0c0e0", "pastel sky"),
+        ("#90b0d0", "powder blue"),
+        ("#80a0c0", "soft steel"),
+        ("#7090b0", "dusty blue"),
+        ("#6080a0", "muted denim"),
+        # ── Pastel purples ──
+        ("#b8a0d0", "pastel lilac"),
+        ("#a890c0", "soft lavender"),
+        ("#9880b0", "dusty violet"),
+        ("#8878a0", "muted plum"),
+        ("#787090", "twilight"),
+        # ── Reds ──
+        ("#ff4444", "bright red"),
+        ("#e63946", "imperial red"),
+        ("#dc3545", "bootstrap red"),
+        ("#cc2936", "crimson"),
+        ("#a4161a", "deep red"),
+        ("#8b0000", "dark red"),
+        ("#ff6b6b", "light coral"),
+        ("#d45d5d", "muted coral"),
+        ("#c75643", "terra cotta"),
+        ("#e07a5f", "burnt sienna"),
+        # ── Oranges ──
+        ("#ff8c00", "dark orange"),
+        ("#ff7b3a", "vivid orange"),
+        ("#e8752a", "burnt orange"),
+        ("#d77757", "current working"),
+        ("#c46530", "rust"),
+        ("#b85c2a", "deep rust"),
+        ("#e09050", "sandy orange"),
+        ("#cc8844", "amber"),
+        ("#b07840", "bronze"),
+        ("#9a6830", "dark bronze"),
+        # ── Yellows ──
+        ("#ffd700", "gold"),
+        ("#ffcc00", "amber yellow"),
+        ("#e6b800", "deep gold"),
+        ("#ccaa00", "dark gold"),
+        ("#b89b00", "antique gold"),
+        ("#ddb040", "honey"),
+        ("#c4a035", "old gold"),
+        ("#aa8820", "dark honey"),
+        ("#e0c060", "wheat"),
+        ("#c0a050", "khaki"),
+        # ── Blues ──
+        ("#4285f4", "google blue"),
+        ("#5b8ab5", "steel blue"),
+        ("#6ea4d4", "sky blue"),
+        ("#3d7cbf", "ocean blue"),
+        ("#2e6da4", "deep sky"),
+        ("#1e5088", "navy blue"),
+        ("#7aa4cc", "powder blue"),
+        ("#5c8aaa", "slate blue"),
+        ("#4a7a9a", "cadet blue"),
+        ("#3a6a8a", "teal blue"),
+        # ── Dark bg-suitable (reds) ──
+        ("#3d1014", "very dark red"),
+        ("#4a1520", "dark wine"),
+        ("#501a1a", "dark maroon"),
+        ("#4a1a30", "dark berry"),
+        ("#201015", "faint ember"),
+        ("#2a1220", "deep ember"),
+        # ── Dark bg-suitable (oranges/yellows) ──
+        ("#201810", "whisper amber"),
+        ("#241a10", "faint bronze"),
+        ("#281c12", "dim amber"),
+        ("#2c1e14", "soft rust bg"),
+        ("#302010", "warm shadow"),
+        ("#1e1a10", "ghost amber"),
+        ("#201c14", "faint khaki"),
+        ("#241e16", "muted sand"),
+        # ── Dark bg-suitable (blues) ──
+        ("#101820", "whisper blue"),
+        ("#101a24", "faint navy"),
+        ("#121c28", "dim steel"),
+        ("#141e2c", "soft dusk"),
+        ("#102030", "deep ocean bg"),
+        ("#122850", "current highlight"),
+    ]
+
+    def action_toggle_palette(self) -> None:
+        self._palette_mode = not self._palette_mode
+        lv = self.query_one("#session-list", ListView)
+        lv.clear()
+        if self._palette_mode:
+            for hex_color, label in self._PALETTE:
+                static = Static("")   # updated before it is mounted: a fresh item can\'t be queried
+                item = ListItem(static)
+                # Render a swatch: colored block + label
+                txt = Text()
+                txt.append("  ████  ", style=f"bold {hex_color}")
+                txt.append(f" {hex_color} ", style=f"bold {T.text}")
+                txt.append(label, style=T.text_dim)
+                static.update(txt)
+                item.styles.height = 2
+                item.styles.background = T.bg
+                lv.append(item)
+            # Also show them as highlight backgrounds
+            lv.append(ListItem(Static(Text("\n── As card backgrounds ──", style=T.text_dim))))
+            for hex_color, label in self._PALETTE[-20:]:
+                static = Static("")   # updated before it is mounted: a fresh item can\'t be queried
+                item = ListItem(static)
+                txt = Text()
+                txt.append(f"  ❓ needs your input  ", style="#ffffff")
+                txt.append(f"  {hex_color} {label}", style=T.text_dim)
+                static.update(txt)
+                item.styles.height = 2
+                item.styles.background = hex_color
+                lv.append(item)
+            if lv.children:
+                lv.index = 0
+        else:
+            self._do_refresh()
+
+    def action_quit(self) -> None:
+        self._stop.set()
+        self.exit()
+
+    def action_jump(self) -> None:
+        session = self._get_selected_session()
+        if not session:
+            return
+        t = session.target
+        s, wp = t.split(":", 1)
+        w = wp.split(".")[0]
+        _run(["tmux", "select-window", "-t", f"{s}:{w}"])
+        _run(["tmux", "select-pane", "-t", t])
+
+
+
+# ── Entry Point ────────────────────────────────────────────────────────────────
+
+if __name__ == "__main__":
+    if not os.environ.get("TMUX"):
+        print("Error: must be run inside tmux")
+        raise SystemExit(1)
+    SessionTracker().run()

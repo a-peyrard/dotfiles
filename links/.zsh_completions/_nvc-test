@@ -1,0 +1,16 @@
+#compdef nvc-test
+
+_nvc-test() {
+    _arguments \
+        '--list[List available scenarios]' \
+        '--help[Show help]' \
+        ':scenario:_nvc_test_scenarios'
+}
+
+_nvc_test_scenarios() {
+    local -a scenarios
+    scenarios=(${(f)"$(nvc-test --list 2>/dev/null | sed '1d; s/^  //')"})
+    _describe 'scenario' scenarios
+}
+
+_nvc-test "$@"

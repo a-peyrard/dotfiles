@@ -1,0 +1,4 @@
+#compdef agent-tower
+
+_arguments '(- *)'{-h,--help}'[show the help]' '(- *)--snapshot[this host'\''s sessions as the tower reads them (JSON)]' \
+    || _message 'no arguments: the tower'

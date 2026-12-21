@@ -1,0 +1,390 @@
+#!/usr/bin/env bash
+# agent-next-test — scenario tests for agent-next (F10, prefix N)
+# Covers: agent-next
+#
+# Usage: agent-next-test              Run all scenarios
+#        agent-next-test <name>       Run a specific scenario
+#        agent-next-test --list       List available scenarios
+#
+# Each scenario is a function named scenario_<name>. `tmux` is a PATH shim
+# (panes from a file, commands logged), and HOME is a temp dir holding the
+# status bar's cache, so your tmux is never touched.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+AN="$BIN_DIR/agent-next"
+
+# Sandbox: $T/bin/tmux (shim), $T/panes (list-panes output), $T/log (tmux
+# calls), $T/home (HOME: .cache/agent-sessions, the bar's dots and the unread marks).
+T=""
+new_sandbox() {
+    T="$(mktemp -d)"
+    mkdir -p "$T/bin" "$T/home/.cache/agent-sessions"
+    : > "$T/log"; : > "$T/panes"
+    echo '{}' > "$T/home/.cache/agent-sessions/statusbar-dots.json"
+    echo '[]' > "$T/home/.cache/agent-sessions/unread.json"
+    cat > "$T/bin/tmux" <<'EOF'
+#!/bin/bash
+T="$(cd "$(dirname "$0")/.." && pwd)"
+case "$1" in
+    list-panes) cat "$T/panes" ;;
+    *) echo "$*" >> "$T/log" ;;
+esac
+EOF
+    chmod +x "$T/bin/tmux"
+}
+
+cleanup_sandbox() { [ -n "$T" ] && rm -rf "$T"; T=""; }
+suite_teardown() { cleanup_sandbox; }
+
+# add_agent <pane_id> <target> <classification>[/<kind>] <since> [unread] — an agent pane, and the
+# bar's dot for it (statusbar-dots.json) shown since <since> (ISO UTC), a red one with what it waits
+# on (needs_input/permission, needs_input/question); unread: its mark too
+add_agent() {
+    local pane="$1" target="$2" cls="$3" since="$4" unread="${5:-}"
+    printf '%s\t%s\n' "$pane" "$target" >> "$T/panes"
+    python3 - "$T/home/.cache/agent-sessions" "$pane" "$cls" "$since" "$unread" <<'EOF'
+import calendar, json, sys, time
+d, pane, cls, since, unread = sys.argv[1:]
+cls, _, kind = cls.partition("/")
+dot = "unread" if cls == "idle" and unread else cls
+p = f"{d}/statusbar-dots.json"; dots = json.load(open(p))
+dots[pane] = {"dot": dot, "since": calendar.timegm(time.strptime(since, "%Y-%m-%dT%H:%M:%SZ"))}
+if kind:
+    dots[pane]["kind"] = kind
+json.dump(dots, open(p, "w"))
+if unread:
+    u = f"{d}/unread.json"; s = json.load(open(u)); s.append(pane); json.dump(s, open(u, "w"))
+EOF
+}
+
+an_run() { PATH="$T/bin:$PATH" HOME="$T/home" "$AN" "$@"; }
+switched_to() { grep -q "^switch-client -c cli -t $1\$" "$T/log"; }
+
+# ============================================================================
+# Scenarios
+# ============================================================================
+
+scenario_needs_input_before_unread() {
+    echo "Scenario: a session waiting on you comes before an older unread one"
+
+    # given
+    new_sandbox
+    add_agent %1 0:1.0 idle 2026-09-24T08:00:00Z unread
+    add_agent %2 0:2.0 needs_input 2026-09-24T09:00:00Z
+
+    # when
+    an_run cli %9
+
+    # then
+    check "jumped to the needs-input pane" 'switched_to %2'
+    cleanup_sandbox
+}
+
+scenario_unread_oldest_first() {
+    echo "Scenario: unread sessions go oldest first"
+
+    # given
+    new_sandbox
+    add_agent %1 0:1.0 idle 2026-09-24T10:00:00Z unread
+    add_agent %2 0:2.0 idle 2026-09-24T08:00:00Z unread
+    add_agent %3 0:3.0 idle 2026-09-24T09:00:00Z unread
+
+    # when
+    an_run cli %9
+
+    # then
+    check "jumped to the oldest unread" 'switched_to %2'
+    cleanup_sandbox
+}
+
+scenario_cycles_from_current() {
+    echo "Scenario: pressing again on a candidate moves to the next one, wrapping"
+
+    # given: order is %2 (needs input), %1, %3 (unread by age)
+    new_sandbox
+    add_agent %1 0:1.0 idle 2026-09-24T08:00:00Z unread
+    add_agent %2 0:2.0 needs_input 2026-09-24T09:00:00Z
+    add_agent %3 0:3.0 idle 2026-09-24T09:30:00Z unread
+
+    # when / then: from the first candidate
+    an_run cli %2
+    check "from %2 → %1" 'switched_to %1'
+
+    # when / then: from the last candidate, wrap
+    : > "$T/log"
+    an_run cli %3
+    check "from %3 wraps to %2" 'switched_to %2'
+    cleanup_sandbox
+}
+
+scenario_skips_what_doesnt_need_you() {
+    echo "Scenario: working sessions are skipped, unread-but-working ones too"
+
+    # given
+    new_sandbox
+    add_agent %1 0:1.0 working 2026-09-24T07:00:00Z
+    add_agent %3 0:3.0 working 2026-09-24T07:00:00Z unread
+    add_agent %4 0:4.0 idle 2026-09-24T11:00:00Z unread
+
+    # when
+    an_run cli %9
+
+    # then
+    check "only the idle unread one is a candidate" 'switched_to %4'
+    check "alone in the order (got: $(next_events))" 'next_events | jqe ".order == [\"0:4.0\"]"'
+    cleanup_sandbox
+}
+
+scenario_permissions_then_questions_then_unread_then_idle() {
+    echo "Scenario: the order is a permission (one key, the agent goes on), then a question, then an unread turn, then an idle session, oldest first in each; a red dot from a bar that doesn't say what it waits on goes with the questions"
+
+    # given: one of each, the youngest first in the jump order, the oldest last
+    new_sandbox
+    add_agent %1 0:1.0 idle 2026-09-24T06:00:00Z
+    add_agent %2 0:2.0 idle 2026-09-24T07:00:00Z unread
+    add_agent %3 0:3.0 needs_input/question 2026-09-24T08:00:00Z
+    add_agent %4 0:4.0 needs_input 2026-09-24T08:30:00Z
+    add_agent %5 0:5.0 needs_input/permission 2026-09-24T09:00:00Z
+    add_agent %6 0:6.0 needs_input/permission 2026-09-24T10:00:00Z
+    add_agent %7 0:7.0 idle 2026-09-24T05:00:00Z
+
+    # when
+    an_run cli %9
+
+    # then
+    check "jumped to the oldest permission" 'switched_to %5'
+    check "the order (got: $(next_events))" \
+        'next_events | jqe ".order == [\"0:5.0\", \"0:6.0\", \"0:3.0\", \"0:4.0\", \"0:2.0\", \"0:7.0\", \"0:1.0\"]"'
+    check "the message says why" 'grep -q "^display-message -c cli .*0:5.0 · permission · 1/7" "$T/log"'
+
+    # when: from the last permission, from the kind-less red dot, from the newest idle session
+    : > "$T/log"; an_run cli %6
+    check "then the question" 'grep -q "^display-message -c cli .*0:3.0 · question · 3/7" "$T/log"'
+    : > "$T/log"; an_run cli %4
+    check "then the unread turn" 'grep -q "^display-message -c cli .*0:2.0 · unread · 5/7" "$T/log"'
+    : > "$T/log"; an_run cli %1
+    check "the last wraps to the first" 'switched_to %5'
+    cleanup_sandbox
+}
+
+scenario_skips_gone_panes() {
+    echo "Scenario: a target the status bar remembers but tmux no longer has is skipped"
+
+    # given: %1 (0:1.0) is classified but has no live pane
+    new_sandbox
+    add_agent %2 0:2.0 idle 2026-09-24T09:00:00Z unread
+    python3 - "$T/home/.cache/agent-sessions/statusbar-dots.json" <<'EOF'
+import json, sys
+p = sys.argv[1]; d = json.load(open(p)); d["%1"] = {"dot": "needs_input", "since": 1}; json.dump(d, open(p, "w"))
+EOF
+
+    # when
+    an_run cli %9
+
+    # then
+    check "jumped to the live one" 'switched_to %2'
+    cleanup_sandbox
+}
+
+scenario_nothing_needs_you() {
+    echo "Scenario: with nothing to do, it says so and doesn't switch"
+
+    # given
+    new_sandbox
+    add_agent %1 0:1.0 working 2026-09-24T07:00:00Z
+
+    # when
+    an_run cli %1
+
+    # then
+    check "no switch" '! grep -q "^switch-client" "$T/log"'
+    check "tells the client" 'grep -q "^display-message -c cli .*nothing needs you" "$T/log"'
+    cleanup_sandbox
+}
+
+scenario_says_where_it_went() {
+    echo "Scenario: after jumping it shows the target, why, and the position"
+
+    # given
+    new_sandbox
+    add_agent %2 0:2.0 needs_input 2026-09-24T09:00:00Z
+    add_agent %1 0:1.0 idle 2026-09-24T08:00:00Z unread
+
+    # when
+    an_run cli %9
+
+    # then
+    check "message names target, reason and position" \
+        'grep -q "^display-message -c cli .*0:2.0.*needs input.*1/2" "$T/log"'
+    cleanup_sandbox
+}
+
+next_events() { jq -c 'select(.src == "next")' "$T/home/.cache/agent-sessions/events.jsonl" 2>/dev/null || true; }
+
+# set_dot <pane_id> <dot> [kind] — the bar's next poll: the pane's dot changed (since now); its
+# unread mark follows (on for unread, off otherwise)
+set_dot() {
+    python3 - "$T/home/.cache/agent-sessions" "$@" <<'EOF'
+import json, sys, time
+d, pane, dot = sys.argv[1:4]
+p = f"{d}/statusbar-dots.json"; dots = json.load(open(p))
+dots[pane] = {"dot": dot, "since": time.time()}
+if len(sys.argv) > 4:
+    dots[pane]["kind"] = sys.argv[4]
+json.dump(dots, open(p, "w"))
+u = f"{d}/unread.json"; marks = [m for m in json.load(open(u)) if m != pane] + ([pane] if dot == "unread" else [])
+json.dump(marks, open(u, "w"))
+EOF
+}
+
+said() { grep -q "^display-message -c cli .*$1" "$T/log"; }   # said <regex>: the last press's message
+
+scenario_the_order_holds_while_you_cycle() {
+    echo "Scenario: presses less than 30 s apart keep the first press's order: a session read on the way stays where it was, a new one joins at the end, one that stops needing you drops out and the walk goes on from where it was"
+
+    # given: three unread turns
+    new_sandbox
+    add_agent %1 0:1.0 idle 2026-09-24T08:00:00Z unread
+    add_agent %2 0:2.0 idle 2026-09-24T09:00:00Z unread
+    add_agent %3 0:3.0 idle 2026-09-24T10:00:00Z unread
+    an_run cli %9
+    check "first press: the oldest" 'said "0:1.0 · unread · 1/3"'
+
+    # when: %1 read meanwhile (idle now: last in a fresh order), a permission appears
+    set_dot %1 idle
+    add_agent %4 0:4.0 needs_input/permission 2026-09-24T11:00:00Z
+    : > "$T/log"; an_run cli %1
+
+    # then
+    check "on to the next of the first order, the new one counted at the end" 'said "0:2.0 · unread · 2/4"'
+
+    # when: %2 answered (working now) while you were on it
+    set_dot %2 working
+    : > "$T/log"; an_run cli %2
+    check "on from where it was in the order, not back to the first (got: $(tail -1 "$T/log"))" 'said "0:3.0 · unread · 2/3"'
+
+    # when: the same for %3, then once more
+    set_dot %3 working
+    : > "$T/log"; an_run cli %3
+    check "the new one, at the end (got: $(tail -1 "$T/log"))" 'said "0:4.0 · permission · 2/2"'
+    : > "$T/log"; an_run cli %4
+    check "wraps to the first, read now (got: $(tail -1 "$T/log"))" 'said "0:1.0 · idle · 1/2"'
+    cleanup_sandbox
+}
+
+scenario_a_pause_starts_a_fresh_order() {
+    echo "Scenario: a press 30 s after the last one ranks afresh"
+
+    # given: the cycle of the first press, then a permission, and %1 read
+    new_sandbox
+    add_agent %1 0:1.0 idle 2026-09-24T08:00:00Z unread
+    add_agent %2 0:2.0 idle 2026-09-24T09:00:00Z unread
+    an_run cli %9
+    set_dot %1 idle
+    add_agent %4 0:4.0 needs_input/permission 2026-09-24T11:00:00Z
+
+    # when: 31 s later
+    jq '.at -= 31' "$T/home/.cache/agent-sessions/next-cycle.json" > "$T/c" && mv "$T/c" "$T/home/.cache/agent-sessions/next-cycle.json"
+    : > "$T/log"; an_run cli %1
+
+    # then: the fresh order is %4, %2, %1; %1 is its last: wrap
+    check "the permission first (got: $(tail -1 "$T/log"))" 'said "0:4.0 · permission · 1/3"'
+    cleanup_sandbox
+}
+
+scenario_a_press_away_from_the_cycle_goes_on_after_the_last_jump() {
+    echo "Scenario: pressed from a pane outside the cycle (you went elsewhere meanwhile), within 30 s: on after the last jump, not back to the first"
+
+    # given
+    new_sandbox
+    add_agent %1 0:1.0 idle 2026-09-24T08:00:00Z unread
+    add_agent %2 0:2.0 idle 2026-09-24T09:00:00Z unread
+    an_run cli %9
+
+    # when: from %8, no candidate
+    : > "$T/log"; an_run cli %8
+
+    # then
+    check "the second (got: $(tail -1 "$T/log"))" 'said "0:2.0 · unread · 2/2"'
+    cleanup_sandbox
+}
+
+scenario_logs_each_jump() {
+    echo "Scenario: every press is logged (src next): where it went, why, i/n, the pane it was pressed in and the ranking; 'nothing needs you' too (finding 9: the tour couldn't check the order)"
+
+    # given: one needs-input, two unread
+    new_sandbox
+    add_agent %2 0:2.0 needs_input 2026-09-24T09:00:00Z
+    add_agent %1 0:1.0 idle 2026-09-24T08:00:00Z unread
+    add_agent %3 0:3.0 idle 2026-09-24T08:30:00Z unread
+
+    # when: pressed from %2 (the first candidate)
+    an_run cli %2
+
+    # then
+    check "one line (got: $(next_events))" '[ "$(next_events | grep -c .)" -eq 1 ]'
+    check "the jump: %1, unread, 2/3, from %2" \
+        'next_events | jqe ".pane == \"%1\" and .target == \"0:1.0\" and .reason == \"unread\" and .i == 2 and .n == 3 and .pressed_in == \"%2\""'
+    check "the ranking" 'next_events | jqe ".order == [\"0:2.0\", \"0:1.0\", \"0:3.0\"]"'
+
+    # given/when: nothing needs you
+    new_sandbox
+    add_agent %1 0:1.0 working 2026-09-24T07:00:00Z
+    an_run cli %1
+
+    # then
+    check "logged too (got: $(next_events))" 'next_events | jqe ".n == 0 and .pressed_in == \"%1\""'
+    cleanup_sandbox
+}
+
+# snooze <pane_id> <seconds from now> — the pane parked till then (@snooze_until, as tmux lists it)
+snooze() { sed -i "s/^$1\t\([^\t]*\)\$/$1\t\1\t$(( $(date +%s) + $2 ))/" "$T/panes"; }
+
+scenario_skips_a_snoozed_session() {
+    echo "Scenario: a snoozed session (agent-notify snooze: @snooze_until ahead) is skipped, a permission too; one whose snooze ran out is back"
+
+    # given
+    new_sandbox
+    add_agent %1 0:1.0 needs_input/permission 2026-09-24T08:00:00Z
+    add_agent %2 0:2.0 idle 2026-09-24T09:00:00Z unread
+    add_agent %3 0:3.0 idle 2026-09-24T10:00:00Z unread
+    snooze %1 3600
+    snooze %3 -5
+
+    # when
+    an_run cli %9
+
+    # then
+    check "jumped to the unread one" 'switched_to %2'
+    check "the order: the unread ones (got: $(next_events))" 'next_events | jqe ".order == [\"0:2.0\", \"0:3.0\"]"'
+    cleanup_sandbox
+}
+
+scenario_dry_run_prints_the_order_and_touches_nothing() {
+    echo "Scenario: --dry-run prints the order, each with why and how long, an arrow on where a press from the given pane would go; no switch, no message, no log line, no cycle kept"
+
+    # given
+    new_sandbox
+    add_agent %1 0:1.0 idle 2026-09-24T08:00:00Z unread
+    add_agent %2 0:2.0 needs_input/permission 2026-09-24T09:00:00Z
+    add_agent %3 0:3.0 working 2026-09-24T09:00:00Z
+
+    # when
+    local out
+    out=$(an_run --dry-run %2)
+
+    # then
+    check "two lines (got: $out)" '[ "$(echo "$out" | wc -l)" -eq 2 ]'
+    check "the permission, then the unread one" 'echo "$out" | sed -n 1p | grep -q "1/2 0:2.0 permission" && echo "$out" | sed -n 2p | grep -q "2/2 0:1.0 unread"'
+    check "the arrow on the next after %2" 'echo "$out" | sed -n 2p | grep -q "^→" && echo "$out" | sed -n 1p | grep -q "^ "'
+    check "how long, compact (got: $out)" 'echo "$out" | sed -n 1p | grep -qE "permission +[0-9]+[smhd]$"'
+    check "no tmux call but list-panes" '[ ! -s "$T/log" ]'
+    check "no log line" '[ -z "$(next_events)" ]'
+    check "no cycle kept" '[ ! -e "$T/home/.cache/agent-sessions/next-cycle.json" ]'
+    cleanup_sandbox
+}
+
+run_suite "agent-next tests" "$@"

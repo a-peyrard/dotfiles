@@ -1,0 +1,148 @@
+#!/usr/bin/env bash
+# agent-jump-trace — trace every jump for a while, here and on the Mac, and read them back as one
+# timeline per jump (Augustin, 2026-12-02: see where the time goes, catch bugs)
+#
+# Usage: agent-jump-trace on [--for <30m|2h|1d>]   trace until then (default 2h), here and the Mac
+#        agent-jump-trace off                       stop, here and the Mac
+#        agent-jump-trace status                    on until when, or off
+#        agent-jump-trace show [--since <10m|2h>]   the traced jumps (default the last 30m)
+#        agent-jump-trace -h | --help
+#
+# On: ~/.cache/agent-sessions/jump-trace-until holds the end (an epoch), and the Mac's
+# jump-trace handler gets the same (devbridge send jump-trace until=<epoch>; until=0 is off);
+# each tool of a jump chain then appends its steps to ~/.cache/devbridge/jump-trace.log
+# (agent-trace-lib: "[time] <epoch.ms> <host> <trace id> <tool> <step> [key=value]…"; a chain
+# passes its trace id on as trace=<id> to devbridge, JUMP_TRACE=<id> to a devserver command).
+# show reads both sides through devbridge logs (the Mac's lines too, while it answers), groups
+# the lines by trace id: each jump as a timeline (ms since its first line, the step's own delta),
+# then the slowest steps over all of them. Exit: 0; 1 usage; 2 show found no traced jump.
+
+set -uo pipefail
+
+UNTIL_FILE="$HOME/.cache/agent-sessions/jump-trace-until"
+MAC_PORT="${DEVBRIDGE_MAC_PORT:-19998}"
+DEVBRIDGE=$(command -v devbridge || echo "$HOME/.bin/devbridge")
+
+usage() { sed -n '2,/^$/{/^$/d;s/^# \{0,1\}//;p}' "$0"; }
+
+# seconds <30m|2h|1d|90s> — that duration in seconds; empty if it isn't one
+seconds() {
+    case "$1" in
+        *[0-9]s) echo "${1%s}" ;;
+        *[0-9]m) echo $(( ${1%m} * 60 )) ;;
+        *[0-9]h) echo $(( ${1%h} * 3600 )) ;;
+        *[0-9]d) echo $(( ${1%d} * 86400 )) ;;
+    esac 2>/dev/null
+}
+
+# tell_mac <until epoch> — the Mac's switch, best effort: what it said, for the line
+tell_mac() {
+    local out
+    if out=$("$DEVBRIDGE" send --port "$MAC_PORT" jump-trace until="$1" 2>&1); then
+        echo "the Mac too"
+    else
+        case "$out" in
+            *"No handler found"*) echo "the Mac has no jump-trace handler yet" ;;
+            *)                    echo "the Mac didn't answer (asleep?): its switch unchanged" ;;
+        esac
+    fi
+}
+
+# clock <epoch> — its time of day, with its date when that isn't today (on --for 1d)
+clock() {
+    local fmt=%H:%M
+    [ "$(epoch_date "$1" %F)" = "$(date +%F)" ] || fmt="%m-%d %H:%M"
+    epoch_date "$1" "$fmt"
+}
+epoch_date() { date -d "@$1" +"$2" 2>/dev/null || date -r "$1" +"$2"; }
+
+set_until() {
+    mkdir -p "${UNTIL_FILE%/*}"
+    echo "$1" > "$UNTIL_FILE.$$" && mv -f "$UNTIL_FILE.$$" "$UNTIL_FILE"
+}
+
+cmd_on() {
+    local dur=2h secs until
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --for) [ $# -ge 2 ] || { usage >&2; exit 1; }; dur="$2"; shift 2 ;;
+            *) usage >&2; exit 1 ;;
+        esac
+    done
+    secs=$(seconds "$dur")
+    [ -n "$secs" ] && [ "$secs" -gt 0 ] || { echo "agent-jump-trace: not a duration: $dur" >&2; exit 1; }
+    until=$(( $(date +%s) + secs ))
+    set_until "$until"
+    echo "tracing jumps until $(clock "$until") here; $(tell_mac "$until")"
+}
+
+cmd_off() {
+    set_until 0
+    echo "tracing off here; $(tell_mac 0)"
+}
+
+cmd_status() {
+    local until
+    until=$(cat "$UNTIL_FILE" 2>/dev/null) || until=0
+    if [ "${until:-0}" -gt "$(date +%s)" ] 2>/dev/null; then
+        echo "on until $(clock "$until")"
+    else
+        echo "off"
+    fi
+}
+
+cmd_show() {
+    local since=30m
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --since) [ $# -ge 2 ] || { usage >&2; exit 1; }; since="$2"; shift 2 ;;
+            *) usage >&2; exit 1 ;;
+        esac
+    done
+    [ -n "$(seconds "$since")" ] || { echo "agent-jump-trace: not a duration: $since" >&2; exit 1; }
+    "$DEVBRIDGE" logs --since "$since" -n 100000 2>/dev/null | python3 -c "$SHOW_PY"
+}
+
+# The timelines, from devbridge logs' lines ("MM-DD HH:MM:SS  <host>  <source>  <message>"); the
+# jump-trace ones' message: <epoch.ms> <host> <trace id> <tool> <step> [key=value]…
+SHOW_PY='
+import sys
+from collections import defaultdict
+traces = defaultdict(list)
+for line in sys.stdin:
+    f = line.split()
+    if len(f) < 9 or f[3] != "jump-trace":
+        continue
+    try:
+        t = float(f[4])
+    except ValueError:
+        continue
+    traces[f[6]].append((t, f[5], f[7], " ".join(f[8:])))
+if not traces:
+    print("no traced jump (agent-jump-trace status says whether tracing is on)")
+    sys.exit(2)
+steps = defaultdict(list)
+for tid, lines in sorted(traces.items(), key=lambda kv: min(kv[1])[0]):
+    lines.sort()
+    t0 = lines[0][0]
+    print(f"{tid}  total {1000 * (lines[-1][0] - t0):.0f} ms")
+    prev = t0
+    for t, host, tool, step in lines:
+        delta = 1000 * (t - prev)
+        print(f"  {1000 * (t - t0):6.0f} ms  +{delta:5.0f}  {host:<10} {tool:<16} {step}")
+        steps[(tool, step.split()[0] if step else "")].append(delta)
+        prev = t
+    print()
+print("slowest steps (the time before each, over every jump):")
+for (tool, step), ds in sorted(steps.items(), key=lambda kv: -sum(kv[1]) / len(kv[1]))[:8]:
+    print(f"  {sum(ds) / len(ds):6.0f} ms avg  {max(ds):6.0f} max  x{len(ds):<3} {tool} {step}")
+'
+
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+    on)     shift; cmd_on "$@" ;;
+    off)    shift; [ $# -eq 0 ] || { usage >&2; exit 1; }; cmd_off ;;
+    status) shift; [ $# -eq 0 ] || { usage >&2; exit 1; }; cmd_status ;;
+    show)   shift; cmd_show "$@" ;;
+    *)      usage >&2; exit 1 ;;
+esac

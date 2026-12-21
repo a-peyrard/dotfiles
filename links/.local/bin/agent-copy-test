@@ -1,0 +1,957 @@
+#!/usr/bin/env bash
+# agent-copy-test — scenario tests for agent-copy
+# Covers: agent-copy
+#
+# Usage: agent-copy-test              Run all scenarios
+#        agent-copy-test <name>       Run a specific scenario
+#        agent-copy-test --list       List available scenarios
+#
+# Fixtures (agent-copy-fixtures/<runtime>/<name>-<width>.ansi) are real screens captured with
+# their colours (tmux capture-pane -e), cut to the conversation: claude's at 80 and 60 columns
+# (edge-word-80: an untagged code block, whose words end at the edge),
+# muse's at 207, codex's at 80 and 60 (and its lines of inline code at 80); plain/hints-80 is made
+# up: plain text holding what hints labels (a URL, paths, a hash, a UUID, an IP; a review id, a
+# host and a repo path only a site module names, here a made-up one). The tmux scenarios run two
+# private servers (`tmux -L`, no config), never yours: the inner one holds the pane and the
+# agent-copy and find-window lines of ~/.tmux.conf (TMUX_CONF overrides), their path pointed at
+# this agent-copy; the outer one's pane runs a real client attached to it, and takes the clicks
+# (SGR mouse sequences) and keys.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-copy-test
+AC="$BIN_DIR/agent-copy"
+FX="$BIN_DIR/agent-copy-fixtures"
+CONF="${TMUX_CONF:-$HOME/.tmux.conf}"
+T="$(mktemp -d)"
+# no site module (agent_site.py, private) unless a scenario names one
+export AGENT_SITE_PY=/nonexistent
+
+# The inner server: started without the private_tmux shim on PATH, so the `tmux` its jobs run
+# (agent-copy's) finds it through $TMUX; its fake openers (open, xdg-open) first
+INNER_SOCK="agent-copy-test-inner-$$"
+CLEAN_PATH="${PATH#"$TEST_TMUX_BIN":}"
+inner() { env PATH="$T/home/.local/bin:$CLEAN_PATH" HOME="$T/home" "$REAL_TMUX" -L "$INNER_SOCK" -f /dev/null "$@"; }
+suite_teardown() { inner kill-server 2>/dev/null || true; rm -rf "$T"; }
+
+WRAPPED='ls -la /tmp/agent-copy-fixture/a/fairly/long/path/that/keeps/going/until/it/wraps --color=never | head -20'
+LONG_TOKEN='cat /tmp/agent-copy-fixture/averyveryverylongpathcomponentwithoutanyspacesatallsoitmustbreak/file.txt'
+SERVE='python3 -m http.server 8000 --bind 127.0.0.1 --directory /srv/www/static'
+
+# start <fixture> <width> [plain|mouse] — the inner pane shows the fixture from its top row, as a
+# plain program (mouse: one that turns mouse tracking on, as claude does, and logs what it gets
+# to $T/app.log); the conf's agent-copy and find-window lines, mouse on; fake openers (the Mac's
+# open, the devservers' xdg-open shim) that log what they get to $T/opened; the outer pane
+# (width x 24) runs a client attached to it. Sets PANE (the inner pane).
+PANE=""
+start() {
+    local fixture="$1" width="$2" app="${3:-plain}"
+    inner kill-server 2>/dev/null || true
+    private_tmux_reset
+    rm -rf "$T/home/.cache"  # each scenario its own menu cache and usage log
+    mkdir -p "$T/home/.local/bin"; rm -f "$T/app.log" "$T/opened"
+    local opener
+    for opener in open xdg-open; do
+        printf '#!/bin/sh\necho "$*" >> %q\n' "$T/opened" > "$T/home/.local/bin/$opener"
+        chmod +x "$T/home/.local/bin/$opener"
+    done
+    case "$app" in
+        plain) printf 'cat %q\nexec sleep 600\n' "$fixture" > "$T/pane.sh" ;;
+        mouse) printf 'stty -icanon -echo min 1\nprintf "\\033[?1000h\\033[?1006h"\ncat %q\nexec cat -v > %q\n' \
+                   "$fixture" "$T/app.log" > "$T/pane.sh" ;;
+    esac
+    inner new-session -d -s in -x "$width" -y 30 "bash $T/pane.sh"
+    PANE=$(inner list-panes -t in -F '#{pane_id}')
+    { grep -E 'agent-copy|find-window' "$CONF" || true; } | sed "s|\$HOME/.local/bin/agent-copy|$AC|g" > "$T/copy.conf"
+    inner source-file "$T/copy.conf"
+    inner set -g mouse on
+    inner set -g set-clipboard on
+    # the outer server stands for the terminal: what reaches its clipboard (OSC 52) becomes its buffer
+    tmux new-session -d -s out -x "$width" -y 24 \
+        "env -u TMUX TERM=xterm-256color $REAL_TMUX -L $INNER_SOCK -f /dev/null attach -t in"
+    tmux set -g set-clipboard on
+    wait_for "inner list-clients | grep -q ." 50 0.1
+    if [ "$app" = mouse ]; then wait_for "[ \"\$(inner display -p -t $PANE '#{mouse_any_flag}')\" = 1 ]" 50 0.1; fi
+    wait_for "inner capture-pane -p -t $PANE | grep -q ." 50 0.1
+}
+
+# dclick <x> <y> — a double click on the inner pane's cell (0-based), typed into the client
+dclick() {
+    local p=$'\e[<0;'"$(($1 + 1));$(($2 + 1))"
+    tmux send-keys -t out -l "${p}M${p}m${p}M${p}m"
+}
+
+buffer() { inner show-buffer 2>/dev/null || true; }
+terminal_clipboard() { tmux show-buffer 2>/dev/null || true; }
+client_screen() { tmux capture-pane -p -t out; }
+
+# ============================================================================
+# Scenarios: reading a screen
+# ============================================================================
+
+scenario_it_lists_a_claude_screen_s_inline_code_newest_first() {
+    echo "Scenario: claude's inline code (256-colour 153) on a real screen, newest first, each once: a command wrapped over three rows comes whole, code-block lines stay apart, quotes, # and \$ intact; the prompt echo above holds the same spans"
+
+    # given: claude's answer at 80 columns, under the prompt that asked for it
+    local fx="$FX/claude/answer-80.ansi"
+
+    # when
+    local out rc=0
+    out=$("$AC" list --file "$fx" --width 80) || rc=$?
+
+    # then
+    local want
+    want=$(printf '%s\n' 'echo two' 'echo one' "echo \"it's #1\" \$HOME" '~/notes/todo.md' "$WRAPPED" 'git status')
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "the wrapped command, whole (got: $(echo "$out" | grep 'ls -la' || true))" 'echo "$out" | grep -qxF -- "$WRAPPED"'
+    check "code-block lines apart" 'echo "$out" | grep -qx "echo one" && echo "$out" | grep -qx "echo two"'
+    check "newest first, each once (got: $(echo "$out" | tr '\n' '|'))" '[ "$out" = "$want" ]'
+}
+
+scenario_a_token_longer_than_its_row_is_joined_where_it_broke() {
+    echo "Scenario: a token longer than its row breaks mid-word with no trailing space, at the edge of its box (the prompt echo's is 2 columns narrower): joined back whole"
+
+    # given: claude at 60 columns, a path too long for a row
+    local fx="$FX/claude/long-token-60.ansi"
+
+    # when
+    local out
+    out=$("$AC" list --file "$fx" --width 60) || true
+
+    # then
+    check "the path whole, then the short command first (got: $(echo "$out" | tr '\n' '|'))" \
+        '[ "$out" = "$(printf "%s\n" "wc -l notes.txt" "$LONG_TOKEN")" ]'
+}
+
+scenario_a_word_ending_at_the_edge_gets_back_the_space_claude_dropped() {
+    echo "Scenario: claude drops the space where it breaks a line when the word before it ends in the row's last two columns (no room left for it): put back; one ending earlier keeps its space; a path claude split mid-word stays whole"
+
+    # given: an untagged code block at 80 columns (claude draws it in the inline-code colour); its
+    # words end at columns 79 (p1), 80 (p2), and earlier (p3, p4: the space kept)
+    local fx="$FX/claude/edge-word-80.ansi" x
+    x=$(printf 'x%.0s' $(seq 64))
+
+    # when
+    local out
+    out=$("$AC" list --file "$fx" --width 80) || true
+
+    # then
+    local path="cat /srv/$(printf 'abcdefghij%.0s' $(seq 10))/file.txt done"
+    check "column 79: the space back (got: $(echo "$out" | grep p1 || true))" 'echo "$out" | grep -qxF -- "run p1$x target --flag -v"'
+    check "column 80: the space back (got: $(echo "$out" | grep p2 || true))" 'echo "$out" | grep -qxF -- "run p2${x}x target --flag -v"'
+    check "earlier: as before" 'echo "$out" | grep -qxF -- "run p3${x}xx target --flag -v" && echo "$out" | grep -qxF -- "run p4${x}xxx target --flag -v"'
+    check "the split path whole (got: $(echo "$out" | grep srv || true))" 'echo "$out" | grep -qxF -- "$path"'
+}
+
+scenario_it_reads_muse_s_inline_code_colour() {
+    echo "Scenario: muse's inline code (truecolour 138;190;183) on a real screen: listed the same way"
+
+    # given: a muse answer at 207 columns: two paths in bullets, again in a sentence, then .p8 and .lua
+    local fx="$FX/muse/answer-207.ansi"
+
+    # when
+    local out
+    out=$("$AC" list --file "$fx" --width 207) || true
+
+    # then
+    check "newest first, each once (got: $(echo "$out" | tr '\n' '|'))" \
+        '[ "$out" = "$(printf "%s\n" .lua .p8 /home/augustin/workstreams/snake-pico8/snake.lua /home/augustin/workstreams/snake-pico8/snake.p8)" ]'
+}
+
+scenario_it_reads_codex_s_inline_code_and_joins_it_where_codex_broke_it() {
+    echo "Scenario: codex's inline code (truecolour 166;227;161) on real screens at 80 and 60 columns, newest first, each once: codex breaks a span anywhere on its row, after a / or a -, at a space it drops, or inside a word longer than a row: each joined whole, the space put back; its highlighted code block's lines too (a bash block: echo one, echo two), not its plain blocks (no language: no colour), its list bullets (teal, as its operators) or its prompt echoes (raw backticks: hints only)"
+
+    # given: codex 0.166.0's answers to two prompts (the 80-column screen re-wrapped by codex at 60):
+    # the claude fixture's commands, a bash block, a list of three, two spans side by side, a long
+    # command
+    local want
+    want=$(printf '%s\n' "$SERVE" 'npm test' 'npm ci' 'make clean' 'make install' make 'echo two' 'echo one' \
+        --quiet "$LONG_TOKEN" '~/notes/todo.md' "echo \"it's #1\" \$HOME" "$WRAPPED" 'git status')
+
+    # when
+    local out80 out60
+    out80=$("$AC" list --file "$FX/codex/answer-80.ansi" --width 80) || true
+    out60=$("$AC" list --file "$FX/codex/answer-60.ansi" --width 60) || true
+
+    # then
+    check "after a / at the edge (80: …/long/path/ + that/…)" 'echo "$out80" | grep -qxF -- "$WRAPPED"'
+    check "after a - (80: …/agent-copy- + fixture/…), then a / far from the edge" 'echo "$out80" | grep -qxF -- "$LONG_TOKEN"'
+    check "at a space, put back (60: …/wraps + --color=never …; got: $(echo "$out60" | grep 'ls -la' || true))" \
+        'echo "$out60" | grep -qxF -- "$WRAPPED"'
+    check "inside a word longer than its row (60: …soitmus + tbreak/…; got: $(echo "$out60" | grep 'cat /' || true))" \
+        'echo "$out60" | grep -qxF -- "$LONG_TOKEN"'
+    check "80 columns: newest first, each once (got: $(echo "$out80" | tr '\n' '|'))" '[ "$out80" = "$want" ]'
+    check "60 columns: the same (got: $(echo "$out60" | tr '\n' '|'))" '[ "$out60" = "$want" ]'
+}
+
+scenario_a_codex_span_joins_the_next_row_s_only_when_it_ends_its_row() {
+    echo "Scenario: a codex span continues with the span opening the next row only when nothing follows it on its row: text after it, or a bullet opening the next row (codex's lists of inline code), keeps them apart"
+
+    # given: a codex span with text after it over a row opening with a span; codex's bullets
+    printf '  run \033[38;2;166;227;161mmake\033[39m now\n  \033[38;2;166;227;161mother\033[39m then\n' > "$T/text-after.ansi"
+    printf '  \033[38;2;148;226;213m\xe2\x80\xa2 \033[38;2;166;227;161mmake\033[39m\n  \033[38;2;148;226;213m\xe2\x80\xa2 \033[38;2;166;227;161mmake clean\033[39m\n' > "$T/bullets.ansi"
+
+    # when/then
+    check "apart with text after it (got: $("$AC" list --file "$T/text-after.ansi" --width 60 | tr '\n' '|'))" \
+        '[ "$("$AC" list --file "$T/text-after.ansi" --width 60)" = "$(printf "%s\n" other make)" ]'
+    check "bullets apart (got: $("$AC" list --file "$T/bullets.ansi" --width 60 | tr '\n' '|'))" \
+        '[ "$("$AC" list --file "$T/bullets.ansi" --width 60)" = "$(printf "%s\n" "make clean" make)" ]'
+}
+
+scenario_codex_s_lines_of_inline_code_stay_apart() {
+    echo "Scenario: codex gives each line of its answer its own row, so a span ending its row may end its line: it joins the next row's opening span only where that row's first word wouldn't have fit in the room left on the row (codex breaks a line only there); lines of inline code, one per row, stay apart, in list and in at (R3c: \"make build make test\")"
+
+    # given: codex 0.166.0's answer (R3c's live check), rows from 0: 15 'Commands:', 16 'make build',
+    # 17 'make test', 19 'First run git fetch', 20 'git rebase --onto main comes next.'
+    local fx="$FX/codex/separate-lines-80.ansi" out
+
+    # when
+    out=$("$AC" list --file "$fx" --width 80) || true
+
+    # then
+    check "four spans, newest first (got: $(echo "$out" | tr '\n' '|'))" \
+        '[ "$out" = "$(printf "%s\n" "git rebase --onto main" "git fetch" "make test" "make build")" ]'
+    check "at on make build: make build (got: $("$AC" at --file "$fx" --width 80 --x 4 --y 16 || true))" \
+        '[ "$("$AC" at --file "$fx" --width 80 --x 4 --y 16)" = "make build" ]'
+    check "at on git fetch: git fetch" '[ "$("$AC" at --file "$fx" --width 80 --x 14 --y 19)" = "git fetch" ]'
+}
+
+scenario_codex_s_commands_are_items_whole_on_real_screens() {
+    echo "Scenario: codex's highlighted commands (its code blocks' lines, in its theme's shell colours: command names, keywords, operators, flags, numbers, strings) are items at 80 and 60 columns, each whole: a line codex wrapped joined back (the space it dropped put back, nothing after a |), a command whose lines end in \\ one item over its lines; a • Ran command codex cut with … at the edge is none (not all of it is on screen), and so is the status line's session name"
+
+    # given: codex 0.167.1's answers to two prompts (commands.expected: the items, newest first, a
+    # line break shown as ⏎): a • Ran line it truncates, inline code, three bash blocks (one line, a
+    # \ command over four lines, a long line), then a block of four loops and tests
+    local fx="$FX/codex" out80 out60 want
+    want=$(cat "$fx/commands.expected")
+
+    # when
+    out80=$("$AC" list --file "$fx/commands-80.ansi" --width 80) || true
+    out60=$("$AC" list --file "$fx/commands-60.ansi" --width 60) || true
+
+    # then
+    check "80 columns: the expected items, newest first (got: $(echo "$out80" | tr '\n' '|'))" '[ "$out80" = "$want" ]'
+    check "60 columns: the same, codex's wraps joined (got: $(echo "$out60" | tr '\n' '|'))" '[ "$out60" = "$want" ]'
+    check "60: a loop wrapped after its ; joined, the space put back" \
+        'echo "$out60" | grep -qxF -- "for f in /tmp/*.log; do echo \"found \$f\" >> /tmp/out.txt; done  # a comment"'
+    check "60: a test wrapped inside its then joined" \
+        'echo "$out60" | grep -qxF -- "if [ -n \"\$HOME\" ] && test -d ~/src || exit 1; then export X=1; fi"'
+    check "60: a template wrapped after a | joined with nothing put back" \
+        'echo "$out60" | grep -qF -- "{node|short} {desc|firstline}"'
+    check "no item cut with … (the • Ran command at both widths)" '! echo "$out80$out60" | grep -q "…"'
+    check "no item from the status line's session name" '! echo "$out80$out60" | grep -qi "terminal"'
+
+    # when/then: at on the \ command's middle row (60: the wrapped piece of its second line) copies
+    # the whole command, its line breaks real
+    local whole
+    whole=$(sed -n 6p "$fx/commands.expected" | sed 's/⏎/\n/g')
+    check "at on its middle row: the whole command, over its lines (got: $("$AC" at --file "$fx/commands-60.ansi" --width 60 --x 6 --y 28 | head -2 | tr '\n' '|'))" \
+        '[ "$("$AC" at --file "$fx/commands-60.ansi" --width 60 --x 6 --y 28)" = "$whole" ]'
+    check "its first line ends with the \\ and the next one keeps its indent" \
+        '[ "$("$AC" at --file "$fx/commands-60.ansi" --width 60 --x 6 --y 28 | sed -n 2p | cut -c1-17)" = "  --agent-context" ]'
+
+    # when/then: labels shows each item on one line, the \ command's breaks as ⏎
+    check "labels: the \\ command on one line, its breaks shown as ⏎" \
+        '"$AC" labels --file "$fx/commands-80.ansi" --width 80 | grep -qF -- "$(sed -n 6p "$fx/commands.expected")"'
+}
+
+scenario_codex_0175_s_commands_are_the_same_items_and_its_wrapped_status_line_none() {
+    echo "Scenario: codex 0.175's answers to the same two prompts (0175-commands-80/60, 12-12) give the same items at 80 and 60 columns; at 60 its status line (model · folder · session name) wraps over three rows, and the session name's last word, alone on the last row in the name's colour, is no item"
+
+    # given: codex 0.175.0's screens of the two prompts
+    local fx="$FX/codex" out80 out60 want
+    want=$(cat "$fx/commands.expected")
+
+    # when
+    out80=$("$AC" list --file "$fx/0175-commands-80.ansi" --width 80) || true
+    out60=$("$AC" list --file "$fx/0175-commands-60.ansi" --width 60) || true
+
+    # then
+    check "80 columns: the expected items (got: $(echo "$out80" | tr '\n' '|'))" '[ "$out80" = "$want" ]'
+    check "60 columns: the same, nothing from the wrapped status line (got: $(echo "$out60" | tr '\n' '|'))" '[ "$out60" = "$want" ]'
+}
+
+scenario_a_codex_command_collapsed_to_its_first_line_is_none() {
+    echo "Scenario: a • Ran command codex collapsed to its first line (a heredoc: its … after the command, uncoloured, live codex 0.167.1) is no item: the rest of it isn't on screen; a command followed by other text on its row still is"
+
+    # given: codex's collapsed heredoc, as it draws it; and a command with a word after it
+    local c='\033[38;2;137;180;250m' w='\033[38;2;205;214;244m' op='\033[38;2;148;226;213m'
+    local str='\033[38;2;166;227;161m' kw='\033[38;2;203;166;247m' off='\033[39m'
+    printf "\033[1m\033[38;5;2m\xe2\x80\xa2\033[0m \033[1mRan\033[0m ${c}python3${w} - ${op}<<${str}'${kw}PY${str}'${off} \xe2\x80\xa6\n" > "$T/collapsed.ansi"
+    printf "  run ${c}make${w} test${off} now\n" > "$T/word-after.ansi"
+
+    # when/then
+    check "the collapsed command: none (got: $("$AC" list --file "$T/collapsed.ansi" --width 80 | tr '\n' '|'))" \
+        '[ -z "$("$AC" list --file "$T/collapsed.ansi" --width 80)" ]'
+    check "a command with a word after it: an item" '[ "$("$AC" list --file "$T/word-after.ansi" --width 80)" = "make test" ]'
+}
+
+scenario_a_codex_line_indented_deeper_than_its_block_is_its_own() {
+    echo "Scenario: a codex command line filling its row is joined to the next row only when that row opens where the block does (codex wrapped it there); a row indented deeper holds a line of its own (a loop's body), even when its first word wouldn't have fit"
+
+    # given: a block's 40-column row filled by a loop's first line, then its body indented deeper;
+    # and the same line, then the piece codex wrapped (at the block's indent)
+    local c='\033[38;2;137;180;250m' k='\033[38;2;203;166;247m' w='\033[38;2;205;214;244m' off='\033[39m'
+    printf "  ${k}for${w} f in /var/tmp/some/long/dir/*; ${k}do${off}\n      ${c}process${w} \$f${off}\n" > "$T/body.ansi"
+    printf "  ${k}for${w} f in /var/tmp/some/long/dir/*; ${k}do${off}\n  ${c}process${w} \$f; ${k}done${off}\n" > "$T/wrapped.ansi"
+
+    # when/then
+    check "the body is its own item (got: $("$AC" list --file "$T/body.ansi" --width 40 | tr '\n' '|'))" \
+        '[ "$("$AC" list --file "$T/body.ansi" --width 40)" = "$(printf "%s\n" "process \$f" "for f in /var/tmp/some/long/dir/*; do")" ]'
+    check "a wrapped piece is joined (got: $("$AC" list --file "$T/wrapped.ansi" --width 40 | tr '\n' '|'))" \
+        '[ "$("$AC" list --file "$T/wrapped.ansi" --width 40)" = "for f in /var/tmp/some/long/dir/*; do process \$f; done" ]'
+}
+
+scenario_codex_s_weak_colours_its_bullets_and_its_status_line_make_no_item() {
+    echo "Scenario: codex's plain words and \$ (205;214;244, 243;139;168) join a command but make none alone (a diff's lines, a status segment); a span right after a · (its status line's segments, in any colour) is none; its list bullet and the space after it (teal, as its operators) stay out of the item"
+
+    # given: a diff row in the plain-words colour, a status line whose session name is in the
+    # keyword colour, a bullet in the operator colour before inline code, and a command with a $
+    local w='\033[38;2;205;214;244m' red='\033[38;2;243;139;168m' kw='\033[38;2;203;166;247m'
+    local op='\033[38;2;148;226;213m' cmd='\033[38;2;137;180;250m' str='\033[38;2;166;227;161m' off='\033[39m'
+    {
+        printf "    1 +${w}Results approved at the second review${off}\n"
+        printf "  model xhigh · /tmp/proj · ${kw}Format commands${off}\n"
+        printf "  ${op}\xe2\x80\xa2 ${str}make install${off}\n"
+        printf "  ${cmd}echo${w} ${red}\$${w}HOME${off}\n"
+    } > "$T/weak.ansi"
+
+    # when
+    local out
+    out=$("$AC" list --file "$T/weak.ansi" --width 80) || true
+
+    # then
+    check "only the bullet's code and the command (got: $(echo "$out" | tr '\n' '|'))" \
+        '[ "$out" = "$(printf "%s\n" "echo \$HOME" "make install")" ]'
+}
+
+scenario_hints_label_raw_backticked_code_whole() {
+    echo "Scenario: hints label text between backticks on a plain screen (a prompt's echo: claude and codex show it raw) as code, whole: its paths aren't items of their own, its closing ) stays, a single character isn't one"
+
+    # given: a prompt echo with backticked commands, a path inside one, a call, and `x`
+    printf '  run `make install` and `ls -la /tmp/build`, then `print()` or `x`.\n' > "$T/ticks.ansi"
+
+    # when
+    local out
+    out=$("$AC" labels --file "$T/ticks.ansi" --width 80) || true
+
+    # then
+    check "make install, as code (got: $(echo "$out" | tr '\n' '|'))" 'echo "$out" | grep -qE "^ *[a-z]+  code  make install$"'
+    check "ls -la /tmp/build, whole" 'echo "$out" | grep -qE "  code  ls -la /tmp/build$"'
+    check "its path isn't an item of its own" '! echo "$out" | grep -qE "  path  /tmp/build$"'
+    check "print(), its ) kept" 'echo "$out" | grep -qE "  code  print\(\)$"'
+    check "x isn't one" '! echo "$out" | grep -qE "  code  x$"'
+}
+
+scenario_at_gives_the_whole_command_under_a_cell() {
+    echo "Scenario: at <x> <y> gives the whole span under that cell (a wrapped command from any of its rows, a span from its first to its last character), and exits 1 with nothing outside any span"
+
+    # given: the 80-column answer (rows from 0): 11 '● First run git status', 12-14 the wrapped
+    # command, 14 '... head -20 and paste the output.', 16 '  echo one'
+    local fx="$FX/claude/answer-80.ansi" at
+    at() { "$AC" at --file "$fx" --width 80 --x "$1" --y "$2"; }
+
+    # when/then
+    check "the last row of the wrapped command" '[ "$(at 20 14)" = "$WRAPPED" ]'
+    check "its middle row" '[ "$(at 10 13)" = "$WRAPPED" ]'
+    check "git status from its first character (after a ● bullet)" '[ "$(at 12 11)" = "git status" ]'
+    check "and its last" '[ "$(at 21 11)" = "git status" ]'
+    check "a code-block line alone" '[ "$(at 4 16)" = "echo one" ]'
+    local out rc=0
+    out=$(at 22 11) || rc=$?
+    check "the space after a span: exit 1, nothing (got $rc: $out)" '[ "$rc" -eq 1 ] && [ -z "$out" ]'
+    rc=0; out=$(at 31 14) || rc=$?
+    check "plain text: exit 1, nothing" '[ "$rc" -eq 1 ] && [ -z "$out" ]'
+
+    # given: codex at 60 columns (rows from 0): 4-6 the wrapped command (6 '--color=never | head
+    # -20 and paste…'), 9-11 the long path (10 the word longer than its row)
+    fx="$FX/codex/answer-60.ansi"
+    at() { "$AC" at --file "$fx" --width 60 --x "$1" --y "$2"; }
+
+    # when/then
+    check "codex: the wrapped command from its last row" '[ "$(at 4 6)" = "$WRAPPED" ]'
+    check "codex: the long path from its middle row" '[ "$(at 10 10)" = "$LONG_TOKEN" ]'
+}
+
+scenario_wide_characters_and_plain_rows_don_t_shift_or_join_spans() {
+    echo "Scenario: an emoji takes two cells, so a click after one still lands on its span; a span reaching the edge doesn't continue onto a row that opens with plain text, even one holding a span later"
+
+    # given: an emoji before a span; at 30 columns, a span ending at the edge over a row opening
+    # with plain text
+    printf '  \xe2\x9c\x85 run \033[38;5;153mmake\033[39m now\n' > "$T/emoji.ansi"
+    printf '  see \033[38;5;153mabcdefghijklmnopqrstuvwx\033[39m\n  then \033[38;5;153mother\033[39m\n' > "$T/edge.ansi"
+
+    # when/then
+    check "the span's last cell, after the emoji (cols 9-12)" '[ "$("$AC" at --file "$T/emoji.ansi" --width 80 --x 12 --y 0)" = make ]'
+    check "the edge span alone, then the next row's own (got: $("$AC" list --file "$T/edge.ansi" --width 30 | tr '\n' '|'))" \
+        '[ "$("$AC" list --file "$T/edge.ansi" --width 30)" = "$(printf "%s\n" other abcdefghijklmnopqrstuvwx)" ]'
+}
+
+# ============================================================================
+# Scenarios: in tmux (a real client, clicks and keys)
+# ============================================================================
+
+scenario_a_double_click_on_a_command_copies_it_whole() {
+    echo "Scenario: a double click on any row of a wrapped command copies the whole command to the buffer (load-buffer -w: the terminal's clipboard too), says so on the client, and leaves the pane out of copy mode"
+
+    # given
+    start "$FX/claude/answer-80.ansi" 80
+
+    # when: on the middle row
+    dclick 10 13
+
+    # then
+    check "the whole command in the buffer (got: $(buffer))" 'wait_for "[ \"\$(buffer)\" = \"\$WRAPPED\" ]" 30 0.1'
+    check "and on the terminal's clipboard (OSC 52; got: $(terminal_clipboard))" \
+        'wait_for "[ \"\$(terminal_clipboard)\" = \"\$WRAPPED\" ]" 30 0.1'
+    check "said on the client" 'wait_for "client_screen | grep -q \"copied: ls -la\"" 30 0.1'
+    check "the pane isn't in copy mode" '[ "$(inner display -p -t "$PANE" "#{pane_in_mode}")" = 0 ]'
+}
+
+scenario_a_double_click_elsewhere_still_selects_the_word() {
+    echo "Scenario: a double click outside any command does what it did before: in a plain pane, tmux selects and copies the word"
+
+    # given
+    start "$FX/claude/answer-80.ansi" 80
+
+    # when: on 'paste' in '... head -20 and paste the output.'
+    dclick 31 14
+
+    # then
+    check "the word copied (got: $(buffer))" 'wait_for "[ \"\$(buffer)\" = paste ]" 30 0.1'
+}
+
+scenario_in_a_mouse_app_a_command_is_copied_and_the_app_still_gets_its_clicks() {
+    echo "Scenario: in a pane whose program tracks the mouse (claude does), a double click on a command copies it; the program still gets its two clicks, there and elsewhere, as before (tmux sends both presses before its double-click event, the only one agent-copy takes)"
+
+    # given: a program that turns mouse tracking on and logs its input
+    start "$FX/claude/answer-80.ansi" 80 mouse
+
+    # when: on git status
+    dclick 12 11
+
+    # then
+    check "copied (got: $(buffer))" 'wait_for "[ \"\$(buffer)\" = \"git status\" ]" 30 0.1'
+    check "the program got its two presses (got: $(cat -v "$T/app.log" 2>/dev/null))" \
+        'wait_for "[ \"\$(grep -o \"\\[<0;13;12M\" \"$T/app.log\" | wc -l)\" -eq 2 ]" 30 0.1'
+
+    # when: on plain text (another cell, so its presses count apart)
+    dclick 31 14
+
+    # then
+    check "the program got both presses (got: $(cat -v "$T/app.log"))" \
+        'wait_for "[ \"\$(grep -o \"\\[<0;32;15M\" \"$T/app.log\" | wc -l)\" -eq 2 ]" 30 0.1'
+    # a word selection copies 0.3 s after the click (the plain-pane scenario sees it): 1.5 s without
+    check "no word selected: the buffer kept git status for 1.5 s" '! wait_for "[ \"\$(buffer)\" != \"git status\" ]" 15 0.1'
+}
+
+scenario_prefix_y_offers_the_commands_and_copies_the_one_chosen() {
+    echo "Scenario: prefix y opens a menu of the pane's inline code, newest first, keys 1-9 then 0, labels as printed (# kept); a key copies its item"
+
+    # given
+    start "$FX/claude/answer-80.ansi" 80
+
+    # when
+    tmux send-keys -t out C-b y
+
+    # then
+    check "a menu, newest first (got: $(client_screen | grep -F '(1)' || true))" \
+        'wait_for "client_screen | grep -qF \"echo two\" && client_screen | grep \"(1)\" | grep -qF \"echo two\"" 30 0.1'
+    check "the wrapped command whole, as item 5" 'client_screen | grep "(5)" | grep -qF "ls -la /tmp/agent-copy-fixture"'
+    check "# kept in a label" 'client_screen | grep "(3)" | grep -qF "echo \"it'"'"'s #1\" \$HOME"'
+
+    # when
+    tmux send-keys -t out 5
+
+    # then
+    check "item 5 copied (got: $(buffer))" 'wait_for "[ \"\$(buffer)\" = \"\$WRAPPED\" ]" 30 0.1'
+    check "said on the client" 'wait_for "client_screen | grep -q \"copied: ls -la\"" 30 0.1'
+}
+
+scenario_a_label_starting_with_a_dash_stays_choosable() {
+    echo "Scenario: a span starting with - (a flag, '--quiet') is a choosable item, not one tmux disables (a menu name starting with - is disabled)"
+
+    # given: a screen whose only inline code is a flag, in claude's colour
+    printf '  Add \033[38;5;153m--quiet\033[39m to silence it.\n' > "$T/flag.ansi"
+    start "$T/flag.ansi" 80
+
+    # when
+    tmux send-keys -t out C-b y
+    wait_for "client_screen | grep '(1)' | grep -qF -- '--quiet'" 30 0.1 || true
+    tmux send-keys -t out 1
+
+    # then
+    check "chosen and copied (got: $(buffer))" 'wait_for "[ \"\$(buffer)\" = --quiet ]" 30 0.1'
+}
+
+scenario_prefix_y_on_a_pane_without_commands_says_so() {
+    echo "Scenario: prefix y on a pane with no inline code says so on the client, no menu"
+
+    # given
+    printf 'plain text only\n' > "$T/plain.ansi"
+    start "$T/plain.ansi" 80
+
+    # when
+    tmux send-keys -t out C-b y
+
+    # then
+    check "said (got: $(client_screen | tail -1))" 'wait_for "client_screen | grep -q \"no inline code\"" 30 0.1'
+    check "no buffer" '[ -z "$(buffer)" ]'
+}
+
+# ============================================================================
+# Scenarios: hints (prefix f)
+# ============================================================================
+
+# labels_of <file> <width> — agent-copy labels' lines, "<label> <kind> <text>"
+labels_of() { "$AC" labels --file "$1" --width "$2" | sed -E 's/^ +//; s/  +/ /g'; }
+
+# fake_site — writes a site module naming made-up things (repo paths under monorepo/, hosts in
+# corp.example, review ids D<n> and their page) and prints its path
+fake_site() {
+    cat > "$T/agent_site.py" <<'PY'
+REPO_PATH = r"\bmonorepo/[\w./-]+(?::\d+)?"
+HOST = r"\b[a-z0-9-]+(?:\.[a-z0-9-]+)*\.corp\.example\b"
+ID_URLS = {"D": "https://review.example/{id}"}
+PY
+    echo "$T/agent_site.py"
+}
+
+# open_hints — prefix f on the client, until the overlay shows (its badge: mode · placement; the
+# capture drops the badge's last space)
+open_hints() {
+    tmux send-keys -t out C-b f
+    wait_for "client_screen | grep -qF ' copy · start'" 30 0.1 || true
+}
+
+# row_col <screen> <text> — where text first shows on a screen: "<row>:<column>"
+row_col() { echo "$1" | awk -v s="$2" '{ i = index($0, s); if (i) { print NR ":" i; exit } }'; }
+
+# start_split — a window of two panes, 130 columns: on the left a terminal (cat: it shows what it
+# gets), focused, a path on its row 20, below all of claude's items (lowest first would label it
+# a); on the right claude's screen (PANE). Sets LEFT.
+LEFT=""
+start_split() {
+    start "$FX/claude/answer-80.ansi" 130
+    LEFT=$(inner split-window -h -b -l 47 -t "$PANE" -P -F '#{pane_id}' \
+        "for i in \$(seq 20); do echo; done; printf 'terminal: see /tmp/left/file.txt\n'; exec cat")
+    wait_for "client_screen | grep -q 'terminal: see'" 30 0.1 || true
+}
+
+# open_window_hints — prefix g on the client, until the overlay shows
+open_window_hints() {
+    tmux send-keys -t out C-b g
+    wait_for "client_screen | grep -qF ' copy · start'" 30 0.1 || true
+}
+
+# inner_labels <args> — agent-copy labels run by the inner server (its panes), squeezed as labels_of
+inner_labels() {
+    inner run-shell "$AC labels $* > $T/labels.out 2>&1"
+    sed -E 's/^ +//; s/  +/ /g' "$T/labels.out"
+}
+
+scenario_labels_names_each_item_on_a_screen_lowest_first() {
+    echo "Scenario: agent-copy labels gives each item on a screen a label, its kind and its text, the lowest on the screen first (label a): a URL, paths (with :line, ~, absolute), a hash, a UUID, an IP; no site module, so no review id, host or repo path"
+
+    # given
+    local fx="$FX/plain/hints-80.ansi"
+
+    # when
+    local out rc=0
+    out=$(labels_of "$fx" 80) || rc=$?
+
+    # then
+    local want
+    want=$(printf '%s\n' 'a ip 10.1.2.3' 's uuid 41b6f673-e23c-4394-a1f1-54ac0f539be1' 'd path ~/notes/todo.md' \
+        'f path /etc/hosts' 'g hash 3f9c2ab1' 'h path src/tools/parse.py:118' 'j url https://ci.example.org/runs/42')
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "each item, lowest first (got: $(echo "$out" | tr '\n' '|'))" '[ "$out" = "$want" ]'
+}
+
+scenario_a_site_module_adds_its_repo_paths_hosts_and_ids() {
+    echo "Scenario: with a site module (AGENT_SITE_PY), its repo paths, hosts and ids are items too"
+
+    # given
+    local fx="$FX/plain/hints-80.ansi" site
+    site=$(fake_site)
+
+    # when
+    local out
+    out=$(AGENT_SITE_PY="$site" labels_of "$fx" 80) || true
+
+    # then: the bottom row's three, then the seven others
+    local want
+    want=$(printf '%s\n' 'a path monorepo/tools/hints' 's host web01.corp.example' 'd id D12345')
+    check "the repo path, the host, the id first (got: $(echo "$out" | head -3 | tr '\n' '|'))" '[ "$(echo "$out" | head -3)" = "$want" ]'
+    check "then the others (got $(echo "$out" | wc -l) lines)" '[ "$(echo "$out" | wc -l)" -eq 10 ]'
+}
+
+scenario_labels_takes_the_agents_inline_code_whole() {
+    echo "Scenario: the agents' inline code is an item (kind code) as agent-copy list reads it: a wrapped command whole, text the prompt echo repeats under one label"
+
+    # given
+    local fx="$FX/claude/answer-80.ansi"
+
+    # when
+    local out
+    out=$(labels_of "$fx" 80) || true
+
+    # then
+    local want
+    want=$(printf '%s\n' 'a code echo two' 's code echo one' "d code echo \"it's #1\" \$HOME" 'f code ~/notes/todo.md' \
+        "g code $WRAPPED" 'h code git status')
+    check "each once, lowest first (got: $(echo "$out" | tr '\n' '|'))" '[ "$out" = "$want" ]'
+}
+
+scenario_prefix_f_labels_the_pane_and_a_label_copies_its_item() {
+    echo "Scenario: prefix f lays the pane's screen over it with a label on each item (copy mode, labels at the start); a label copies its item, says so and closes"
+
+    # given
+    start "$FX/claude/answer-80.ansi" 80
+
+    # when
+    tmux send-keys -t out C-b f
+
+    # then
+    check "the overlay, in copy mode (got: $(client_screen | head -1))" 'wait_for "client_screen | grep -qF \" copy · start\"" 30 0.1'
+    check "label a over echo two (got: $(client_screen | grep -F 'cho two' || true))" 'client_screen | grep -qF "acho two"'
+
+    # when
+    tmux send-keys -t out a
+
+    # then
+    check "echo two copied (got: $(buffer))" 'wait_for "[ \"\$(buffer)\" = \"echo two\" ]" 30 0.1'
+    check "said on the client" 'wait_for "client_screen | grep -q \"copied: echo two\"" 30 0.1'
+    check "closed" 'wait_for "! client_screen | grep -qF \" copy · start\"" 30 0.1'
+}
+
+scenario_a_label_in_capitals_also_pastes_its_item() {
+    echo "Scenario: a label in capitals copies its item and pastes it into the pane, where the program gets it"
+
+    # given: a program logging what it gets
+    start "$FX/claude/answer-80.ansi" 80 mouse
+    open_hints
+
+    # when
+    tmux send-keys -t out A
+
+    # then
+    check "copied (got: $(buffer))" 'wait_for "[ \"\$(buffer)\" = \"echo two\" ]" 30 0.1'
+    check "the program got it (got: $(tail -c 60 "$T/app.log" 2>/dev/null))" 'wait_for "grep -qF \"echo two\" \"$T/app.log\"" 30 0.1'
+}
+
+scenario_esc_closes_the_hints_without_copying() {
+    echo "Scenario: Esc closes the overlay, nothing copied"
+
+    # given
+    start "$FX/claude/answer-80.ansi" 80
+    open_hints
+    check "the overlay up" 'client_screen | grep -qF " copy · start"'
+
+    # when
+    tmux send-keys -t out Escape
+
+    # then
+    check "closed" 'wait_for "! client_screen | grep -qF \" copy · start\"" 30 0.1'
+    check "nothing copied" '[ -z "$(buffer)" ]'
+}
+
+scenario_leaving_the_window_closes_the_overlay() {
+    echo "Scenario: the client leaving the overlay's window (prefix n, a number, a click on the status bar: any way) closes the overlay within a second; the log says left; prefix f opens again (Augustin, 2026-11-16: a popup left behind on window 6 made every prefix f and g after it do nothing)"
+
+    # given: a second window; the overlay up on the first
+    start "$FX/claude/answer-80.ansi" 80
+    inner new-window -d -t in:1 "exec sleep 600"
+    local log="$T/home/.cache/agent-sessions/hints.log"
+    open_hints
+    check "the overlay up" 'client_screen | grep -qF " copy · start"'
+
+    # when: the client goes to the other window, and back
+    inner select-window -t in:1
+
+    # then
+    check "closed (got: $(client_screen | head -1))" 'wait_for "! client_screen | grep -qF \" copy · start\"" 30 0.1'
+    check "the log says left (got: $(cut -d" " -f2- "$log" 2>/dev/null))" 'wait_for "grep -q \" left\$\" $log" 30 0.1'
+
+    # when: back, prefix f, Esc
+    inner select-window -t in:0
+    open_hints
+    tmux send-keys -t out Escape
+
+    # then: a new overlay, its own line
+    check "prefix f opens a new overlay: left, then cancel (got: $(cut -d" " -f4 "$log" 2>/dev/null | tr '\n' ' '))" \
+        'wait_for "[ \"\$(cut -d\" \" -f4 $log | tr \"\\n\" \" \")\" = \"left cancel \" ]" 30 0.1'
+}
+
+scenario_the_overlay_gives_up_after_its_idle_time() {
+    echo "Scenario: an overlay with no key for its idle time (60 s; AGENT_COPY_IDLE sets it, here 2) closes, the log says idle; a key restarts the wait"
+
+    # given
+    start "$FX/claude/answer-80.ansi" 80
+    inner set-environment -g AGENT_COPY_IDLE 2
+    local log="$T/home/.cache/agent-sessions/hints.log"
+
+    # when: up, a key that makes no label after 1.5 s
+    open_hints
+    sleep 1.5
+    tmux send-keys -t out Tab
+    sleep 1.5
+
+    # then: 3 s up, but 1.5 s since the key
+    check "still up 1.5 s after a key" 'client_screen | grep -qF " open · start"'
+    check "closed after 2 s without a key" 'wait_for "! client_screen | grep -qF \" · start\"" 30 0.1'
+    check "the log says idle (got: $(cut -d" " -f2- "$log" 2>/dev/null))" 'wait_for "grep -q \" idle\$\" $log" 30 0.1'
+}
+
+# frozen_namesake — the outer pane as a shell that attached, was suspended (suspend-client, as
+# prefix C-z does) and attached again: two inner clients named after one tty, the first stopped,
+# which tmux then picks for -c <that name> (Augustin's dev server, 2026-11-16: a devs tab typed
+# its attach into the old ET shell). Sets FROZEN (the stopped client's pid) and FROZEN_TTY (its name:
+# the terminal, /dev/pts/N here, /dev/ttysN on a Mac).
+FROZEN="" FROZEN_TTY=""
+frozen_namesake() {
+    local width="$1" attach="env -u TMUX TERM=xterm-256color $REAL_TMUX -L $INNER_SOCK -f /dev/null attach -t in"
+    tmux kill-session -t out 2>/dev/null || true
+    wait_for "! inner list-clients | grep -q ." 50 0.1 || true
+    tmux new-session -d -s out -x "$width" -y 24 "env PS1='sh$ ' bash --norc --noprofile -i"
+    wait_for "tmux capture-pane -p -t out | grep -q 'sh\$'" 50 0.1 || true
+    tmux send-keys -t out "$attach" Enter
+    wait_for "inner list-clients | grep -q ." 50 0.1 || true
+    FROZEN=$(inner list-clients -F '#{client_pid}') FROZEN_TTY=$(inner list-clients -F '#{client_name}')
+    inner suspend-client -t "$(inner list-clients -F '#{client_name}')"
+    wait_for "tmux capture-pane -p -t out | grep -qi stopped" 50 0.1 || true
+    tmux send-keys -t out "$attach" Enter
+    wait_for "inner list-clients | grep -q ." 50 0.1 || true
+    wait_for "inner capture-pane -p -t $PANE | grep -q ." 50 0.1 || true
+}
+
+scenario_a_frozen_namesake_client_does_not_take_the_overlay() {
+    echo "Scenario: when the client's name (its tty) also names a stopped client (a suspended tmux attach in the same shell), prefix f's overlay still shows on the live client, and says which pid is stopped (Augustin, 2026-11-16: every popup went to the stopped one, unseen)"
+
+    # given
+    start "$FX/claude/answer-80.ansi" 80
+    frozen_namesake 80
+    check "two clients on one tty, the first stopped (got: $(ps -o stat= -p "$FROZEN" 2>/dev/null))" \
+        '[ "$(ps -o stat= -p "$FROZEN" | cut -c1)" = T ] && [ "$(inner display -p -c "$(inner list-clients -F "#{client_name}")" "#{client_pid}")" = "$FROZEN" ]'
+
+    # when
+    open_hints
+
+    # then
+    check "the overlay on the live client (got: $(client_screen | head -1))" 'client_screen | grep -qF " copy · start"'
+    check "it says which client is stopped, and the fix (got: $(client_screen | grep -o "stopped tmux.*" || true))" 'wait_for "client_screen | grep -qF \"stopped tmux client (pid $FROZEN) shares $FROZEN_TTY:\"" 30 0.1 && client_screen | grep -qF "kill $FROZEN"'
+
+    # when: a label
+    tmux send-keys -t out a
+
+    # then
+    check "copied as usual (got: $(buffer))" 'wait_for "[ \"\$(buffer)\" = \"echo two\" ]" 30 0.1'
+}
+
+scenario_in_open_mode_a_label_opens_its_url() {
+    echo "Scenario: Tab switches to open mode; a label then opens its URL (open on a Mac, the xdg-open shim on a devserver: here fakes) and says so, nothing copied"
+
+    # given: the URL's label, as agent-copy labels names it
+    start "$FX/plain/hints-80.ansi" 80
+    local label
+    label=$(labels_of "$FX/plain/hints-80.ansi" 80 | awk '$2 == "url" {print $1}') || true
+    open_hints
+
+    # when
+    tmux send-keys -t out Tab
+    wait_for "client_screen | grep -qF ' open · start'" 30 0.1 || true
+    tmux send-keys -t out "$label"
+
+    # then
+    check "opened (got: $(cat "$T/opened" 2>/dev/null))" 'wait_for "grep -qx \"https://ci.example.org/runs/42\" \"$T/opened\"" 30 0.1'
+    check "said on the client" 'wait_for "client_screen | grep -q \"opened: https://ci.example.org\"" 30 0.1'
+    check "nothing copied" '[ -z "$(buffer)" ]'
+}
+
+scenario_on_a_split_the_overlay_sits_on_its_own_pane() {
+    echo "Scenario: prefix f in the right pane of a split lays the overlay on that pane only: its rows in place, the left pane's untouched"
+
+    # given: a plain pane on the left, claude's screen on the right (focused)
+    start "$FX/claude/answer-80.ansi" 80
+    inner resize-window -t in -x 130
+    inner split-window -h -b -l 49 -t "$PANE" "printf 'left: /tmp/left/file.txt\n'; exec sleep 600"
+    inner select-pane -t "$PANE"
+    tmux resize-window -t out -x 130
+    wait_for "client_screen | grep -q 'left: /tmp'" 30 0.1 || true
+    local before after
+    before=$(client_screen)
+
+    # when
+    open_hints
+    after=$(client_screen)
+
+    # then
+    check "the overlay up" 'echo "$after" | grep -qF " copy · start"'
+    check "the right pane's rows in place (cho two at $(row_col "$before" "cho two") → $(row_col "$after" "cho two"))" \
+        '[ -n "$(row_col "$before" "cho two")" ] && [ "$(row_col "$before" "cho two")" = "$(row_col "$after" "cho two")" ]'
+    check "the left pane untouched: no label on its path" 'echo "$after" | grep -qF "left: /tmp/left/file.txt"'
+}
+
+scenario_with_the_status_on_top_the_overlay_sits_on_the_pane() {
+    echo "Scenario: with the status lines on top (here 2), prefix f's overlay sits exactly on the pane, the status lines uncovered (#{popup_pane_top} put a popup as tall as the window over them: measured, tmux 3.7b)"
+
+    # given: the status on top, the pane's rows moved under it
+    start "$FX/claude/answer-80.ansi" 80
+    inner set -g status 2
+    inner set -g status-position top
+    wait_for "client_screen | head -2 | grep -qF '[in]'" 30 0.1 || true
+    local before after
+    before=$(client_screen)
+
+    # when
+    open_hints
+    after=$(client_screen)
+
+    # then
+    check "the overlay up" 'echo "$after" | grep -qF " copy · start"'
+    check "the pane's rows in place (cho two at $(row_col "$before" "cho two") → $(row_col "$after" "cho two"))" \
+        '[ -n "$(row_col "$before" "cho two")" ] && [ "$(row_col "$before" "cho two")" = "$(row_col "$after" "cho two")" ]'
+    check "the status lines uncovered" 'echo "$after" | head -2 | grep -qF "[in]"'
+}
+
+# ============================================================================
+# Scenarios: hints over the whole window (prefix g)
+# ============================================================================
+
+scenario_prefix_g_labels_every_pane_and_a_capital_pastes_into_yours() {
+    echo "Scenario: prefix g lays the overlay over the whole window: every pane's rows in place, a label on each pane's items, the other panes' first (you copy from them); a label in capitals copies its item and pastes it into the pane you were in (Augustin, 2026-11-11: copy from the session, paste into the terminal, focus kept)"
+
+    # given: the terminal focused, claude's screen beside it
+    start_split
+    local before after
+    before=$(client_screen)
+
+    # when
+    open_window_hints
+    after=$(client_screen)
+
+    # then
+    check "the overlay up" 'echo "$after" | grep -qF " copy · start"'
+    check "claude's rows in place (cho two at $(row_col "$before" "cho two") → $(row_col "$after" "cho two"))" \
+        '[ -n "$(row_col "$before" "cho two")" ] && [ "$(row_col "$before" "cho two")" = "$(row_col "$after" "cho two")" ]'
+    check "the terminal's rows in place (at $(row_col "$before" "terminal:") → $(row_col "$after" "terminal:"))" \
+        '[ -n "$(row_col "$before" "terminal:")" ] && [ "$(row_col "$before" "terminal:")" = "$(row_col "$after" "terminal:")" ]'
+    check "a over claude's echo two, the other pane's newest" 'echo "$after" | grep -qF "acho two"'
+    check "the terminal's path labelled after claude's six items: j" 'echo "$after" | grep -qF "see jtmp/left/file.txt"'
+    check "the border drawn between them ($(echo "$after" | grep -c "│") rows with │)" '[ "$(echo "$after" | grep -c "│")" -ge 20 ]'
+
+    # when
+    tmux send-keys -t out A
+
+    # then
+    check "echo two copied (got: $(buffer))" 'wait_for "[ \"\$(buffer)\" = \"echo two\" ]" 30 0.1'
+    check "and pasted into the terminal, the pane focused (got: $(inner capture-pane -p -t "$LEFT" | grep -v "^$" | tail -1))" \
+        'wait_for "inner capture-pane -p -t $LEFT | grep -q \"^echo two\"" 30 0.1'
+    check "not into claude's pane" '! inner capture-pane -p -t "$PANE" | tail -3 | grep -q "echo two"'
+}
+
+scenario_labels_window_gives_the_other_panes_first() {
+    echo "Scenario: agent-copy labels --window --pane P: every pane's items, the other panes' first (lowest first), then P's"
+
+    # given
+    start_split
+
+    # when
+    local out
+    out=$(inner_labels --window --pane "$LEFT")
+
+    # then
+    check "claude's six, then the terminal's path (got: $(echo "$out" | tr '\n' '|'))" \
+        '[ "$(echo "$out" | head -1)" = "a code echo two" ] && [ "$(echo "$out" | wc -l)" -eq 7 ] && [ "$(echo "$out" | tail -1)" = "j path /tmp/left/file.txt" ]'
+}
+
+scenario_prefix_g_in_a_zoomed_window_covers_the_zoomed_pane() {
+    echo "Scenario: in a zoomed window, prefix g covers the zoomed pane alone (what the window shows), as prefix f does"
+
+    # given: claude's pane zoomed
+    start_split
+    inner resize-pane -Z -t "$PANE"
+    wait_for "! client_screen | grep -q 'terminal: see'" 30 0.1 || true
+    local before after labels
+    before=$(client_screen)
+
+    # when
+    open_window_hints
+    after=$(client_screen)
+    labels=$(inner_labels --window --pane "$PANE")
+
+    # then
+    check "the overlay up, claude's rows in place (cho two at $(row_col "$before" "cho two") → $(row_col "$after" "cho two"))" \
+        'echo "$after" | grep -qF " copy · start" && [ "$(row_col "$before" "cho two")" = "$(row_col "$after" "cho two")" ]'
+    check "the hidden terminal's path not an item (got: $(echo "$labels" | tr '\n' '|'))" \
+        '[ "$(echo "$labels" | wc -l)" -eq 6 ] && ! echo "$labels" | grep -q "/tmp/left"'
+}
+
+scenario_each_use_leaves_a_line_in_the_usage_log() {
+    echo "Scenario: each hints use leaves a line in ~/.cache/agent-sessions/hints.log: when, pane or window (prefix f or g), the window's panes, what happened (copy, paste, open, cancel, none), never the item (Augustin, 2026-11-11: a month of both keys, then keep one or both)"
+
+    # given
+    start_split
+    local log="$T/home/.cache/agent-sessions/hints.log"
+
+    # when: prefix f and a label; prefix g and a capital; prefix f and Esc
+    open_hints
+    tmux send-keys -t out a
+    wait_for "[ \"\$(wc -l < $log 2>/dev/null || echo 0)\" -ge 1 ]" 30 0.1 || true
+    wait_for "! client_screen | grep -qF ' copy · start'" 30 0.1 || true
+    open_window_hints
+    tmux send-keys -t out A
+    wait_for "[ \"\$(wc -l < $log 2>/dev/null || echo 0)\" -ge 2 ]" 30 0.1 || true
+    wait_for "! client_screen | grep -qF ' copy · start'" 30 0.1 || true
+    open_hints
+    tmux send-keys -t out Escape
+    wait_for "[ \"\$(wc -l < $log 2>/dev/null || echo 0)\" -ge 3 ]" 30 0.1 || true
+
+    # then
+    check "pane 2 copy, window 2 paste, pane 2 cancel (got: $(cut -d' ' -f2- "$log" 2>/dev/null | tr '\n' '|'))" \
+        '[ "$(cut -d" " -f2- "$log")" = "$(printf "pane 2 copy\nwindow 2 paste\npane 2 cancel")" ]'
+    check "each line stamped" '[ "$(grep -cE "^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9:]{8}" "$log")" -eq 3 ]'
+    check "no item in it" '! grep -qE "echo|/tmp" "$log"'
+}
+
+scenario_in_open_mode_a_failed_open_says_why() {
+    echo "Scenario: in open mode, an opener that fails (the devservers' xdg-open shim now waits for the Mac's answer: exit 1 and devbridge's error) makes hints say it couldn't open the URL, and why; not 'opened'"
+
+    # given: openers failing as the shim does when the Mac lacks the handler
+    start "$FX/plain/hints-80.ansi" 80
+    local opener label
+    for opener in open xdg-open; do
+        printf '#!/bin/sh\necho "[2026-11-12 10:48:49] No handler found: /Users/x/.config/devbridge/handlers/open-url" >&2\nexit 1\n' \
+            > "$T/home/.local/bin/$opener"
+    done
+    label=$(labels_of "$FX/plain/hints-80.ansi" 80 | awk '$2 == "url" {print $1}') || true
+    open_hints
+
+    # when
+    tmux send-keys -t out Tab
+    wait_for "client_screen | grep -qF ' open · start'" 30 0.1 || true
+    tmux send-keys -t out "$label"
+
+    # then
+    check "said: can't open, and why (got: $(client_screen | tail -1))" \
+        'wait_for "client_screen | grep -q \"can.t open https://ci.example.org.*No handler found\"" 30 0.1'
+    check "not 'opened'" '! client_screen | grep -q "opened: "'
+}
+
+scenario_prefix_capital_f_finds_a_window() {
+    echo "Scenario: tmux's find-window, which prefix f ran before hints, is on prefix F"
+
+    # given
+    start "$FX/claude/answer-80.ansi" 80
+
+    # when
+    local keys
+    keys=$(inner list-keys -T prefix | grep -E '^bind-key +-T prefix +F ' || true)
+
+    # then
+    check "prefix F: find-window (got: $keys)" 'grep -q "find-window" <<< "$keys"'
+}
+
+run_suite "agent-copy tests" "$@"

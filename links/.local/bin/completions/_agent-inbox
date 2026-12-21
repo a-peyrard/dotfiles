@@ -1,0 +1,18 @@
+#compdef agent-inbox
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '1:action:((send\:"queue a prompt for a pane on the laptop" spawn\:"queue a worker for the laptop and wait for its pane" close\:"queue a close of the laptop'\''s workers and wait" pull\:"on the laptop, take the requests waiting on a server" answer\:"on the laptop, copy an answer to the server that asked" watch\:"on the laptop, follow the pasted panes"))' \
+    '--to[the laptop'\''s alias]:server:_agent_servers' \
+    '--pane[the pane on the laptop]:pane:' \
+    '--id[the swarm]:swarm id:' \
+    '--name[the worker'\''s name in that swarm]:name:' \
+    '--runtime[the worker'\''s runtime]:runtime:(claude muse codex)' \
+    '--quiet[no pings from the worker]' \
+    '--yolo[the worker bypasses permission and trust prompts]' \
+    '--wait-boot[report once the worker'\''s first turn ended]' \
+    '--cwd[a folder under the laptop'\''s home]:folder:' \
+    '--agent[the worker'\''s agent]:agent:' \
+    '--kill[kill the workers at once]' \
+    '--cleanup[remove the swarm'\''s folder once they are gone]' \
+    '*:prompt file:_files'

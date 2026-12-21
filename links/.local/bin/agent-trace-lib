@@ -1,0 +1,59 @@
+# agent-trace-lib — jump tracing, sourced (Augustin, 2026-12-02: trace every jump for a while,
+# on the devservers and the Mac, to see where the time goes and catch bugs).
+#
+# jump_trace_start <host alias> — tracing on for this chain: $JUMP_TRACE names it, kept when the
+#   caller passed one (a chain's later tools: a devbridge field, the env of a tmux-remote exec),
+#   else made, <host>-<epoch ms>, while ~/.cache/agent-sessions/jump-trace-until holds an epoch in
+#   the future (agent-jump-trace on); exported for the commands it runs. Off: returns 1.
+# jump_trace <tool> <step> [key=value]… — while $JUMP_TRACE is set, appends
+#   "[YYYY-MM-DD HH:MM:SS] <epoch.ms> <host> <trace id> <tool> <step> [key=value]…" to
+#   ~/.cache/devbridge/jump-trace.log: devbridge logs merges both sides' files, agent-jump-trace
+#   show reads them as one timeline per jump.
+# bash 3.2 safe (the Mac's tmux runs /bin/bash): no arrays; the time from $EPOCHREALTIME (bash 5),
+# else perl.
+
+JUMP_TRACE_LOG="$HOME/.cache/devbridge/jump-trace.log"
+JUMP_TRACE_UNTIL="$HOME/.cache/agent-sessions/jump-trace-until"
+
+jump_trace_now() {
+    if [ -n "${EPOCHREALTIME:-}" ]; then           # bash4-ok: 3.2 takes the else
+        printf '%s\n' "${EPOCHREALTIME%???}"        # bash4-ok
+    else
+        perl -MTime::HiRes=time -e 'printf "%.3f\n", time'
+    fi
+}
+
+# jump_trace_clock — JUMP_TRACE_NOW (epoch seconds, 3 decimals) and JUMP_TRACE_STAMP (YYYY-MM-DD
+# HH:MM:SS) from bash's own clock where it has one (bash 5: no fork; date and perl were ~3 ms a
+# start, five a jump: 2026-12-12), else from perl and date (the Mac's bash 3.2)
+jump_trace_clock() {
+    if [ -n "${EPOCHREALTIME:-}" ]; then           # bash4-ok: 3.2 takes the else
+        JUMP_TRACE_NOW=${EPOCHREALTIME%???}          # bash4-ok
+        JUMP_TRACE_NOW=${JUMP_TRACE_NOW/,/.}   # a locale's decimal comma
+        printf -v JUMP_TRACE_STAMP '%(%Y-%m-%d %H:%M:%S)T' "${JUMP_TRACE_NOW%.*}"   # bash4-ok
+    else
+        JUMP_TRACE_NOW=$(jump_trace_now)
+        JUMP_TRACE_STAMP=$(date '+%Y-%m-%d %H:%M:%S')
+    fi
+}
+
+jump_trace_start() {
+    local until=""
+    JUMP_TRACE_HOST="$1"
+    if [ -z "${JUMP_TRACE:-}" ]; then
+        [ -r "$JUMP_TRACE_UNTIL" ] || return 1
+        read -r until < "$JUMP_TRACE_UNTIL" || [ -n "$until" ] || return 1
+        jump_trace_clock
+        [ "${until%%.*}" -gt "${JUMP_TRACE_NOW%.*}" ] 2>/dev/null || return 1
+        JUMP_TRACE="$1-${JUMP_TRACE_NOW/./}"
+    fi
+    export JUMP_TRACE
+}
+
+jump_trace() {
+    [ -n "${JUMP_TRACE:-}" ] || return 0
+    [ -d "${JUMP_TRACE_LOG%/*}" ] || mkdir -p "${JUMP_TRACE_LOG%/*}" 2>/dev/null
+    jump_trace_clock
+    printf '[%s] %s %s %s %s\n' "$JUMP_TRACE_STAMP" "$JUMP_TRACE_NOW" \
+        "${JUMP_TRACE_HOST:-?}" "$JUMP_TRACE" "$*" >> "$JUMP_TRACE_LOG" 2>/dev/null || true
+}

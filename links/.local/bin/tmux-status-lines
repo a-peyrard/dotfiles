@@ -1,0 +1,253 @@
+#!/usr/bin/env python3
+"""tmux-status-lines — the window list wraps onto as many status lines as the width needs
+
+Usage: tmux-status-lines [install | uninstall]
+
+tmux can't wrap its window list: past the bar's width it scrolls (< >). Installed, the bar
+grows to up to 5 lines: line 1 is the usual line (status-left, the windows that fit,
+status-right), the next lines hold the windows that don't. Window numbers stay as they are, and
+a click on a window still selects it.
+
+  (no argument)  pack: tag each window with its line (@status_line), for its session's
+                 narrowest client, and set the session's number of lines (status). The hooks
+                 install sets run it (a window opens, closes or is renamed; a client attaches,
+                 detaches, resizes or changes session; the current window changes), and so
+                 does agent-status-bar when a window's dot appears or goes. Does nothing where
+                 it isn't installed.
+  install        on this tmux server: the line formats (made from tmux's default line), the
+                 hooks (slot [10]: a hook of yours keeps [0]), then a pack. The devservers'
+                 ~/.tmux.local.conf runs it at server start.
+  uninstall      tmux's single line again: its default formats, no hook, option or tag of ours.
+
+Each line keeps 3 columns free, so a flag that moves between two packs doesn't overflow it; the
+bar goes back to fewer lines only with 6 more to spare, so a dot that comes and goes at the edge
+doesn't flip it (and resize every pane) each time. A
+status-left or status-right that runs commands (#()) counts as its whole -length (their output
+can't be read from here; tmux cuts it to that length).
+
+Exit: 0 done, 1 this tmux's default line has no window list to split, 2 usage.
+"""
+import os
+import re
+import subprocess
+import sys
+import unicodedata
+from typing import NamedTuple
+
+SLACK = 3
+SHRINK_MARGIN = 6  # columns to spare before the bar goes back to fewer lines (3 dots' worth)
+MAX_LINES = 5  # tmux's limit
+HOOKS = ("window-linked", "window-unlinked", "window-renamed", "client-attached",
+         "client-detached", "client-resized", "client-session-changed", "session-window-changed")
+HOOK_SLOT = 10  # a fixed slot: install twice sets each hook once, uninstall removes only ours
+LINE = "@status_line"  # a window's line
+INSTALLED = "@status_lines"
+DOTS = "@status_lines_dots"  # the windows with a dot, a 🔕, a 💤 or a 🧠 at the last pack (agent-status-bar compares)
+PACK = "@status_lines_pack"  # the pack command, for the hooks and agent-status-bar
+STYLE = re.compile(r"#\[[^\]]*\]")
+SEP = "\x1f"
+
+
+class Window(NamedTuple):
+    index: str
+    line: str  # its @status_line now
+    label: str  # window-status-format, expanded
+
+
+def tmux(*args: str) -> str:
+    return subprocess.run(["tmux", *args], check=True, capture_output=True, text=True).stdout
+
+
+def width(text: str) -> int:
+    """Display width of text without its #[...] styles."""
+    plain = STYLE.sub("", text)
+    return sum(0 if unicodedata.combining(c) else
+               2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in plain)
+
+
+def side_width(session: str, side: str) -> int:
+    """status-left's or status-right's width: its whole -length if it runs commands."""
+    raw, length = tmux("display-message", "-p", "-t", session,
+                       f"#{{{side}}}{SEP}#{{{side}-length}}").rstrip("\n").split(SEP)
+    if "#(" in raw:
+        return int(length)
+    return min(width(tmux("display-message", "-p", "-t", session, f"#{{T:{side}}}").rstrip("\n")),
+               int(length))
+
+
+def assign_lines(windows: list[Window], room: int, first_used: int, sep: int) -> list[int]:
+    """Each window's line: the first that has room left, line 1 starting at first_used; a
+    line takes at least one window, and the last line takes what's left."""
+    lines, line, used, on_line = [], 1, first_used, 0
+    for w in windows:
+        cost = width(w.label) + sep
+        if used + cost > room and on_line and line < MAX_LINES:
+            line, used, on_line = line + 1, 0, 0
+        used += cost
+        on_line += 1
+        lines.append(line)
+    return lines
+
+
+def pack_session(session: str) -> None:
+    clients = tmux("list-clients", "-t", session, "-F", "#{client_width}").split()
+    if not clients:
+        return
+    room = min(int(c) for c in clients) - SLACK
+    sep, status = tmux("display-message", "-p", "-t", session,
+                       f"#{{window-status-separator}}{SEP}#{{status}}").rstrip("\n").split(SEP)
+    windows = [Window(*row.split(SEP)) for row in tmux(
+        "list-windows", "-t", session, "-F",
+        SEP.join(("#{window_index}", f"#{{{LINE}}}", "#{T:window-status-format}"))).splitlines()]
+
+    first_used = side_width(session, "status-left") + side_width(session, "status-right")
+    lines = assign_lines(windows, room, first_used, width(sep))
+    # Fewer lines than now only with SHRINK_MARGIN columns to spare: a dot (2 columns) coming and
+    # going at the edge flipped the count each time, resizing every pane (the tower's lead, 2026-11-29)
+    now = int(status) if status.isdigit() else 1
+    if max(lines, default=1) < now:
+        tighter = assign_lines(windows, room - SHRINK_MARGIN, first_used, width(sep))
+        if max(tighter, default=1) <= now:
+            lines = tighter
+
+    for w, line in zip(windows, lines):
+        if w.line != str(line):
+            tmux("set-option", "-w", "-t", f"{session}:{w.index}", LINE, str(line))
+    # only on a change: setting status redraws, and a redraw must not start another pack
+    count = max(lines, default=1)
+    wanted = "on" if count == 1 else str(count)
+    if status != wanted:
+        tmux("set-option", "-t", session, "status", wanted)
+
+
+def record_dots() -> None:
+    """The windows with an agent dot, a 🔕, a 💤 or the context mark, named as agent-status-bar
+    names them (their ids, a z after a snoozed one's, else a q after a quiet one's, then a c
+    after one with the 🧠 of an agent past 60% of its context; sorted, joined): it starts a pack
+    when its own set differs."""
+    rows = tmux("list-windows", "-a", "-F", f"#{{window_id}}{SEP}#{{@agent}}").splitlines()
+    dotted = {wid + ("z" if "💤" in agent else "q" if "🔕" in agent else "")
+              + ("c" if "🧠" in agent else "")
+              for wid, agent in (row.split(SEP, 1) for row in rows) if agent}
+    tmux("set-option", "-g", DOTS, "".join(sorted(dotted)))
+
+
+def pack() -> None:
+    if not tmux("show-options", "-gqv", INSTALLED).strip():
+        return
+    for session in tmux("list-sessions", "-F", "#{session_name}").splitlines():
+        pack_session(session)
+    record_dots()
+
+
+def matching_brace(s: str, start: int) -> int:
+    """Index of the } closing the #{ at start (#, #} #: are escapes)."""
+    depth, i = 0, start
+    while i < len(s):
+        if s.startswith("#{", i):
+            depth, i = depth + 1, i + 2
+            continue
+        if s[i] == "#" and s[i + 1:i + 2] in (",", "#", "}", ":"):
+            i += 2
+            continue
+        if s[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise ValueError("unbalanced format")
+
+
+def split_top_level(s: str) -> list[str]:
+    """s split on its commas outside any #{...}, tmux's own rule."""
+    parts, depth, i, last = [], 0, 0, 0
+    while i < len(s):
+        if s.startswith("#{", i):
+            depth, i = depth + 1, i + 2
+            continue
+        if s[i] == "#" and s[i + 1:i + 2] in (",", "#", "}", ":"):
+            i += 2
+            continue
+        if s[i] == "}":
+            depth -= 1
+        elif s[i] == "," and depth == 0:
+            parts.append(s[last:i])
+            last = i + 1
+        i += 1
+    parts.append(s[last:])
+    return parts
+
+
+def line_formats(default: str) -> list[str]:
+    """status-format[0..4] from tmux's default line: line 1 keeps it whole but shows its
+    windows only (and those not tagged yet: just made); lines 2-5 hold their windows' list,
+    without status-left or status-right. The window loop's two formats (the current window
+    takes the second) both get the test, or the current window would vanish."""
+    start = default.index("#{W:")
+    end = matching_brace(default, start)
+    window, current = split_top_level(default[start + 4:end])
+    before, after = default[:start], default[end + 1:]
+    list_part = before[before.index("#[list=on"):]
+
+    def windows_of(test: str) -> str:
+        return f"#{{W:#{{?{test},{window},}},#{{?{test},{current},}}}}"
+
+    def on(line: int | str) -> str:
+        return f"#{{==:#{{{LINE}}},{line}}}"
+
+    return [before + windows_of(f"#{{||:{on(1)},{on('')}}}") + after] + [
+        list_part + windows_of(on(n)) + "#[nolist]" for n in range(2, MAX_LINES + 1)]
+
+
+def install() -> int:
+    tmux("set-option", "-gu", "status-format")
+    try:
+        formats = line_formats(tmux("show-options", "-gv", "status-format[0]").rstrip("\n"))
+    except ValueError:
+        print("tmux-status-lines: this tmux's default status line has no window list to split",
+              file=sys.stderr)
+        return 1
+
+    for n, fmt in enumerate(formats):
+        tmux("set-option", "-g", f"status-format[{n}]", fmt)
+    lib = os.path.join(os.path.dirname(os.path.abspath(__file__)), "agent-hooks-lib")
+    tmux("set-option", "-g", PACK,
+         f"{os.path.abspath(__file__)} >/dev/null 2>&1 || {{ rc=$?; . {lib}; "
+         f"deadletter tmux-status-lines - \"exited $rc\"; }}")
+    for hook in HOOKS:
+        tmux("set-hook", "-g", f"{hook}[{HOOK_SLOT}]", f"run-shell -b '#{{{PACK}}}'")
+    tmux("set-option", "-g", INSTALLED, "1")
+    pack()
+    return 0
+
+
+def uninstall() -> int:
+    for hook in HOOKS:
+        tmux("set-hook", "-gu", f"{hook}[{HOOK_SLOT}]")
+    for option in (INSTALLED, DOTS, PACK, "status-format"):
+        tmux("set-option", "-gu", option)
+    for session in tmux("list-sessions", "-F", "#{session_name}").splitlines():
+        tmux("set-option", "-u", "-t", session, "status")
+    for wid in set(tmux("list-windows", "-a", "-F", "#{window_id}").split()):
+        tmux("set-option", "-wu", "-t", wid, LINE)
+    return 0
+
+
+def main() -> int:
+    args = sys.argv[1:]
+    if args in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    if not args:
+        pack()
+        return 0
+    if args == ["install"]:
+        return install()
+    if args == ["uninstall"]:
+        return uninstall()
+    print(__doc__.strip().split("\n\n")[1], file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

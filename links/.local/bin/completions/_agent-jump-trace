@@ -1,0 +1,13 @@
+#compdef agent-jump-trace
+
+_arguments -C \
+    '(- *)'{-h,--help}'[show the help]' \
+    '1:command:((on\:"trace jumps for a while, here and the Mac" off\:"stop tracing" status\:"on until when, or off" show\:"the traced jumps as timelines"))' \
+    '*::arg:->args'
+case $state in
+    args)
+        case $words[1] in
+            on)   _arguments '--for[how long to trace (30m, 2h, 1d)]:duration:' ;;
+            show) _arguments '--since[how far back (10m, 2h)]:duration:' ;;
+        esac ;;
+esac

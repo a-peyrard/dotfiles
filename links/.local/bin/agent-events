@@ -1,0 +1,159 @@
+#!/usr/bin/env python3
+# /// script
+# requires-python = ">=3.9"
+# ///
+"""
+agent-events — read the transition log (F12): every agent status change on this host.
+
+Usage: agent-events [-n N] [--pane PANE] [--src SRC] [--since WHEN] [-f] [--json]
+
+  -n N          the last N matching events (default 40; with -f, then follow)
+  --pane PANE   a pane id (%12) or a target (main:3.0)
+  --src SRC     hook (agent-state: the hook's status), dot (the status bar: what
+                the dot shows), notify (agent-notify: sent or skipped), bar (the
+                status bar: a skipped poll, its cause), next (a prefix N press)
+  --since WHEN  10s, 5m, 2h, 1d, or a date (2026-09-30T10:00)
+  -f            keep printing new events as they come (across a rotation)
+  --json        print the log lines as they are
+
+One line per event: time, src, pane, from → to, then the other fields as key=value.
+The log is ~/.cache/agent-sessions/events.jsonl ($AGENT_EVENTS_LOG), rotated to
+events.jsonl.1 past AGENT_EVENTS_MAX_BYTES; both are read, oldest first.
+"""
+
+import argparse
+import json
+import os
+import re
+import sys
+import time
+from datetime import datetime
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from agent_sessions_common import events_log_path
+
+SHOWN = ("t", "host", "src", "pane", "from", "to")
+
+
+def parse_since(text):
+    """An epoch time from '10m'-style durations or an ISO date; None if unreadable."""
+    m = re.fullmatch(r"(\d+)([smhd])", text)
+    if m:
+        return time.time() - int(m.group(1)) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    try:
+        return datetime.fromisoformat(text).timestamp()
+    except ValueError:
+        return None
+
+
+def events(lines):
+    """The events in some log lines; a broken line is skipped."""
+    for line in lines:
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and isinstance(event.get("t"), (int, float)):
+            yield event, line.rstrip("\n")
+
+
+def matches(event, args, since):
+    if args.pane and args.pane not in (event.get("pane"), event.get("target")):
+        return False
+    if args.src and event.get("src") != args.src:
+        return False
+    return since is None or event["t"] >= since
+
+
+def show(value):
+    return "-" if value is None else str(value)
+
+
+def render(event, line, as_json):
+    if as_json:
+        return line
+    when = datetime.fromtimestamp(event["t"]).strftime("%m-%d %H:%M:%S")
+    rest = " ".join(f"{k}={v}" for k, v in event.items() if k not in SHOWN and v is not None)
+    return f"{when}  {event.get('src', '?'):<6} {event.get('pane', '-'):<5} " \
+           f"{show(event.get('from'))} → {show(event.get('to'))}  {rest}".rstrip()
+
+
+def main():
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("-h", "--help", action="store_true")
+    parser.add_argument("-n", type=int, default=40)
+    parser.add_argument("--pane")
+    parser.add_argument("--src")
+    parser.add_argument("--since")
+    parser.add_argument("-f", "--follow", action="store_true")
+    parser.add_argument("--json", action="store_true")
+    args = parser.parse_args()
+    if args.help:
+        print(__doc__.strip())
+        return 0
+    since = None
+    if args.since:
+        since = parse_since(args.since)
+        if since is None:
+            print(f"agent-events: can't read --since {args.since!r} (10s, 5m, 2h, 1d or a date)", file=sys.stderr)
+            return 2
+
+    log = events_log_path()
+    found = []
+    for path in (f"{log}.1", str(log)):
+        try:
+            with open(path) as f:
+                found += [(e, line) for e, line in events(f) if matches(e, args, since)]
+        except OSError:
+            continue
+    if not found and not os.path.exists(log) and not args.follow:
+        print(f"agent-events: no transition log yet ({log})", file=sys.stderr)
+        return 0
+    for event, line in found[-args.n:] if args.n > 0 else []:
+        print(render(event, line, args.json), flush=True)
+
+    if args.follow:
+        # start from the end of what was just read
+        try:
+            with open(log) as f:
+                f.seek(0, 2)
+                offset, inode = f.tell(), os.fstat(f.fileno()).st_ino
+        except OSError:
+            offset, inode = 0, None
+        try:
+            follow_from(log, args, since, offset, inode)
+        except KeyboardInterrupt:
+            pass
+    return 0
+
+
+def follow_from(log, args, since, offset, inode):
+    """Print new matching events from offset until interrupted; reopen the log when it
+    rotates (a new inode), after draining the old one."""
+    handle = None
+    if inode is not None:
+        handle = open(log)
+        handle.seek(offset)
+    while True:
+        if handle:
+            for event, line in events(handle):
+                if matches(event, args, since):
+                    print(render(event, line, args.json), flush=True)
+        try:
+            current = os.stat(log).st_ino
+        except OSError:
+            current = None
+        if current != inode:
+            if handle:
+                for event, line in events(handle):   # written just before the move
+                    if matches(event, args, since):
+                        print(render(event, line, args.json), flush=True)
+                handle.close()
+            handle = open(log) if current is not None else None
+            inode = current
+            continue
+        time.sleep(0.3)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

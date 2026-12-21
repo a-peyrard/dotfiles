@@ -1,0 +1,1555 @@
+#!/usr/bin/env python3
+"""devs — a server's terminal tabs and its tunnel, from the laptop, as servers.toml describes them.
+
+Usage: devs [alias]            a tab on <alias>'s tmux session main (no alias: the file's default)
+       devs [alias] --workspace [<name>]
+                               a tab on its tmux session <name> (a workspace; made if absent);
+                               no name, on a terminal: pick one of the server's workspaces (● a
+                               tab open on the laptop), or + new workspace…, arrows and Enter
+       devs tunnel [alias] [--open-tabs]
+                               the server's tunnel, in this window: keep it in a window of the
+                               laptop's tmux, so closing the terminal app doesn't end it (no
+                               alias, on a terminal: pick the server, arrows and Enter);
+                               --open-tabs: a tab for each of its workspaces without one
+       devs focus [alias] [--workspace <name>]
+                               bring that tab to the front, through AeroSpace (the laptop's
+                               alias: its own tmux's tab); none: exit 3, the command that opens it
+       devs --dry-run [tunnel] [alias] [--workspace <name>]  print what it would run, run nothing
+       devs --default          print the default alias
+       devs --list-workspaces [alias]
+                               print the server's workspaces, one per line, for --workspace's
+                               completion (over tmux-remote's connection, else the tunnel; nothing
+                               without the tunnel)
+       devs -h | --help
+
+Runs on the laptop (the host whose entry says laptop = true). A server has one tunnel, and its
+tabs go through it; the certificate alone gets them in, with no second factor.
+The tunnel: <et_command> <host> -N -t <ssh_tunnel>:22 -x, an ET session with no terminal (one
+second factor): it keeps nothing to replay after the laptop sleeps, and survives the sleep. -x
+ends the user's other ET sessions on the server first: the ET server keeps a dead one forever (no
+idle timeout). It:
+  1. refuses while its own runs in another window, even waiting for its touch (its process group
+     in ~/.cache/agent-sessions/devs/<alias>-tunnel.pid), or when one of its laptop ports answers
+     ("dev_a's tunnel is already open"); its own left by a devs that was killed (launchd
+     adopted it) is closed first, another program's never touched;
+  2. runs in a process session of its own, so a Ctrl-C in a tab never reaches it, on a terminal
+     of devs's: there the server's second factor asks for a passcode, which the security key types
+     into the window, every key going to it until the port answers; the touch is asked for once
+     its output asks for the passcode, not before (ssh throws away what was typed before its
+     prompt); its output goes to ~/.cache/agent-sessions/devs/<alias>-tunnel.log, shown until its
+     port answers;
+  3. then runs the bridge through it, and `tmux-remote connect --batch <alias>` in the background,
+     so the server's box comes back with it; with --open-tabs, it also opens a Ghostty tab for
+     each of the server's tmux sessions (workspaces) that has no tab on the laptop: tmux ls
+     through the tunnel, the tabs from ps, devs <alias> [--workspace <name>] typed into the new
+     tab's shell (osascript: macOS asks once to allow it);
+  4. when it ends, says so, then waits for Enter before reopening it (another touch): a failing
+     reopen never chains into touch prompts;
+  5. stuck (the server's sshd hasn't greeted through it for 60 s of the laptop's awake time,
+     while the ET command runs: its ET client retrying forever, or its listener gone), says so
+     and offers to reopen it (Enter; on a terminal, r), but leaves it open: a network slow to
+     come back after a wake looks the same, and ET gets through that by itself; the flag goes
+     once sshd greets again;
+  6. ends with Ctrl-C, its window closing (SIGHUP) or SIGTERM, its bridge with it.
+  On a terminal, the window is a card on the alternate screen: as it opens, the touch prompt
+  and its output, dimmed; up, its ports (ET's; the bridge's, with its state), the tabs open on
+  the laptop (from ps), the last wake and today's (from the events log); just after a wake,
+  resuming; stuck, since when; closed, when. Keys:
+  r reopens it (step 4's wait), l shows its output (less), q closes it and quits. Piped: lines,
+  and Enter reopens it.
+The bridge: ssh -v -N -p <ssh_tunnel> ... -L <forward> -R <reverse> localhost, devbridge's ports,
+through the tunnel once it's up (the certificate alone: no touch), to 127.0.0.1 on both sides; it
+reconnects 2 s after any exit (a reverse a stale sshd still holds is refused for 90 s at most),
+never prompts, and goes and comes back with the tunnel (its pid in <alias>-bridge.pid: a killed
+devs's is closed as the tunnel's is). Off ET since the live test of 2026-11-24: a dead ET session
+kept its reverse's port, and the next session's same reverse made the ET server abort, so the
+first open after a dead session always failed. The reverses default to devbridge's way back to
+the laptop (19998:19998: the server's notifications reach the laptop), so a new server needs
+none; an entry's reverse list replaces it, reverse = [] opens none. A forward to the server's ET
+server (port 8080) isn't carried. With nothing to carry, no bridge.
+A tab: ssh -t -p <ssh_tunnel> localhost "tmux new -A -s <workspace>" over the tunnel, the host key
+checked as the server's, the laptop entry's ssh_agent as the key agent, forwarded (the servers'
+tools need it), keepalives every 15 s. Titled "🏢 <alias>" (main; nvim-remote-open focuses it)
+or "🏢 <alias> · <name>". Its ssh drops when the laptop sleeps (exit 255): it puts the terminal's
+modes back (mouse reporting off) and reconnects to the same workspace; without the tunnel (ssh
+refused), it waits for it, saying so, and never gives up: it looks at the port then, never while
+it answers (that connection would reach sshd without logging in, which sshd may count against
+the tunnel's address, shared by every tab). A workspace name takes letters, digits, - and _. A detach or the workspace ending (any other exit)
+ends the tab. Once its link has been lost for a second, it shows a card on the alternate screen
+(nothing goes to the scrollback): reconnecting, the try, ssh's last message; without the
+tunnel, what to run.
+The events log, ~/.cache/agent-sessions/devs/<alias>.log: the laptop's wakes, the tunnel's opens
+and ends, the tabs' drops and returns, ssh's own messages.
+Exit: a tab: its ssh's (130: Ctrl-C while it waits); the tunnel: 0 (no reopen), 1 already open,
+130 Ctrl-C; 2 usage or a file problem.
+Env: DEVS_RECONNECT_PAUSE, a tab's pause before it reconnects (2 s); DEVS_CARD_AFTER, how long a
+     tab's link is lost before its card shows (1 s); DEVS_STUCK_AFTER, step 5's 60 s;
+     DEVS_PROBE_EVERY, how often step 5 probes (15 s).
+"""
+
+import contextlib
+import errno
+import fcntl
+import math
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+import tty
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from agent_sessions_common import CACHE_DIR, SERVERS_TOML, local_port_answers, server_config, tilde  # noqa: E402
+
+# The ET terminals, before the tunnel (devs v1, 2026-11-24): et_argv, REMOTE_COMMAND,
+# workspace_argv, et_forward, start_relay, pass_on, main_tab_et_port and RETRY_WITHIN are unused.
+# They go once the tunnel has soaked three nights.
+
+# a stopped tmux client in the shell ET reopens is resumed (fg), else attach: two clients named
+# after one terminal send -c <tty> (popups) to the stopped one (a dev server, 2026-11-16). The
+# attach names the session used last that no client holds (else the one used last; none: a new
+# one): without -t, tmux picks an unattached session, any, and a reconnect landed in a stray one
+# while another tab held the oncall session in mind (a dev server, 2026-11-18).
+# main first among those (Augustin, 2026-11-18: "devs <alias> without workspace will default to
+# main?"), so a main tab reopened after a workspace tab closed doesn't take that workspace; a
+# server with no session gets one named main.
+LAST_SESSION = ("tmux ls -F '#{session_attached} #{?#{==:#{session_name},main},0,1} #{session_last_attached}"
+                " #{session_name}' 2>/dev/null | sort -k1,1n -k2,2n -k3,3nr | head -1 | cut -d' ' -f4-")
+REMOTE_COMMAND = f'fg %tmux 2>/dev/null || tmux attach -t "=$({LAST_SESSION})" || tmux new -s main'
+# The devservers' ET server (/etc/et.cfg): the bridge doesn't carry an entry's forward to it (a
+# terminal's ET session through it would pile its output into the tunnel's session)
+ET_SERVER_PORT = 8080
+# A tab's reconnection: the modes a dropped tmux client leaves on (mouse reporting
+# 1000/1002/1003/1006, focus events, bracketed paste), turned off; then the alternate screen left,
+# the cursor shown
+MODES_OFF = "\033[?1000l\033[?1002l\033[?1003l\033[?1006l\033[?1004l\033[?2004l"
+ALT_SCREEN_ON, ALT_SCREEN_OFF = "\033[?1049h\033[?25l", "\033[?1049l\033[?25h"   # the cursor hidden on it
+TERMINAL_RESET = MODES_OFF + ALT_SCREEN_OFF
+RECONNECT_PAUSE = float(os.environ.get("DEVS_RECONNECT_PAUSE") or 2)   # s before trying again
+RETRY_WITHIN = float(os.environ.get("DEVS_RETRY_WITHIN") or 60)   # s: an ET session failing sooner is retried once
+# devbridge back to the laptop: a server's devbridge send reaches the laptop's listener through it
+DEFAULT_REVERSE = ["19998:19998"]
+# A tab's ssh (the bridge's too): a dead link (the laptop asleep) ends it within 45 s, so the server's sshd and the
+# tunnel keep no backlog of it; never a prompt (as tmux-remote's): a tab reconnects with nobody
+# watching, and its card would hide one, while ssh's reason for failing shows on the card
+TAB_SSH_OPTIONS = ["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3", "-o", "ConnectTimeout=10",
+                   "-o", "BatchMode=yes"]
+STUCK_AFTER = float(os.environ.get("DEVS_STUCK_AFTER") or 60)   # s of awake time with no sshd greeting
+PROBE_EVERY = float(os.environ.get("DEVS_PROBE_EVERY") or 15)   # s between two probes of the tunnel
+PROBE_TIMEOUT = min(10, PROBE_EVERY)   # s for sshd's greeting to come through
+# The ET command's start, in its own session: devs's pseudo-terminal made its controlling terminal
+# (macOS needs the ioctl), where ssh asks for the server's second factor, a passcode the security
+# key types (live test, 2026-11-24: with no terminal, keyboard-interactive was denied at once)
+ON_TERMINAL = "import fcntl, os, sys, termios; fcntl.ioctl(0, termios.TIOCSCTTY, 0); os.execvp(sys.argv[1], sys.argv[1:])"
+DEVS_DIR = CACHE_DIR / "devs"   # the tunnels' logs, the events logs
+LOG_LIMIT = 1 << 20   # bytes: a log starts over past this
+CARD_AFTER = float(os.environ.get("DEVS_CARD_AFTER") or 1)   # s of lost link before a tab's card shows
+DARK_WAKE = 30   # s: a wake the laptop slept again within (lid closed) isn't counted
+# The cards' markup ([g]reen, [y]ellow, [r]ed, [c]yan, [b]old, [d]im, [/] back to plain), spinner, keys
+STYLES = {"g": "\033[32m", "y": "\033[33m", "r": "\033[31m", "c": "\033[36m", "b": "\033[1m", "d": "\033[2m", "/": "\033[0m"}
+MARKUP = re.compile(r"\[([gyrcbd/])\]")
+SPIN = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+# Ghostty's AppleScript (its Ghostty.sdef): a new tab in its front window (a new window without
+# one), the command typed into the tab's shell as you would type it, so it has the shell's PATH
+GHOSTTY_NEW_TAB = """on run argv
+    tell application "Ghostty"
+        set config to new surface configuration
+        set initial input of config to (item 1 of argv) & linefeed
+        if (count of windows) is 0 then
+            new window with configuration config
+        else
+            new tab in front window with configuration config
+        end if
+    end tell
+end run"""
+# The tab titled item 1 of argv (exactly, or that, a space and one of the marks, the rest of argv:
+# titled()), in any window: selected, its window and Ghostty brought forward; "selected", else
+# "none". devbridge's jump handler has a copy: a change goes in both
+GHOSTTY_SELECT_TAB = """on run argv
+    set wanted to item 1 of argv
+    set marks to rest of argv
+    tell application "Ghostty"
+        repeat with w in windows
+            repeat with t in tabs of w
+                set n to name of t
+                set hit to (n is wanted)
+                repeat with m in marks
+                    if n starts with (wanted & " " & m) then set hit to true
+                end repeat
+                if hit then
+                    select tab t
+                    activate window w
+                    activate
+                    return "selected"
+                end if
+            end repeat
+        end repeat
+    end tell
+    return "none"
+end run"""
+GHOSTTY = "com.mitchellh.ghostty"   # its bundle id, as AeroSpace knows it
+LAPTOP_TAB = "👻"   # the title of the laptop's own tmux's tab (~/.bin/local-tmux sets it)
+# The status bar's marks after a tab's title (12-12, item 6): needs input, unread, snoozed, each
+# with its count, a space before each and between a mark and its count ("🏢 dev_b · oncall 🔴 2 🔸 1";
+# unread is 🔸 since 12-14, 🟡 before, still taken); the jump handler has them too
+TAB_MARKS = ("🔴", "🟡", "🔸", "💤")
+WORKSPACE_NAME = re.compile(r"[A-Za-z0-9_-]+")   # tmux reads ; and #{...} in a name, and ps loses quotes
+SESSION_MARK = "devs-session:"   # tmux ls's lines, apart from what the remote shell's rc files print
+KEYS = {"\033[A": "up", "\033[B": "down", "k": "up", "j": "down", "\r": "enter", "\n": "enter", "\033": "esc",
+        "\004": "ctrl-d", "": "eof"}
+
+
+def et_argv(config, entry):
+    tunnels = ([f"{entry['ssh_tunnel']}:22"] if "ssh_tunnel" in entry else []) + entry.get("forward", [])
+    argv = [*config["et_command"], entry["host"]]
+    if tunnels:
+        argv += ["-t", ",".join(tunnels)]
+    reverse = entry.get("reverse", DEFAULT_REVERSE)
+    if reverse:
+        argv += ["-r", ",".join(reverse)]
+    return argv + ["-c", REMOTE_COMMAND]
+
+
+def et_forward(entry):
+    """The laptop port the entry forwards to the server's ET server, None without one."""
+    for spec in entry.get("forward", []):
+        laptop, server = spec.split(":")
+        if int(server) == ET_SERVER_PORT:
+            return int(laptop)
+    return None
+
+
+def workspace_argv(config, entry, workspace, relay=None):
+    """--workspace's session: with a forward to the ET server, an ET session of its own through
+    it (through <relay>, devs's relay to it, when given), its setup ssh over the main tab's ssh
+    tunnel (the certificate alone, as tmux-remote's); else ssh over that tunnel."""
+    agent = laptop_agent(config)
+    command = f"tmux new -A -s {shlex.quote(workspace)}"
+    et_port = et_forward(entry)
+    if et_port:
+        argv = ["et", "--ssh-option", f"Port={entry['ssh_tunnel']}", "--ssh-option", f"HostKeyAlias={entry['host']}"]
+        if agent:
+            argv += ["--ssh-option", f"IdentityAgent={agent}"]
+        return argv + [f"127.0.0.1:{relay or et_port}", "-c", command]
+    argv = ["ssh", "-t", "-p", str(entry["ssh_tunnel"]), "-o", f"HostKeyAlias={entry['host']}"]
+    if agent:
+        argv += ["-o", f"IdentityAgent={agent}"]
+    return argv + ["localhost", command]
+
+
+def laptop_agent(config):
+    """The laptop entry's ssh_agent, its ~ expanded; None without one."""
+    agent = next((e.get("ssh_agent") for e in config["servers"].values() if e.get("laptop")), None)
+    return os.path.expanduser(agent) if agent else None
+
+
+def bridge_forwards(entry):
+    """The entry's forwards the bridge carries: all but one to the ET server."""
+    return [spec for spec in entry.get("forward", []) if int(spec.split(":")[1]) != ET_SERVER_PORT]
+
+
+def tunnel_ports(entry):
+    """The laptop ports the tunnel and its bridge hold: the ssh tunnel's, the forwards'."""
+    return [entry["ssh_tunnel"]] + [int(spec.split(":")[0]) for spec in bridge_forwards(entry)]
+
+
+def tunnel_argv(config, entry):
+    """The tunnel: an ET session with no terminal (-N), so it keeps nothing to replay, carrying the
+    ssh tunnel alone; -x ends the user's other ET sessions on the server first: the ET server
+    keeps a dead one forever (no idle timeout)."""
+    return [*config["et_command"], entry["host"], "-N", "-t", f"{entry['ssh_tunnel']}:22", "-x"]
+
+
+def bridge_argv(config, entry):
+    """The bridge: ssh -N through the tunnel, carrying the entry's forwards and reverses (devbridge's
+    way back by default), to 127.0.0.1 (the laptop's devbridge listens on IPv4 alone); verbose, as
+    its messages say when it's up; None with nothing to carry. Off ET: a dead ET session kept its
+    reverse's port, and the next session's same reverse made the ET server abort."""
+    reverse = entry.get("reverse", DEFAULT_REVERSE)
+    if not bridge_forwards(entry) and not reverse:
+        return None
+    agent = laptop_agent(config)
+    argv = ["ssh", "-v", "-N", "-p", str(entry["ssh_tunnel"]), "-o", f"HostKeyAlias={entry['host']}"]
+    if agent:
+        argv += ["-o", f"IdentityAgent={agent}"]
+    argv += TAB_SSH_OPTIONS + ["-o", "ExitOnForwardFailure=yes"]
+    for flag, specs in (("-L", bridge_forwards(entry)), ("-R", reverse)):
+        for spec in specs:
+            near, far = spec.split(":")
+            argv += [flag, f"{near}:127.0.0.1:{far}"]
+    return argv + ["localhost"]
+
+
+def tunnel_ssh(config, entry, terminal):
+    """ssh over the tunnel (-t: on a <terminal>), the host key checked as the server's (the
+    certificate alone gets in, as tmux-remote's), the laptop's key agent used and forwarded: the
+    servers' tools ask it for certificates."""
+    agent = laptop_agent(config)
+    argv = ["ssh", *(["-t"] if terminal else []), "-p", str(entry["ssh_tunnel"]), "-o", f"HostKeyAlias={entry['host']}"]
+    if agent:
+        argv += ["-o", f"IdentityAgent={agent}", "-o", f"ForwardAgent={agent}"]
+    return argv + TAB_SSH_OPTIONS
+
+
+def tab_argv(config, entry, workspace):
+    """A tab's ssh: into tmux session <workspace>."""
+    return tunnel_ssh(config, entry, True) + ["localhost", f"tmux new -A -s {shlex.quote(workspace)}"]
+
+
+def connect_tmux_remote(alias):
+    """tmux-remote's connection to the server, in the background (a session of its own, no output).
+    Not a fork: the tunnel's probe thread runs, and a forked child gets only the calling thread
+    (Python 3.14 warns of the deadlocks that leaves)."""
+    try:
+        subprocess.Popen(["tmux-remote", "connect", "--batch", alias], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:   # a short PATH
+        log_event(alias, f"tmux-remote: can't run it: {e.strerror}")
+
+
+def pass_on(client, server):
+    """Copies a workspace tab's ET connection both ways until a side closes."""
+    while True:
+        for sock in select.select([client, server], [], [])[0]:
+            data = sock.recv(65536)
+            if not data:
+                return
+            if sock is server:
+                client.sendall(data)
+            else:
+                server.sendall(data)
+
+
+def main_tab_et_port(tunnel):
+    """The localhost port the server's main tab's ET command connects to (et_command's own way to
+    the server's ET server, a new one each time the main tab opens), from its command line; None
+    without it. A workspace tab's ET goes there, beside the main tab's ET session, not through the
+    forward inside it: there, what the workspace sessions printed while the Mac slept piled up in
+    the main tab's session, and past ET's limit the main tab could never resume ("Client is too
+    far behind server", a dev server, 2026-11-19)."""
+    try:
+        listed = subprocess.run(["ps", "-axww", "-o", "args="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    found = re.search(rf"\s(?:localhost|127\.0\.0\.1):(\d+) -t {tunnel}:22\b", listed)
+    return int(found.group(1)) if found else None
+
+
+def start_relay(port, tunnel):
+    """The laptop port a workspace tab's ET connects to: in threads beside the ET session, devs
+    passes each of its connections on to the main tab's own way to the ET server (main_tab_et_port,
+    looked up each time: the main tab may have reopened), else to its forward to it (<port>). It
+    leaves a connection open however long the server takes to answer: the main tab's ET command
+    lets ET connect only so often, a cut connection still took its turn, and the try after it
+    queued behind it (a dev server, 2026-11-20: after a drop, its four tabs' cuts and tries outran
+    those turns, and none got back for an hour). 127.0.0.1 alone: ssh's options for it are
+    localhost's (2026-11-19)."""
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+
+    def serve(client):
+        with client:
+            try:
+                with socket.create_connection(("localhost", main_tab_et_port(tunnel) or port)) as server:
+                    pass_on(client, server)
+            except OSError:   # refused or reset: ET tries again
+                pass
+
+    def accept():
+        while True:
+            try:
+                client, _ = listener.accept()
+            except OSError:
+                time.sleep(1)
+                continue
+            threading.Thread(target=serve, args=(client,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+    return listener.getsockname()[1]
+
+
+def styled(line):
+    """<line>'s markup as escapes; none with NO_COLOR."""
+    return MARKUP.sub(lambda m: "" if "NO_COLOR" in os.environ else STYLES[m.group(1)], line)
+
+
+def width_of(line):
+    return len(MARKUP.sub("", line))
+
+
+def clean(text, width):
+    """A program's output fit for a card: no escapes, control characters or markup, <width>
+    characters at most."""
+    text = MARKUP.sub(r"(\1)", re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x1f\x7f]", "", text))
+    return text if len(text) <= width else text[:width - 1] + "…"
+
+
+def spread(left, right, width):
+    """<left> and <right> on a line of <width>, <right> against its end."""
+    return left + " " * max(1, width - width_of(left) - width_of(right)) + right
+
+
+def span(seconds):
+    """A duration, compact: 45 s, 12 min, 3 h 12 min."""
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds} s"
+    if seconds < 3600:
+        return f"{seconds // 60} min"
+    return f"{seconds // 3600} h {seconds % 3600 // 60} min"
+
+
+def card(title, lines, footer, width):
+    """A rounded box: the title in its top border, the keys in its bottom one; <width> wide, or as
+    its widest line, at most the screen's."""
+    width = max(width, width_of(title) + 6, width_of(footer) + 6, *(width_of(line) + 4 for line in lines))
+    width = min(width, shutil.get_terminal_size().columns)
+    top = f"[d]╭─[/] [b]{title}[/] [d]{'─' * (width - 5 - width_of(title))}╮[/]"
+    body = [f"[d]│[/] {line}{' ' * (width - 4 - width_of(line))} [d]│[/]" for line in lines]
+    bottom = f"[d]╰{'─' * (width - 5 - width_of(footer))}[/] {footer} [d]─╯[/]"
+    return [top, *body, bottom]
+
+
+def paint(lines):
+    """<lines> centered on the screen, over the last frame (no clear between two: no flicker)."""
+    cols, rows = shutil.get_terminal_size()
+    left = " " * max(0, (cols - max(map(width_of, lines))) // 2)
+    frame = ["\033[K"] * max(0, (rows - len(lines)) // 2) + [left + styled(line) + "\033[K" for line in lines]
+    sys.stdout.write("\033[H" + "\n".join(frame) + "\033[J")
+    sys.stdout.flush()
+
+
+@contextlib.contextmanager
+def full_screen():
+    """The alternate screen, the cursor hidden, the keys read one by one (Ctrl-C still works); the
+    terminal put back after."""
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    sys.stdout.write(ALT_SCREEN_ON)
+    try:
+        yield
+    finally:
+        with contextlib.suppress(OSError, termios.error):   # the window closed: no terminal left
+            termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+            sys.stdout.write(ALT_SCREEN_OFF)
+            sys.stdout.flush()
+
+
+def read_typed(timeout):
+    """What was typed within <timeout> s (None: waits), as it came; b"" once the input has ended;
+    None without any."""
+    if not select.select([sys.stdin], [], [], timeout)[0]:
+        return None
+    return os.read(sys.stdin.fileno(), 1024)
+
+
+def read_key(timeout):
+    """A key within <timeout> s (None: waits), named as KEYS says (the terminal gone: eof); None
+    without one."""
+    typed = read_typed(timeout)
+    if typed is None:
+        return None
+    key = typed.decode(errors="replace")
+    return KEYS.get(key, key)
+
+
+def events_log(alias):
+    return DEVS_DIR / f"{alias}.log"
+
+
+def log_event(alias, what):
+    """A line in the server's events log, which the tunnel's window reads: the time, then <what>."""
+    path = events_log(alias)
+    try:
+        DEVS_DIR.mkdir(parents=True, exist_ok=True)
+        if path.exists() and path.stat().st_size > LOG_LIMIT:
+            path.replace(f"{path}.old")
+        with open(path, "a") as f:
+            f.write(f"{time.strftime('%F %T')} {what}\n")
+    except OSError:
+        pass
+
+
+def read_events(alias):
+    """[(time, what)]: the events log's last 256 KB."""
+    try:
+        with open(events_log(alias), "rb") as f:
+            f.seek(max(0, f.seek(0, os.SEEK_END) - (256 << 10)))
+            text = f.read().decode(errors="replace")
+    except OSError:
+        return []
+    events = []
+    for line in text.splitlines():
+        try:
+            events.append((time.mktime(time.strptime(line[:19], "%Y-%m-%d %H:%M:%S")), line[20:]))
+        except ValueError:
+            continue
+    return events
+
+
+def wakes(events):
+    """The laptop's wakes in <events>, oldest first: [(time, s until the tabs that dropped were all
+    back or closed (None: none dropped), how many of them aren't)], each up to the next wake. A
+    dark wake (lid closed: asleep again within DARK_WAKE s) doesn't count."""
+    found = [(t, int(m.group(1))) for t, what in events if (m := re.fullmatch(r"wake after (\d+) s asleep", what))]
+    tabs = [(t, m.group(1), m.group(2)) for t, what in events if (m := re.match(r"tab (\S+): (dropped|back|left)\b", what))]
+    result = []
+    for i, (woke, _) in enumerate(found):
+        following = found[i + 1] if i + 1 < len(found) else None
+        if following and following[0] - following[1] - woke < DARK_WAKE:
+            continue
+        until = following[0] if following else math.inf
+        dropped, settled, last = set(), set(), woke
+        for t, tab, what in tabs:
+            if woke - 5 <= t < until:   # a tab may log its drop a moment before the window logs the wake
+                if what == "dropped":
+                    dropped.add(tab)
+                    settled.discard(tab)
+                elif tab in dropped:
+                    settled.add(tab)
+                    last = max(last, t)
+        result.append((woke, last - woke if dropped else None, len(dropped - settled)))
+    return result
+
+
+def in_order(workspaces):
+    """<workspaces> as devs shows and opens them: main first, then the others alphabetically."""
+    return sorted(workspaces, key=lambda name: (name != "main", name))
+
+
+def open_tabs(alias, config):
+    """{workspace: connected}: the laptop's devs tabs on <alias> (from ps), connected while their ssh
+    runs; None when ps fails."""
+    listed = run_quietly(["ps", "-axww", "-o", "pid=,ppid=,args="], 5)
+    if listed.returncode != 0:
+        return None
+    listed = listed.stdout
+    procs = [line.split(None, 2) for line in listed.splitlines() if len(line.split(None, 2)) == 3]
+    with_ssh = {ppid for _, ppid, args in procs if os.path.basename(args.split()[0]) == "ssh"}
+
+    tabs = {}
+    for pid, _, args in procs:
+        words = args.split()   # python runs devs: ".../Python .../devs <args>"
+        if len(words) < 2 or not os.path.basename(words[0]).lower().startswith("python") or os.path.basename(words[1]) != "devs":
+            continue
+        rest, workspace = words[2:], "main"
+        if "--workspace" in rest[:-1]:
+            at = rest.index("--workspace")
+            rest, workspace = rest[:at] + rest[at + 2:], rest[at + 1]
+        if len(rest) > 1 or rest[:1] == ["tunnel"] or any(word.startswith("-") for word in rest):
+            continue   # the tunnel, --dry-run, --default
+        if (rest[0] if rest else config["default"]) == alias:
+            tabs[workspace] = tabs.get(workspace, False) or pid in with_ssh
+    return tabs
+
+
+class TabScreen:
+    """What a tab shows while its ssh isn't in a tmux session. On a terminal: once the link has been
+    lost for CARD_AFTER s, a card on the alternate screen, so nothing goes to the scrollback; without
+    the tunnel, what to run. Its drops, returns and ssh's own messages go to the events log. Piped:
+    lines, as before the cards."""
+
+    def __init__(self, alias, workspace, port):
+        self.alias, self.workspace, self.port = alias, workspace, port
+        self.tty = sys.stdin.isatty() and sys.stdout.isatty()
+        self.lost_at = time.time()   # a slow first connect shows the card too
+        self.tries = 0   # ssh's tries that didn't get in since then
+        self.error = ""   # ssh's last message
+        self.connected = self.ever_connected = False
+        self.carded = False   # the card is on the screen
+        self.tunnel_down = False   # the last try was refused: nothing listens on the tunnel's port
+        self.tick = 0
+
+    def note(self, what):
+        log_event(self.alias, f"tab {self.workspace}: {what}")
+
+    def wait_for_tunnel(self):
+        """While the last try was refused: the tunnel's port looked at once a second (a refused
+        connection stays on the laptop), the card meanwhile. Never a look while it answers: that
+        connection would reach the server's sshd and hang up without logging in, which sshd may
+        count against its source, the tunnel's, shared by every tab."""
+        seen = 0.0
+        while self.tunnel_down:
+            if time.time() - seen >= 1:
+                self.tunnel_down, seen = not local_port_answers(self.port), time.time()
+            if self.tunnel_down:
+                self.waiting()
+                time.sleep(0.1)
+
+    def waiting(self):
+        """A tick without a session: the card, redrawn."""
+        self.tick += 1
+        if not self.tty or time.time() - self.lost_at < CARD_AFTER:
+            return
+        if not self.carded:
+            sys.stdout.write(ALT_SCREEN_ON)
+            self.carded = True
+        paint(self.card())
+
+    def card(self):
+        s = SPIN[self.tick % len(SPIN)]
+        title = self.alias if self.workspace == "main" else f"{self.alias} · {self.workspace}"
+        lost = f"[d]{span(time.time() - self.lost_at)}[/]"
+        if self.tunnel_down:
+            return card(title, [
+                "",
+                spread(f"[c]{s}[/]  [b]Waiting for the tunnel[/]", lost, 48),
+                "",
+                "[d]tunnel [/]  [r]○[/] not open",
+                "[d]session[/]  [d]○ starts once the tunnel is up[/]",
+                "",
+                f"Run [b]devs tunnel {self.alias}[/] in a window of your",
+                "Mac's tmux: this tab connects by itself.",
+                "",
+            ], "Ctrl-C stop", 52)
+        return card(title, [
+            "",
+            spread(f"[c]{s}[/]  [b]{'Reconnecting' if self.ever_connected else 'Connecting'}[/]", lost, 48),
+            "",
+            "[d]tunnel [/]  [g]●[/] up",
+            f"[d]session[/]  [y]{s}[/] connecting · try {self.tries + 1}",
+            *([f"[d]         {clean(self.error, 39)}[/]"] if self.error else []),
+            "",
+            "[d]Your workspace keeps running on the server;[/]",
+            "[d]it comes back here as soon as the link does.[/]",
+            "",
+        ], "Ctrl-C stop", 52)
+
+    def ssh_said(self, stream):
+        """ssh's own messages (its stderr): to the events log, the last one on the card; piped, to
+        stderr too."""
+        for raw in stream:
+            line = raw.decode(errors="replace").strip()
+            if line:
+                self.error = line
+                self.note(f"ssh: {line}")
+                if not self.tty:
+                    print(line, file=sys.stderr)
+
+    def in_session(self):
+        """ssh's session started (it put the terminal in raw mode): tmux paints over the card."""
+        if self.connected:
+            return
+        if self.ever_connected:
+            self.note(f"back after {span(time.time() - self.lost_at)} (try {self.tries + 1})")
+        self.connected = self.ever_connected = True
+        self.tries, self.error, self.carded = 0, "", False
+
+    def dropped(self, rc):
+        """ssh ended with <rc>, 255: its session dropped, or a try didn't get in."""
+        if self.connected:
+            self.lost_at, self.connected = time.time(), False
+            self.note(f"dropped (exit {rc})")
+        else:
+            self.tries += 1
+        refused = "Connection refused" in self.error
+        if self.tty:
+            sys.stdout.write(MODES_OFF)   # tmux's frozen screen stays until the card
+            sys.stdout.flush()
+        elif refused and not self.tunnel_down:
+            print(f"devs: {self.alias}'s tunnel isn't open: run devs tunnel {self.alias} in a window of your "
+                  "laptop's tmux; this tab connects once it answers (Ctrl-C to stop)", file=sys.stderr)
+        elif not refused:
+            print(f"devs: the connection to {self.alias}'s workspace {self.workspace} dropped (exit {rc}): reconnecting "
+                  "(Ctrl-C to stop)", file=sys.stderr)
+        self.tunnel_down = refused
+
+    def leave(self, rc):
+        """The tab ends with <rc>: the terminal put back, but after a detach (0) from a session (tmux
+        did)."""
+        self.note(f"left (exit {rc})")
+        if self.tty and (self.carded or rc != 0):
+            sys.stdout.write(TERMINAL_RESET)
+            sys.stdout.flush()
+
+
+def run_tab_session(argv, screen):
+    """The tab's ssh, polled: the card while it connects, until its session starts; its messages to
+    the screen. Its exit."""
+    child = subprocess.Popen(argv, stderr=subprocess.PIPE)
+    reader = threading.Thread(target=screen.ssh_said, args=(child.stderr,), daemon=True)
+    reader.start()
+    try:
+        while child.poll() is None:
+            if screen.tty and not termios.tcgetattr(sys.stdin.fileno())[3] & termios.ICANON:
+                screen.in_session()
+                time.sleep(0.5)
+            else:
+                screen.waiting()
+                time.sleep(0.1)
+    finally:
+        if child.poll() is None:   # Ctrl-C while it connects (it got the SIGINT too), or a signal for devs alone
+            child.terminate()   # not KILL: ssh puts the terminal back
+            try:
+                child.wait(2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+    reader.join(1)
+    return child.returncode
+
+
+def tab_title(alias, workspace):
+    """The title of <alias>'s tab on <workspace>."""
+    return f"🏢 {alias}" if workspace == "main" else f"🏢 {alias} · {workspace}"
+
+
+def titled(name, title):
+    """Whether a tab or window named <name> is the tab titled <title>: exactly, or followed by the
+    status bar's marks (a space, then one of TAB_MARKS: a workspace's suffix starts " · ")."""
+    return name == title or any(name.startswith(f"{title} {mark}") for mark in TAB_MARKS)
+
+
+def tab_command(alias, workspace):
+    """The command that opens <alias>'s tab on <workspace>."""
+    return f"devs {alias}" + ("" if workspace == "main" else f" --workspace {workspace}")
+
+
+def open_workspace_tab(alias, config, entry, workspace):
+    """A tab on <workspace> (main: devs <alias>'s), over the tunnel. Its ssh doesn't survive the
+    laptop's sleep (exit 255): it puts the terminal's modes back (tmux's mouse reporting, left on,
+    filled the tab with escape codes: Augustin, 2026-11-18) and reconnects to the same workspace.
+    It never gives up: while the tunnel's port is quiet (ssh refused), it waits for it. A detach,
+    or the workspace ending (any other exit), ends the tab."""
+    argv = tab_argv(config, entry, workspace)
+    title = tab_title(alias, workspace)
+    screen = TabScreen(alias, workspace, entry["ssh_tunnel"])
+    try:
+        while True:
+            screen.wait_for_tunnel()
+            if screen.tty:
+                sys.stdout.write(f"\033]2;{title}\007")
+                sys.stdout.flush()
+
+            rc = run_tab_session(argv, screen)
+            if rc != 255:
+                screen.leave(rc)
+                return rc
+
+            screen.dropped(rc)
+            deadline = time.time() + (0 if screen.tunnel_down else RECONNECT_PAUSE)
+            while time.time() < deadline:
+                screen.waiting()
+                time.sleep(0.1)
+    except KeyboardInterrupt:
+        screen.leave(130)
+        return 130
+
+
+def ssh_greets(port, timeout):
+    """Whether the server's sshd greets through the tunnel's <port> within <timeout> s."""
+    try:
+        conn = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    except OSError:
+        return False
+    with conn:
+        greeting = b""
+        try:
+            while len(greeting) < 4 and (chunk := conn.recv(4 - len(greeting))):
+                greeting += chunk
+        except OSError:
+            pass
+        return greeting == b"SSH-"
+
+
+def signal_group(pgid, sig):
+    try:
+        os.killpg(pgid, sig)
+        return True
+    except (ProcessLookupError, PermissionError):
+        return False
+
+
+def end_group(pgid, child=None):
+    """TERM to process group <pgid>, KILL to what's left of it 3 s later, or as soon as <child>,
+    its leader (reaped), has ended."""
+    signal_group(pgid, signal.SIGTERM)
+    deadline = time.time() + 3
+    while time.time() < deadline and (child.poll() is None if child else signal_group(pgid, 0)):
+        time.sleep(0.05)
+    signal_group(pgid, signal.SIGKILL)
+    if child:
+        child.wait()
+
+
+def tunnel_record(alias):
+    """The pid file of the tunnel devs started for <alias>: its process group."""
+    return DEVS_DIR / f"{alias}-tunnel.pid"
+
+
+def bridge_record(alias):
+    """The pid file of the bridge devs started for <alias>: its process group."""
+    return DEVS_DIR / f"{alias}-bridge.pid"
+
+
+def recorded(path, signature):
+    """(process group, its parent) of the process <path> records, while it runs and its command
+    line has <signature> (checked against ps, as a pid another program reused isn't it); None."""
+    try:
+        group = int(path.read_text())
+    except (OSError, ValueError):
+        return None
+    listed = run_quietly(["ps", "-o", "ppid=,args=", "-p", str(group)], 5)
+    fields = listed.stdout.split(None, 1)
+    if listed.returncode != 0 or len(fields) < 2 or not re.search(signature, f" {fields[1]}"):
+        return None
+    return group, int(fields[0])
+
+
+def tunnel_busy(alias, entry):
+    """Why the tunnel can't open, None when it can: devs's own runs in another window (even waiting
+    for its touch, no port yet), or one of its laptop ports answers. devs's own tunnel and bridge,
+    left by a devs that was killed (launchd adopted them: parent 1), are closed first; another
+    program's are never touched."""
+    port = entry["ssh_tunnel"]
+    tunnel = recorded(tunnel_record(alias), rf"\s-N -t {port}:22\b")
+    if tunnel and tunnel[1] != 1:
+        return f"devs: {alias}'s tunnel is already open in another window (process {tunnel[0]})"
+    leftovers = [(what, found[0]) for what, found in
+                 (("tunnel", tunnel), ("bridge", recorded(bridge_record(alias), rf"\s-N -p {port}\s"))) if found and found[1] == 1]
+    for what, group in leftovers:
+        print(f"devs: closing a {what} to {alias} left by a devs that was killed (process group {group})", file=sys.stderr)
+        end_group(group)
+
+    ports = tunnel_ports(entry)
+    deadline = time.time() + (5 if leftovers else 0)
+    while time.time() < deadline and any(local_port_answers(port) for port in ports):
+        time.sleep(0.2)
+    taken = next((port for port in ports if local_port_answers(port)), None)
+    return f"devs: {alias}'s tunnel is already open (port {taken} answers)" if taken else None
+
+
+class Bridge:
+    """devbridge's ports, through the tunnel (bridge_argv): off while the tunnel isn't up; once it
+    is, connecting, then up (authenticated, each reverse granted), and RECONNECT_PAUSE s after any
+    exit, again: a reverse a stale sshd still holds (90 s at most) is refused, then granted. No
+    prompt, no touch: the certificate alone gets it in. Its connects, ups and ends go to the
+    events log, with ssh's last message."""
+
+    def __init__(self, alias, argv):
+        self.alias, self.argv = alias, argv
+        self.reverses = argv.count("-R")
+        self.child, self.reader, self.state, self.retry_at = None, None, "off", 0.0
+        self.message, self.authenticated, self.granted = "", False, 0
+
+    def check(self, tunnel_up):
+        """Moves it on: started once the tunnel is up, up once ssh says so, again after an exit."""
+        if not tunnel_up:
+            self.stop("the tunnel isn't up")
+            return
+        if self.child and self.child.poll() is not None:
+            self.reader.join(1)
+            log_event(self.alias, f"bridge ended (exit {self.child.returncode})" + (f": {self.message}" if self.message else ""))
+            bridge_record(self.alias).unlink(missing_ok=True)
+            self.child, self.state, self.retry_at = None, "reconnecting", time.time() + RECONNECT_PAUSE
+        if self.child is None and time.time() >= self.retry_at:
+            self.start()
+        if self.state == "connecting" and self.authenticated and self.granted >= self.reverses:
+            self.state = "up"
+            log_event(self.alias, "bridge up")
+
+    def start(self):
+        self.message, self.authenticated, self.granted = "", False, 0
+        self.child = subprocess.Popen(self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.PIPE, start_new_session=True)
+        self.reader = threading.Thread(target=self.read, args=(self.child.stderr,), daemon=True)
+        self.reader.start()
+        bridge_record(self.alias).write_text(str(self.child.pid))
+        self.state = "connecting"
+        log_event(self.alias, "bridge connecting")
+
+    def read(self, stream):
+        """ssh's messages (-v): when it's in and each reverse granted; the last other one kept."""
+        for raw in stream:
+            line = raw.decode(errors="replace").strip()
+            if line.startswith("Authenticated to"):
+                self.authenticated = True
+            elif "remote forward success" in line:
+                self.granted += 1
+            elif line and not line.startswith("debug"):
+                self.message = line
+
+    def stop(self, why):
+        if self.child:
+            if self.child.poll() is None:
+                self.child.terminate()
+                try:
+                    self.child.wait(2)
+                except subprocess.TimeoutExpired:
+                    self.child.kill()
+                    self.child.wait()
+            self.reader.join(1)
+            bridge_record(self.alias).unlink(missing_ok=True)
+            log_event(self.alias, f"bridge stopped: {why}")
+        self.child, self.state, self.retry_at = None, "off", 0.0
+
+
+class Tunnel:
+    """A server's tunnel, in a process session of its own (a Ctrl-C in a tab never reaches it), its
+    output in <alias>-tunnel.log. state: opening until its port answers, then up; closed once it
+    ended or devs closed it. While it's up, a thread probes it: the server's sshd greets through
+    it. When no greeting comes for STUCK_AFTER s, it's stuck: its ET client retries forever
+    without exiting (or lost its listener), and every tab of the server waits on it. Flagged,
+    not closed: a network slow to come back after a wake looks the same, and ET gets through
+    that by itself. Its opens, ends, flags and the laptop's wakes go to the events log."""
+
+    def __init__(self, alias, argv, port, bridge=None):
+        self.alias, self.argv, self.port = alias, argv, port
+        self.bridge = Bridge(alias, bridge) if bridge else None
+        self.log = DEVS_DIR / f"{alias}-tunnel.log"
+        self.child, self.state, self.exit = None, "closed", None
+        self.counted_from = math.inf   # time.monotonic(): probes started earlier don't count
+        self.up_since = self.ended_at = self.woke_at = self.greeted_at = self.stuck_at = 0.0   # time.time()s
+        self.stuck = False
+        self.failing_since = None   # time.monotonic() of the first failed probe in a row
+        # grows by the length of each sleep: monotonic time stops while the laptop sleeps
+        self.clock_gap = time.time() - time.monotonic()
+        self.probe_now = threading.Event()
+        threading.Thread(target=self.probe, daemon=True).start()
+
+    def open(self):
+        """Starts it on a pseudo-terminal of devs's (ON_TERMINAL), its output copied to the log;
+        returns the log's offset where that output starts."""
+        if not shutil.which(self.argv[0]):
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), self.argv[0])
+        DEVS_DIR.mkdir(parents=True, exist_ok=True)
+        if self.log.exists() and self.log.stat().st_size > LOG_LIMIT:
+            self.log.unlink()
+        with open(self.log, "ab") as out:
+            out.write(f"---- {time.strftime('%F %T')} {shlex.join(self.argv)}\n".encode())
+            start = self.output_start = out.tell()
+
+        self.terminal, side = os.openpty()
+        fcntl.ioctl(side, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
+        try:
+            self.child = subprocess.Popen([sys.executable, "-c", ON_TERMINAL, *self.argv], stdin=side, stdout=side,
+                                          stderr=side, start_new_session=True)
+        finally:
+            os.close(side)
+        self.copier = threading.Thread(target=self.copy_output, args=(self.terminal,), daemon=True)
+        self.copier.start()
+        tunnel_record(self.alias).write_text(str(self.child.pid))
+        self.state, self.counted_from, self.failing_since = "opening", math.inf, None
+        log_event(self.alias, "tunnel opening")
+        return start
+
+    def close(self):
+        if self.bridge:
+            self.bridge.stop("the tunnel closed")
+        if self.child:
+            end_group(self.child.pid, self.child)
+            tunnel_record(self.alias).unlink(missing_ok=True)
+            self.copier.join(1)   # its terminal's other side went with the group: the copy ends
+            os.close(self.terminal)
+        self.child, self.state, self.stuck = None, "closed", False
+
+    def copy_output(self, terminal):
+        """The command's output, from its terminal to the log, until that terminal closes."""
+        with open(self.log, "ab") as out:
+            while True:
+                try:
+                    data = os.read(terminal, 4096)
+                except OSError:   # EIO: no process has its other side open any more
+                    return
+                if not data:
+                    return
+                out.write(data)
+                out.flush()
+
+    def asks_passcode(self):
+        """Whether the command's output since it opened asks for a passcode (the server's second
+        factor): the key's touch must wait for it, as ssh throws away what was typed before its
+        prompt (a touch lost, 2026-11-24)."""
+        return re.search(r"passcode", log_since(self.log, self.output_start).decode(errors="replace"), re.I) is not None
+
+    def type(self, typed):
+        """<typed> to the command's terminal: the passcode the security key types, its Enter."""
+        if self.child:
+            with contextlib.suppress(OSError):
+                os.write(self.terminal, typed)
+
+    def check(self):
+        """Moves the state on; returns what happened: "up", "down" (it ended: exit), "stuck",
+        "unstuck" (sshd greets again), or None."""
+        gap = time.time() - time.monotonic()
+        if gap - self.clock_gap > 5:   # the laptop slept: failures across a sleep don't count
+            log_event(self.alias, f"wake after {int(gap - self.clock_gap)} s asleep")
+            self.counted_from, self.failing_since, self.woke_at = time.monotonic(), None, time.time()
+            self.probe_now.set()
+        self.clock_gap = gap
+        if self.bridge:
+            self.bridge.check(self.state == "up")
+
+        if self.state == "closed":
+            return None
+        self.exit = self.child.poll()
+        if self.exit is not None:
+            self.close()
+            self.ended_at = time.time()
+            log_event(self.alias, f"tunnel down (exit {self.exit})")
+            return "down"
+        if self.state == "opening" and local_port_answers(self.port):
+            self.counted_from, self.up_since = time.monotonic(), time.time()
+            self.state = "up"   # after counted_from: the probe thread reads it once it sees up
+            log_event(self.alias, "tunnel up")
+            connect_tmux_remote(self.alias)
+            return "up"
+        failing = self.failing_since
+        if self.state == "up" and not self.stuck and failing is not None and time.monotonic() - failing >= STUCK_AFTER:
+            self.stuck, self.stuck_at = True, time.time()
+            log_event(self.alias, "tunnel stuck")
+            return "stuck"
+        if self.stuck and failing is None:
+            self.stuck = False
+            log_event(self.alias, "tunnel answers again")
+            return "unstuck"
+        return None
+
+    def probe(self):
+        """Every PROBE_EVERY s while up (at once after a wake): the greeting, or since when it has
+        failed (no greeting, or nothing listening while the ET command runs)."""
+        while True:
+            started = time.monotonic()
+            if self.state == "up":
+                greeted = ssh_greets(self.port, PROBE_TIMEOUT)
+                if self.state == "up" and started >= self.counted_from:   # not from before a wake or a reopen
+                    self.failing_since = None if greeted else self.failing_since or started
+                    self.greeted_at = time.time() if greeted else self.greeted_at
+            self.probe_now.wait(PROBE_EVERY)
+            self.probe_now.clear()
+
+
+def log_since(log, offset):
+    """What <log> got past <offset>."""
+    try:
+        with open(log, "rb") as f:
+            f.seek(offset)
+            return f.read()
+    except OSError:
+        return b""
+
+
+class TunnelLines:
+    """The tunnel's window piped (no terminal): its output until its port answers (what comes on
+    stdin meanwhile goes to the command: its passcode), a line at each change; when it ends, Enter
+    (a line on stdin) reopens it, EOF quits; while it's stuck, Enter reopens it."""
+
+    def __init__(self, tunnel):
+        self.tunnel, self.shown, self.offering, self.input_ended = tunnel, None, False, False
+
+    def opened(self, start):
+        print(f"devs: opening {self.tunnel.alias}'s tunnel", file=sys.stderr)
+        self.shown, self.offering, self.told = start, False, False
+
+    def update(self, event):
+        alias = self.tunnel.alias
+        if self.shown is not None and not self.input_ended:   # while it opens, stdin is the command's: its passcode
+            typed = read_typed(0)
+            if typed == b"":
+                self.input_ended = True
+            elif typed:
+                self.tunnel.type(typed)
+        if self.shown is not None:
+            new = log_since(self.tunnel.log, self.shown)
+            sys.stdout.buffer.write(new)
+            sys.stdout.flush()
+            self.shown += len(new)
+            if not self.told and self.tunnel.asks_passcode():
+                print("\ndevs: the server asks for its passcode: touch your security key", file=sys.stderr)
+                self.told = True
+        if event == "up":
+            self.shown = None
+            print(f"devs: {alias}'s tunnel is up: its tabs connect through it (Ctrl-C closes it)", file=sys.stderr)
+        elif event == "stuck":
+            print(f"devs: tunnel to {alias} seems stuck: the server's ssh hasn't greeted through it for {STUCK_AFTER:g} s "
+                  "(a network still coming back looks the same); press Enter to reopen it (touch your key)", file=sys.stderr)
+            self.offering = True
+        elif event == "unstuck":
+            print(f"devs: tunnel to {alias} answers again", file=sys.stderr)
+            self.offering = False
+        elif event == "down":
+            self.shown, self.offering = None, False
+            print(f"devs: tunnel to {alias} down (exit {self.tunnel.exit})", file=sys.stderr)
+            try:
+                input(f"devs: press Enter to reopen the tunnel to {alias} (touch your key) ")
+            except EOFError:
+                return "quit"
+            return "open"
+
+        if self.offering and select.select([sys.stdin], [], [], 0)[0]:
+            if sys.stdin.readline():
+                return "open"
+            self.offering = False   # EOF: nobody to answer
+        time.sleep(0.2)
+        return None
+
+
+def port_label(server_port, laptop_port, back):
+    """What a port of the tunnel carries, as far as devs knows: the tabs' ssh, devbridge (its ports
+    in DEVBRIDGE_SERVER_PORT and DEVBRIDGE_MAC_PORT)."""
+    if server_port == 22 and not back:
+        return "ssh: tabs, status bar"
+    devbridge = os.environ.get("DEVBRIDGE_MAC_PORT" if back else "DEVBRIDGE_SERVER_PORT")
+    if devbridge == str(laptop_port if back else server_port):
+        return "devbridge back to the Mac" if back else "devbridge"
+    return "back to the Mac" if back else "forward"
+
+
+class TunnelWindow:
+    """The tunnel's window on a terminal, on the alternate screen: a card redrawn every tick, as it
+    opens (its touch prompt, its output dimmed; every key goes to the command then: the passcode
+    the security key types), up (its ports, the tabs from ps, the last wake and today's from the
+    events log), resuming just after a wake, closed. Keys: r reopens it, l shows its output (less),
+    q closes it and quits; Ctrl-C closes it, as it opens too."""
+
+    def __init__(self, tunnel, config, entry):
+        self.tunnel, self.config, self.entry = tunnel, config, entry
+        self.start, self.tick, self.data_at = 0, 0, 0.0
+        self.tabs, self.events = {}, []
+
+    def opened(self, start):
+        self.start = start
+
+    def update(self, _event):
+        self.tick += 1
+        if time.time() - self.data_at >= 2:
+            self.tabs, self.events = open_tabs(self.tunnel.alias, self.config) or {}, read_events(self.tunnel.alias)
+            self.data_at = time.time()
+        paint(self.opening_card() if self.tunnel.state == "opening" else self.dashboard())
+
+        if self.tunnel.state == "opening":   # every key is the command's: the passcode has letters (l, r, q)
+            typed = read_typed(0.1)
+            if typed == b"":
+                return "quit"
+            if typed:
+                self.tunnel.type(typed)
+            return None
+        key = read_key(0.1)
+        if key in ("q", "eof"):   # q alone: a stray Esc mustn't cost a touch
+            return "quit"
+        if key == "r" and self.tunnel.state != "opening":
+            return "open"
+        if key == "l":
+            self.show_log()
+        return None
+
+    def show_log(self):
+        """The tunnel's output, in less. A Ctrl-C there is less's (it stops a follow or a search):
+        it doesn't close the tunnel."""
+        quiet = signal.signal(signal.SIGINT, lambda *_: None)
+        try:
+            subprocess.run(["less", "-R", "+G", str(self.tunnel.log)])
+        except OSError:
+            pass
+        finally:
+            signal.signal(signal.SIGINT, quiet)
+        sys.stdout.write(ALT_SCREEN_ON)   # less left it
+
+    def opening_card(self):
+        output = [clean(line, 50) for line in log_since(self.tunnel.log, self.start).decode(errors="replace").splitlines()
+                  if line.strip()][-6:]
+        return card(f"{self.tunnel.alias} tunnel", [
+            "",
+            f"[y]{SPIN[self.tick % len(SPIN)]}[/]  [b]Opening[/]  {self.entry['host']}",
+            "",
+            "    [b]Touch your security key[/]" if self.tunnel.asks_passcode() else
+            "    [d]Wait for the server to ask for its passcode[/]",
+            "",
+            *(f"[d]┊ {line}[/]" for line in output),
+            *([""] if output else []),
+        ], "Ctrl-C cancel", 56)
+
+    def dashboard(self):
+        tunnel, now, s = self.tunnel, time.time(), SPIN[self.tick % len(SPIN)]
+        resuming = now - tunnel.woke_at < 60 and (tunnel.greeted_at < tunnel.woke_at or not all(self.tabs.values()))
+        if tunnel.state == "closed":
+            ended = time.strftime("%H:%M", time.localtime(tunnel.ended_at))
+            head = spread("[r]○  [b]Tunnel closed[/]", f"[d]{self.config['et_command'][0]} exited at {ended}[/]", 62)
+            detail, dot, waiting = "your tabs wait, and come back by themselves once it reopens", "[r]○[/]", "[y]◌[/]"
+        elif tunnel.stuck:
+            since = time.strftime("%H:%M", time.localtime(tunnel.stuck_at))
+            head = spread("[r]◌  [b]Stuck?[/]", f"[d]no ssh through it since {since}[/]", 62)
+            detail, dot, waiting = "its ET may be retrying forever; a network coming back looks the same", "[y]◌[/]", "[y]◌[/]"
+        elif resuming:
+            head = spread(f"[y]{s}  [b]Resuming after sleep[/]", f"[d]Mac woke {span(now - tunnel.woke_at)} ago[/]", 62)
+            detail, dot, waiting = "catching up with the server; tabs follow in a moment", f"[y]{s}[/]", f"[y]{s}[/]"
+        else:
+            head = spread("[g]●  [b]Connected[/]", f"[d]up[/] {span(now - tunnel.up_since)}", 62)
+            detail = f"{self.entry['host']} · ET through {self.config['et_command'][0]}"
+            dot, waiting = "[g]●[/]", "[y]◌[/]"
+
+        bridged = [(int(spec.split(":")[0]), "→", int(spec.split(":")[1])) for spec in bridge_forwards(self.entry)]
+        bridged += [(int(spec.split(":")[1]), "←", int(spec.split(":")[0])) for spec in self.entry.get("reverse", DEFAULT_REVERSE)]
+        bridge = tunnel.bridge.state if tunnel.bridge else "off"
+        bridge_state = {"up": "[g]● up[/]", "connecting": f"[y]{s} connecting[/]", "reconnecting": "[y]◌ reconnecting[/]",
+                        "off": "[d]○ waits for the tunnel[/]"}[bridge]
+        bridge_dot = {"up": "[g]●[/]", "off": "[r]○[/]"}.get(bridge, "[y]◌[/]")
+        tabs = "  ".join(f"{'[g]●[/]' if connected and tunnel.state == 'up' else waiting} {workspace}"
+                         for workspace, connected in ((name, self.tabs[name]) for name in in_order(self.tabs)))
+        return card(f"{tunnel.alias} tunnel", [
+            "",
+            head,
+            f"   [d]{detail}[/]",
+            *(["", "   [b]Press r to reopen[/] [d](touch your security key)[/]"] if tunnel.state == "closed" or tunnel.stuck else []),
+            "",
+            "[b]Ports[/]  [d]ET[/]",
+            f"  {self.entry['ssh_tunnel']:<5} → :22      {port_label(22, self.entry['ssh_tunnel'], False):<27}{dot}",
+            *(["", spread("[b]Bridge[/] [d]ssh through the tunnel[/]", bridge_state, 62)] if bridged else []),
+            *(f"  {laptop:<5} {arrow} :{server:<5}   {port_label(server, laptop, arrow == '←'):<27}{bridge_dot}"
+              for laptop, arrow, server in bridged),
+            "",
+            f"[b]Tabs[/]   {tabs or '[d]none open[/]'}",
+            "",
+            *self.wake_lines(now),
+            "",
+        ], "r reopen · l log · " + ("q quit" if tunnel.state == "closed" else "q close tunnel"), 66)
+
+    def wake_lines(self, now):
+        found = wakes(self.events)
+        if found:
+            woke, back, missing = found[-1]
+            last = time.strftime("%H:%M:%S", time.localtime(woke)) + " · " + (
+                f"[y]{missing} tab{'' if missing == 1 else 's'} not back[/]" if missing else
+                f"tabs back in [g]{span(back)}[/]" if back is not None else "tabs stayed connected")
+        else:
+            last = "[d]none yet[/]"
+        midnight = time.mktime(time.localtime(now)[:3] + (0, 0, 0, 0, 0, -1))
+        today = [(back, missing) for woke, back, missing in found if woke >= midnight]
+        slowest = [back for back, missing in today if back is not None and not missing]
+        drops = sum(1 for t, what in self.events if t >= midnight and re.match(r"tunnel (down|stuck)", what))
+        return [f"[b]Last wake[/]  {last}",
+                f"[b]Today[/]      {len(today)} wake{'' if len(today) == 1 else 's'}"
+                + (f" · slowest {span(max(slowest))}" if slowest else "")
+                + (" · tunnel never dropped" if not drops else f" · {drops} tunnel drop{'' if drops == 1 else 's'}")]
+
+
+def server_workspaces(alias, config, entry, connect_timeout=10):
+    """(the server's tmux sessions, its workspaces, None on a failure; why then): tmux ls, first
+    over tmux-remote's connection to it (its ControlMaster: a tenth of a second; a dead one fails
+    at once), else through the tunnel (ssh, never prompting, giving up after <connect_timeout> s);
+    what the remote shell's rc files print left out."""
+    command = f"tmux ls -F '{SESSION_MARK}#{{session_name}}'"
+    listed = run_quietly(["tmux-remote", "exec", alias, command], connect_timeout)
+    if listed.returncode != 0:
+        ssh = tunnel_ssh(config, entry, False)   # ssh takes an option's first value: the timeout goes first
+        listed = run_quietly([ssh[0], "-o", f"ConnectTimeout={connect_timeout}", *ssh[1:], "localhost", command],
+                             connect_timeout + 20)
+    if listed.returncode != 0:
+        return None, f"tmux ls failed (exit {listed.returncode}): {listed.stderr.strip()}"
+    return [line[len(SESSION_MARK):] for line in listed.stdout.splitlines() if line.startswith(SESSION_MARK)], ""
+
+
+def open_missing_tabs(alias, config, entry):
+    """A Ghostty tab for each of the server's workspaces that has no tab on the laptop (ps), typing
+    devs <alias> [--workspace <name>] into its shell. What it did, or why it couldn't, goes to the
+    events log."""
+    sessions, error = server_workspaces(alias, config, entry)
+    if sessions is None:
+        log_event(alias, f"discovery: {error}")
+        return
+    tabs = open_tabs(alias, config)
+    if tabs is None:
+        log_event(alias, "discovery: no tab opened: ps failed")
+        return
+
+    for session in in_order(sessions):
+        if not session or session in tabs:
+            continue
+        if not WORKSPACE_NAME.fullmatch(session):
+            log_event(alias, f"discovery: no tab on {session}: a workspace name takes letters, digits, - and _")
+            continue
+        opened = run_quietly(["osascript", "-e", GHOSTTY_NEW_TAB, tab_command(alias, session)], 120)   # macOS may ask to allow it
+        log_event(alias, f"discovery: opened a tab on {session}" if opened.returncode == 0 else
+                  f"discovery: no tab on {session}: osascript failed (exit {opened.returncode}): {opened.stderr.strip()}")
+
+
+def run_quietly(argv, timeout):
+    """<argv>'s CompletedProcess, its output captured, nothing on stdin; a failed one (exit None)
+    when it can't run or outlasts <timeout> s."""
+    try:
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return subprocess.CompletedProcess(argv, None, "", str(e))
+
+
+def tunnel_loop(tunnel, view, when_up):
+    """Opens the tunnel, then moves it on and shows it until the view says quit, <when_up> (if any)
+    in the background each time it comes up (after the last one, if it still runs); an error message
+    when it can't run."""
+    action, helper, pending = "open", None, False
+    while action != "quit":
+        if action == "open":
+            tunnel.close()
+            try:
+                view.opened(tunnel.open())
+            except OSError as e:
+                return f"devs: can't run {tunnel.argv[0]}: {e.strerror}"
+        event = tunnel.check()
+        pending = pending or (event == "up" and when_up is not None)
+        if pending and not (helper and helper.is_alive()):   # one at a time; an up meanwhile gets the next
+            helper, pending = threading.Thread(target=when_up, daemon=True), False
+            helper.start()
+        action = view.update(event)
+    return None
+
+
+def run_tunnel(alias, config, entry, open_all):
+    """devs tunnel <alias>: the server's tunnel, in this window, until q, Ctrl-C, SIGHUP or SIGTERM,
+    which close it; when it ends, it waits for r (piped: Enter) before reopening it. <open_all>
+    (--open-tabs): a tab for each workspace without one, each time it comes up."""
+    busy = tunnel_busy(alias, entry)
+    if busy:
+        print(busy, file=sys.stderr)
+        return 1
+
+    tunnel = Tunnel(alias, tunnel_argv(config, entry), entry["ssh_tunnel"], bridge_argv(config, entry))
+    window = sys.stdin.isatty() and sys.stdout.isatty()
+    if window:
+        sys.stdout.write(f"\033]2;🔌 {alias} tunnel\007")
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, lambda signum, _: sys.exit(128 + signum))
+    try:
+        with full_screen() if window else contextlib.nullcontext():
+            error = tunnel_loop(tunnel, TunnelWindow(tunnel, config, entry) if window else TunnelLines(tunnel),
+                                (lambda: open_missing_tabs(alias, config, entry)) if open_all else None)
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):   # a second one mustn't cut the close short
+            signal.signal(sig, signal.SIG_IGN)
+        tunnel.close()
+    if error:
+        print(error, file=sys.stderr)
+        return 2
+    return 0
+
+
+def pick_server(config):
+    """devs tunnel with no alias, on a terminal: a card of the servers but the laptop, each with its
+    tunnel's state; ↑↓ and Enter pick one; q, Esc or Ctrl-C, none."""
+    servers = [alias for alias, entry in config["servers"].items() if not entry.get("laptop") and "ssh_tunnel" in entry]
+    if not servers:
+        return None
+
+    rows = []
+    for alias in servers:
+        entry = config["servers"][alias]
+        ups = [t for t, what in read_events(alias) if what == "tunnel up"]
+        status = (f"[g]● up[/]" + (f" [d]{span(time.time() - ups[-1])}[/]" if ups else "")
+                  if local_port_answers(entry["ssh_tunnel"]) else "[d]○ not open[/]")
+        rows.append((alias, ".".join(entry["host"].split(".")[:2]), status))
+    host_width = max(len(host) for _, host, _ in rows) + 3
+    choice = choose("devs tunnel", [(alias, f"{host}{' ' * (host_width - len(host))}{status}") for alias, host, status in rows],
+                    servers.index(config["default"]) if config["default"] in servers else 0, 56)
+    return None if choice is None else servers[choice]
+
+
+def pick_workspace(alias, config, entry):
+    """devs [alias] --workspace with no name, on a terminal: a card of the server's workspaces
+    (server_workspaces), ● for one with a tab on the laptop (open_tabs), and + new workspace…,
+    which asks for its name; ↑↓ and Enter pick one. (the workspace, None for none; why it can't
+    list them)."""
+    workspaces, error = server_workspaces(alias, config, entry)
+    if workspaces is None:
+        refused = "Connection refused" in error
+        return None, (f"{alias}'s tunnel isn't open: run devs tunnel {alias} in a window of your laptop's tmux" if refused
+                      else f"no list of {alias}'s workspaces: {error}")
+    workspaces = in_order(name for name in workspaces if WORKSPACE_NAME.fullmatch(name))
+    tabs = open_tabs(alias, config) or {}
+
+    rows = [(name, "[g]●[/] open in a tab" if name in tabs else "[d]○[/]") for name in workspaces]
+    choice = choose(f"{alias} · workspaces", [*rows, ("+ new workspace…", "")], 0, 50)
+    if choice is None or choice < len(workspaces):
+        return (None if choice is None else workspaces[choice]), None
+    while True:
+        try:
+            name = input("devs: the new workspace's name (letters, digits, - and _): ").strip()
+        except EOFError:
+            return None, None
+        if not name or WORKSPACE_NAME.fullmatch(name):
+            return name or None, None
+        print(f"devs: {name}: a workspace name takes letters, digits, - and _", file=sys.stderr)
+
+
+def list_workspaces(alias):
+    """devs --list-workspaces [alias], its completion's: the server's workspaces (server_workspaces,
+    quick: 2 s at most), one per line; nothing at all without the tunnel. 0 when it could list
+    them."""
+    config, _ = server_config()
+    alias = alias or (config or {}).get("default")
+    entry = (config or {}).get("servers", {}).get(alias)
+    if not entry or "ssh_tunnel" not in entry:
+        return 1
+    workspaces, _ = server_workspaces(alias, config, entry, 2)
+    for name in workspaces or []:
+        if WORKSPACE_NAME.fullmatch(name):
+            print(name)
+    return 0 if workspaces is not None else 1
+
+
+def aerospace(*args):
+    """AeroSpace's output for <args>; None when it failed, saying so on stderr, in one line."""
+    done = run_quietly(["aerospace", *args], 5)
+    if done.returncode != 0:
+        print(f"devs: aerospace failed (exit {done.returncode}): {' '.join(done.stderr.split())}", file=sys.stderr)
+        return None
+    return done.stdout
+
+
+def focus_tab(alias, entry, workspace):
+    """devs focus [alias] [--workspace <name>], nvim-remote-open's (a jump selects its tab itself):
+    brings <alias>'s tab on <workspace> to the front, switching to its AeroSpace workspace.
+    AeroSpace sees each Ghostty tab as a window titled as the tab: the first whose title is exactly
+    the tab's (a substring would take main's oncall tab for its main one). The laptop's one tab is
+    its own tmux's. A tab AeroSpace doesn't list, Ghostty's AppleScript selects (AeroSpace 0.20.3
+    drops Ghostty's background tabs from its list: 4 of 9 listed on 12-11; ~150-200 ms more, so only
+    then). 0: focused, the title printed; 3: no such tab, the command that opens one; 1: AeroSpace
+    or the AppleScript failed."""
+    if entry.get("laptop"):
+        if workspace != "main":
+            print(f"devs: {alias} is the laptop: its one tab is its own tmux's, no --workspace", file=sys.stderr)
+            return 2
+        title, opener = LAPTOP_TAB, "a new Ghostty window opens it"
+    else:
+        title, opener = tab_title(alias, workspace), tab_command(alias, workspace)
+
+    # devbridge's jump handler looks a tab up the same way first (listed_window): a change goes in both
+    listed = aerospace("list-windows", "--monitor", "all", "--app-bundle-id", GHOSTTY,
+                       "--format", "%{window-id}|%{window-title}")
+    if listed is None:
+        return 1
+    window = next((line.split("|", 1)[0] for line in listed.splitlines() if titled(line.partition("|")[2], title)), None)
+    if window is None:
+        selected = run_quietly(["osascript", "-e", GHOSTTY_SELECT_TAB, title, *TAB_MARKS], 5)
+        if selected.returncode != 0:
+            print(f"devs: osascript failed (exit {selected.returncode}): {' '.join(selected.stderr.split())}", file=sys.stderr)
+            return 1
+        if selected.stdout.strip() != "selected":
+            print(f'devs: no tab "{title}" on the laptop: {opener}', file=sys.stderr)
+            return 3
+        print(title)
+        return 0
+
+    if aerospace("focus", "--window-id", window) is None:
+        return 1
+    print(title)
+    return 0
+
+
+def choose(title, rows, choice, width):
+    """A picker: a card of <rows> (name, detail), the cursor on <choice>; ↑↓ move it, Enter picks
+    its row (its index); q, Esc, Ctrl-D or Ctrl-C, none."""
+    name_width = max(len(name) for name, _ in rows) + 2
+    try:
+        with full_screen():
+            while True:
+                lines = [f" {'[c]❯[/]' if i == choice else ' '} {f'[b]{name}[/]' if i == choice else name}"
+                         f"{' ' * (name_width - len(name))}{detail}" for i, (name, detail) in enumerate(rows)]
+                paint(card(title, ["", *lines, ""], "↑↓ choose · ⏎ open · q quit", width))
+                key = read_key(None)
+                if key in ("up", "down"):
+                    choice = (choice + (1 if key == "down" else -1)) % len(rows)
+                elif key == "enter":
+                    return choice
+                elif key in ("q", "esc", "ctrl-d", "eof"):
+                    return None
+    except KeyboardInterrupt:
+        return None
+
+
+def main(args):
+    if args[:1] in (["-h"], ["--help"]):
+        print(__doc__.split("\n\n", 1)[1].rstrip())
+        return 0
+    if args[:1] == ["--list-workspaces"] and len(args) <= 2:
+        return list_workspaces(args[1] if len(args) == 2 else None)
+    open_all = "--open-tabs" in args
+    args = [arg for arg in args if arg != "--open-tabs"]
+    workspace = None   # "": --workspace with no name (the picker)
+    if "--workspace" in args:
+        at = args.index("--workspace")
+        named = at + 1 < len(args) and not args[at + 1].startswith("-")
+        workspace = args[at + 1] if named else ""
+        args = args[:at] + args[at + (2 if named else 1):]
+    default, dry = args == ["--default"], args[:1] == ["--dry-run"]
+    names = args[1:] if dry else [] if default else args
+    tunnel, focus = names[:1] == ["tunnel"], names[:1] == ["focus"]
+    if tunnel or focus:
+        names = names[1:]
+    pick = tunnel and not names and not dry and sys.stdin.isatty() and sys.stdout.isatty()
+    if (len(names) > 1 or any(n.startswith("-") for n in names) or (tunnel and not names and not pick)
+            or (open_all and not tunnel) or (workspace is not None and (default or tunnel))
+            or (focus and (dry or workspace == ""))):
+        print("usage: devs [--dry-run] [alias] [--workspace [<name>]] | devs [--dry-run] tunnel [alias] [--open-tabs] | "
+              "devs focus [alias] [--workspace <name>] | devs --default",
+              file=sys.stderr)
+        return 2
+
+    config, error = server_config()
+    if config is None:
+        print(f"devs: {error or f'no {tilde(SERVERS_TOML)}'}", file=sys.stderr)
+        return 2
+    if error:
+        print(f"devs: {error}", file=sys.stderr)
+    if default:
+        print(config["default"])
+        return 0
+    if pick:
+        names = [pick_server(config)]
+        if names[0] is None:
+            return 0
+
+    alias = names[0] if names else config["default"]
+    entry = config["servers"].get(alias)
+    if entry is None:
+        print(f"devs: no server {alias} in {tilde(SERVERS_TOML)} (known: {', '.join(config['servers'])})", file=sys.stderr)
+        return 2
+    if focus:
+        return focus_tab(alias, entry, workspace or "main")
+    if entry.get("laptop"):
+        print(f"devs: {alias} is the laptop", file=sys.stderr)
+        return 2
+    if "ssh_tunnel" not in entry:
+        print(f"devs: {alias} has no ssh_tunnel in {tilde(SERVERS_TOML)}: the tunnel and the tabs go through it",
+              file=sys.stderr)
+        return 2
+    if tunnel and not config.get("et_command"):
+        print(f"devs: {tilde(SERVERS_TOML)} has no et_command", file=sys.stderr)
+        return 2
+    if workspace == "":
+        if dry or not (sys.stdin.isatty() and sys.stdout.isatty()):
+            print("devs: --workspace needs a name: its picker runs on a terminal", file=sys.stderr)
+            return 2
+        workspace, error = pick_workspace(alias, config, entry)
+        if error:
+            print(f"devs: {error}", file=sys.stderr)
+            return 1
+        if workspace is None:
+            return 0
+    workspace = workspace or "main"
+    if not WORKSPACE_NAME.fullmatch(workspace):
+        print(f"devs: a workspace name takes letters, digits, - and _ (tmux reads others): {workspace}", file=sys.stderr)
+        return 2
+    argv = tunnel_argv(config, entry) if tunnel else tab_argv(config, entry, workspace)
+    if dry:
+        print(shlex.join(argv))
+        if tunnel and bridge_argv(config, entry):
+            print(shlex.join(bridge_argv(config, entry)))
+        return 0
+    if tunnel:
+        return run_tunnel(alias, config, entry, open_all)
+    return open_workspace_tab(alias, config, entry, workspace)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

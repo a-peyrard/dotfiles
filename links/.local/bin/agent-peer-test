@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# agent-peer-test — post into a claude session's own cross-session inbox (its local socket)
+# Covers: agent-peer
+#
+# Usage: agent-peer-test              Run all scenarios
+#        agent-peer-test <name>...    Run those scenarios
+#        agent-peer-test --list       List available scenarios
+#        AGENT_TEST_LIVE=1 agent-peer-test live_a_real_claude_takes_a_post
+#
+# Claude Code keeps one record per session in ~/.claude/sessions/<pid>.json (its socket, its
+# tmux pane, busy/idle) and the socket's auth token in <pid>.<hash>.key. The scenarios fake
+# that: a sandbox CLAUDE_CONFIG_DIR, a private tmux pane running sleep as "the agent", and a
+# fake inbox (a python socket server) that checks the token and logs every line it gets.
+# The live scenario runs a real claude (haiku) in a private tmux, hooks off and quiet.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+. "$BIN_DIR/agent-peer-test-lib"
+
+T=""
+INBOX_PID=""
+suite_teardown() {
+    if [ -n "$INBOX_PID" ]; then kill "$INBOX_PID" 2>/dev/null || true; fi
+    if [ -n "$T" ]; then rm -rf "$T"; fi
+}
+
+suite_setup() { private_tmux agent-peer; tmux new-session -d -s keep "exec sleep 3600"; }
+
+# fresh — a sandbox claude config dir (CLAUDE_CONFIG_DIR) and a private tmux pane running sleep:
+# PANE, its PANE_PID
+fresh() {
+    suite_teardown
+    INBOX_PID=""
+    T="$(mktemp -d)"
+    export CLAUDE_CONFIG_DIR="$T/claude"
+    tmux kill-session -t peer 2>/dev/null || true
+    PANE="$(tmux new-session -d -P -F '#{pane_id}' -s peer "exec sleep 600")"
+    PANE_PID="$(tmux display-message -p -t "$PANE" '#{pane_pid}')"
+}
+
+scenario_a_post_goes_to_the_pane_s_claude_inbox() {
+    echo "Scenario: agent-peer post --pane %N authenticates with the session's token, then sends the text as a user message, priority next, with a fresh uuid it prints"
+
+    # given
+    fresh
+    fake_claude_session "$PANE_PID" lead-a
+    fake_inbox "$PANE_PID"
+
+    # when
+    local out rc=0
+    out="$(printf 'FYI: item 3 done\nsecond line\n' | agent-peer post --pane "$PANE" - 2>&1)" || rc=$?
+    wait_for '[ -s "$T/inbox.log" ]' || true
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ $rc -eq 0 ]'
+    check "the inbox took it (auth first)" '! grep -q unauthed "$T/inbox.log"'
+    check "a user message with the text, byte for byte" \
+        '[ "$(inbox_msg type)" = user ] && [ "$(inbox_msg message.role)" = user ] && [ "$(inbox_msg message.content)" = "$(printf "FYI: item 3 done\nsecond line")" ]'
+    check "priority next" '[ "$(inbox_msg priority)" = next ]'
+    check "it printed the uuid it sent" '[ -n "$out" ] && [ "$(inbox_msg uuid)" = "$out" ]'
+}
+
+scenario_the_agent_may_be_below_the_pane_s_shell() {
+    echo "Scenario: claude is often a child of the pane's shell (or of a launcher): the record is found through the pid's ancestry, not only the pane's own pid"
+
+    # given
+    fresh
+    local child
+    tmux kill-session -t peer
+    PANE="$(tmux new-session -d -P -F '#{pane_id}' -s peer "sh -c 'sleep 600; :'")"
+    PANE_PID="$(tmux display-message -p -t "$PANE" '#{pane_pid}')"
+    wait_for '[ -n "$(pgrep -P "$PANE_PID" sleep)" ]'
+    child="$(pgrep -P "$PANE_PID" sleep)"
+    fake_claude_session "$child" lead-b
+    fake_inbox "$child"
+
+    # when
+    local rc=0
+    echo hello | agent-peer post --pane "$PANE" - >/dev/null 2>&1 || rc=$?
+    wait_for '[ -s "$T/inbox.log" ]' || true
+
+    # then
+    check "exit 0, posted (got $rc)" '[ $rc -eq 0 ] && [ "$(inbox_msg message.content)" = hello ]'
+}
+
+scenario_no_claude_in_the_pane_is_exit_2() {
+    echo "Scenario: a pane with no claude session record (a codex, a shell, a record whose pid is dead) gets nothing, exit 2, saying so"
+
+    # given
+    fresh
+    fake_claude_session 999999 ghost   # no such pid
+
+    # when
+    local out rc=0
+    out="$(echo hi | agent-peer post --pane "$PANE" - 2>&1)" || rc=$?
+
+    # then
+    check "exit 2 (got $rc)" '[ $rc -eq 2 ]'
+    check "it says why (got: $out)" '[[ "$out" == *"no claude session in $PANE"* ]]'
+}
+
+scenario_a_bypass_receiver_is_exit_6_nothing_sent() {
+    echo "Scenario: a receiver in bypassPermissions holds every post for approval (verified 12-10): agent-peer sends nothing, exit 6, and names the setting that lifts it"
+
+    # given
+    fresh
+    fake_claude_session "$PANE_PID" worker-y idle bypassPermissions
+    fake_inbox "$PANE_PID"
+
+    # when
+    local out rc=0
+    out="$(echo hi | agent-peer post --pane "$PANE" - 2>&1)" || rc=$?
+    sleep 0.3
+
+    # then
+    check "exit 6 (got $rc)" '[ $rc -eq 6 ]'
+    check "nothing reached the inbox" '[ ! -s "$T/inbox.log" ]'
+    check "it names crossSessionInbound (got: $out)" '[[ "$out" == *crossSessionInbound* ]]'
+}
+
+scenario_a_bypass_receiver_that_accepts_gets_the_post() {
+    echo "Scenario: a bypass receiver whose settings say crossSessionInbound accept (the user's settings.json, or its launch's --settings) takes posts: agent-peer sends"
+
+    # given
+    fresh
+    fake_claude_session "$PANE_PID" worker-y idle bypassPermissions
+    echo '{"crossSessionInbound": "accept"}' > "$T/claude/settings.json"
+    fake_inbox "$PANE_PID"
+
+    # when
+    local rc=0
+    echo hi | agent-peer post --pane "$PANE" - >/dev/null 2>&1 || rc=$?
+    wait_for '[ -s "$T/inbox.log" ]' || true
+
+    # then
+    check "exit 0, posted (got $rc)" '[ $rc -eq 0 ] && [ "$(inbox_msg message.content)" = hi ]'
+}
+
+scenario_a_dead_socket_is_exit_3() {
+    echo "Scenario: a record whose socket nobody listens on (claude crashed, or still booting) is exit 3, with the reason"
+
+    # given
+    fresh
+    fake_claude_session "$PANE_PID" lead-c   # no inbox started
+
+    # when
+    local out rc=0
+    out="$(echo hi | agent-peer post --pane "$PANE" - 2>&1)" || rc=$?
+
+    # then
+    check "exit 3 (got $rc)" '[ $rc -eq 3 ]'
+    check "it says the inbox didn't answer (got: $out)" '[[ "$out" == *"inbox"* ]]'
+}
+
+scenario_find_tells_status_mode_and_where() {
+    echo "Scenario: agent-peer find --pane %N prints the session as JSON: name, status (busy/idle/waiting), permission mode (the transcript's last), session id, socket"
+
+    # given
+    fresh
+    fake_claude_session "$PANE_PID" lead-d busy acceptEdits
+
+    # when
+    local out rc=0
+    out="$(agent-peer find --pane "$PANE" 2>&1)" || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ $rc -eq 0 ]'
+    check "name, status, mode, session" \
+        'jqe ".name == \"lead-d\" and .status == \"busy\" and .mode == \"acceptEdits\" and .session_id == \"sid-$PANE_PID\" and .pid == $PANE_PID" <<< "$out"'
+}
+
+scenario_delivered_reads_the_uuid_in_the_transcript() {
+    echo "Scenario: agent-peer delivered --pane %N --uuid U is exit 0 once the transcript holds an entry with that uuid (claude keeps the posted uuid), else 1"
+
+    # given
+    fresh
+    fake_claude_session "$PANE_PID" lead-e
+    printf '{"type":"user","uuid":"u-77","isMeta":true,"permissionMode":"auto"}\n' >> "$TRANSCRIPT"
+
+    # when / then
+    check "u-77 is there" 'agent-peer delivered --pane "$PANE" --uuid u-77'
+    check "u-78 isn't" '! agent-peer delivered --pane "$PANE" --uuid u-78'
+}
+
+scenario_post_can_wait_until_delivered() {
+    echo "Scenario: post --wait S waits up to S seconds for the uuid in the transcript: exit 0 observed, else exit 7 uncertain (accepted, not observed: claude queued it behind a dialog), said so, never 4 (agent-inject's dialog code)"
+
+    # given
+    fresh
+    fake_claude_session "$PANE_PID" lead-f
+    fake_inbox "$PANE_PID"
+
+    # when (nothing writes the transcript: queued, never delivered)
+    local out rc=0
+    out="$(echo hi | agent-peer post --pane "$PANE" --wait 1 - 2>&1)" || rc=$?
+
+    # then
+    check "exit 7 (got $rc: $out)" '[ $rc -eq 7 ]'
+    check "it says it's queued there, not to resend (got: $out)" '[[ "$out" == *queued* && "$out" == *resend* ]]'
+}
+
+scenario_a_stale_key_of_a_reused_pid_is_skipped() {
+    echo "Scenario: several key files for the pid (dead sessions' left behind, the pid reused): the one whose procStart is the record's gives the token, whatever the directory order"
+
+    # given
+    fresh
+    local h
+    mkdir -p "$T/claude/sessions"
+    for h in 0a 1b 2c 3d; do   # listed before the live one (this filesystem lists in creation order)
+        printf '{"peerToken":"stale","procStart":"9","pidDomain":"x"}\n' > "$T/claude/sessions/$PANE_PID.$h.key"
+    done
+    fake_claude_session "$PANE_PID" lead-g
+    fake_inbox "$PANE_PID"
+
+    # when
+    local rc=0
+    echo hi | agent-peer post --pane "$PANE" - >/dev/null 2>&1 || rc=$?
+    wait_for '[ -s "$T/inbox.log" ]' || true
+
+    # then
+    check "exit 0, authenticated (got $rc: $(cat "$T/inbox.log" 2>/dev/null))" '[ $rc -eq 0 ] && ! grep -q unauthed "$T/inbox.log"'
+}
+
+scenario_usage_errors_are_exit_1() {
+    echo "Scenario: a usage error (no --pane, an unknown command, --wait soon, no such file) is exit 1, never 2 (no session), never a traceback"
+
+    # given
+    fresh
+    fake_claude_session "$PANE_PID" lead-h
+
+    # when
+    local o r1=0 r2=0 r3=0 r4=0
+    agent-peer post - </dev/null >/dev/null 2>&1 || r1=$?
+    agent-peer shout --pane "$PANE" >/dev/null 2>&1 || r2=$?
+    echo hi | agent-peer post --pane "$PANE" --wait soon - >/dev/null 2>&1 || r3=$?
+    o="$(agent-peer post --pane "$PANE" "$T/no-such-file" 2>&1)" || r4=$?
+
+    # then
+    check "all exit 1 (got $r1 $r2 $r3 $r4)" '[ $r1 -eq 1 ] && [ $r2 -eq 1 ] && [ $r3 -eq 1 ] && [ $r4 -eq 1 ]'
+    check "no traceback (got: $o)" '[[ "$o" != *Traceback* && "$o" == *no-such-file* ]]'
+}
+
+scenario_live_a_real_claude_takes_a_post() {
+    echo "Scenario (live): a real claude (haiku, hooks off, quiet) in a private tmux takes a post from agent-peer: its transcript holds the uuid, and text typed in its composer stays there"
+
+    # given
+    T="$(mktemp -d)"
+    unset CLAUDE_CONFIG_DIR
+    mkdir -p "$HOME/workstreams/wren/live"
+    local name="agent-peer-live-$$" pane uuid
+    pane="$(tmux new-session -d -P -F '#{pane_id}' -s live -x 160 -y 40 -c "$HOME/workstreams/wren/live" \
+        "env SWARM_QUIET=1 AGENT_SESSIONS_HOOKS=0 claude --model haiku --name $name")"
+    wait_for 'agent-peer find --pane "$pane" >/dev/null 2>&1 && tmux capture-pane -p -t "$pane" | grep -q "auto mode on\|INSERT"' 90 1
+    tmux send-keys -t "$pane" -l 'half-typed text'
+
+    # when
+    uuid="$(echo 'A test post (no reply needed): answer with the single word PONG.' | agent-peer post --pane "$pane" --wait 60 -)" || true
+
+    # then
+    check "delivered (uuid $uuid in its transcript)" '[ -n "$uuid" ] && agent-peer delivered --pane "$pane" --uuid "$uuid"'
+    check "it answered" 'wait_for "tmux capture-pane -p -t $pane | grep -q PONG" 60 1'
+    check "the composer still holds the typed text" 'tmux capture-pane -p -t "$pane" | sed "s/\xc2\xa0/ /g" | grep -q "❯ half-typed text"'
+    tmux send-keys -t "$pane" C-u; tmux send-keys -t "$pane" -l '/exit'; sleep 0.4; tmux send-keys -t "$pane" Enter
+    wait_for '! agent-peer find --pane "$pane" >/dev/null 2>&1' 30 1 || true
+}
+
+run_suite "agent-peer tests" "$@"

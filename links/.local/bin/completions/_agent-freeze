@@ -1,0 +1,6 @@
+#compdef agent-freeze
+
+_arguments \
+    '(- *)'{-h,--help}'[show the help]' \
+    '(--manifest)--dry-run[show what would be frozen, write nothing]' \
+    '(--dry-run)--manifest[print the manifest of this snapshot]:snapshot:_files -W ~/.cache/agent-sessions/snapshots -g "frozen_*.json"'

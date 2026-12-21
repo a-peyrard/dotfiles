@@ -1,0 +1,11 @@
+#compdef vq
+
+_vq() {
+    _arguments \
+        '(- *)'{-h,--help}'[Show help]' \
+        '(-c --continue -e --edit)'{-c,--continue}'[Follow up on the last question]' \
+        '(-c --continue -e --edit)'{-e,--edit}'[An edit as JSON (command or replacement)]' \
+        '*:question: '
+}
+
+_vq "$@"

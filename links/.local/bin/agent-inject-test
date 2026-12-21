@@ -1,0 +1,763 @@
+#!/usr/bin/env bash
+# agent-inject-test — scenario tests for agent-inject (F2)
+# Covers: agent-inject
+#
+# Usage: agent-inject-test              Run all scenarios
+#        agent-inject-test <name>       Run a specific scenario
+#        agent-inject-test --list       List available scenarios
+#
+# Each scenario is a function named scenario_<name>. Panes live on a private
+# tmux server (`tmux -L`, via a PATH shim), never on yours. The "agent" in a
+# pane is a fake TUI that enables bracketed-paste mode, logs every paste
+# marker / Enter / submit it sees, and writes an agent-state file on submit.
+# FAKE_MODE picks its behaviour: submit | never | swallow-first | screen
+# (screen = submits, shows the working footer, writes no state file). FAKE_SCREEN=<file>
+# draws that screen (a real capture: agent-detect-fixtures) instead of its prompt;
+# FAKE_WORK_SCREEN=<file> replaces the screen with that one on submit (its agent working).
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-inject-test
+AI="$BIN_DIR/agent-inject"
+FIXTURES="$BIN_DIR/agent-detect-fixtures"
+
+# Suite-wide sandbox: $T/home (HOME for agent-inject and the fake agents),
+# $T/agents (fake agent binaries), $T/fake.py (the fake TUI). tmux is the
+# private server (private_tmux).
+T="$(mktemp -d)"
+mkdir -p "$T/home" "$T/agents"
+# The fake runs as a child named like a real agent (comm = symlink name), which
+# is how agent-inject's pane_engine tells an agent pane from a plain shell.
+for e in claude muse codex; do ln -s "$(command -v python3)" "$T/agents/$e"; done
+
+cat > "$T/fake.py" <<'EOF'
+import json, os, select, sys, time, tty
+mode = os.environ.get("FAKE_MODE", "submit")
+log = open(os.environ["FAKE_LOG"], "a", buffering=1)
+statef = os.path.join(os.environ["HOME"], ".agent-sessions/state/999", f"fake{os.environ['TMUX_PANE'][1:]}.json")
+work = float(os.environ.get("FAKE_WORK_SECS", "2"))
+
+def state(status):
+    if mode == "screen":
+        return
+    os.makedirs(os.path.dirname(statef), exist_ok=True)
+    with open(statef + ".tmp", "w") as f:
+        json.dump({"pane_id": os.environ["TMUX_PANE"], "status": status, "current_tool": None,
+                   "status_since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f, indent=2)
+    os.replace(statef + ".tmp", statef)
+
+def out(s):
+    sys.stdout.write(s)
+    sys.stdout.flush()
+
+tty.setraw(0)
+if os.environ.get("FAKE_NO_BRACKET") != "1":
+    out("\x1b[?2004h")
+if os.environ.get("FAKE_SCREEN"):
+    out(open(os.environ["FAKE_SCREEN"], encoding="utf-8").read().rstrip("\n").replace("\n", "\r\n"))
+else:
+    out("fake> ")
+log.write("READY\n")
+START, END = b"\x1b[200~", b"\x1b[201~"
+buf, text, in_paste, crs, busy_until = b"", b"", False, 0, 0.0
+while True:
+    ready, _, _ = select.select([0], [], [], 0.1)
+    if busy_until and time.time() > busy_until:
+        busy_until = 0.0
+        state("waiting")
+        out("\r\ndone\r\nfake> ")
+        log.write("IDLE\n")
+    if not ready:
+        continue
+    data = os.read(0, 4096)
+    if not data:
+        break
+    buf += data
+    while buf:
+        if buf.startswith(START):
+            in_paste, buf = True, buf[len(START):]
+            log.write("BRACKET-START\n")
+            continue
+        if buf.startswith(END):
+            in_paste, buf = False, buf[len(END):]
+            log.write("BRACKET-END\n")
+            continue
+        if buf[:1] == b"\x1b" and len(buf) < len(START) and (START.startswith(buf) or END.startswith(buf)):
+            break  # partial marker: wait for the rest
+        c, buf = buf[:1], buf[1:]
+        if c == b"\r" and not in_paste:
+            crs += 1
+            log.write("CR\n")
+            if mode == "never" or (mode == "swallow-first" and crs == 1) or not text:
+                log.write("IGNORED\n")
+                continue
+            log.write(f"SUBMIT {len(text)}\n")
+            text = b""
+            state("working")
+            if os.environ.get("FAKE_WORK_SCREEN"):
+                out("\x1b[2J\x1b[H" + open(os.environ["FAKE_WORK_SCREEN"], encoding="utf-8").read().rstrip("\n").replace("\n", "\r\n"))
+            else:
+                out("\r\n  working... (esc to interrupt)")
+            busy_until = time.time() + work
+        else:
+            text += c
+            out(c.decode(errors="replace"))
+EOF
+
+suite_teardown() { rm -rf "$T"; }
+
+# start_fake <mode> [extra env...] — a new fake agent (engine $FAKE_ENGINE,
+# default claude) as a child of a bash pane; sets PANE and FAKE_LOG.
+N=0
+PANE=""
+FAKE_LOG=""
+start_fake() {
+    local mode="$1"; shift
+    N=$((N + 1))
+    FAKE_LOG="$T/fake-$N.log"; : > "$FAKE_LOG"
+    PANE="$(tmux new-session -d -P -F '#{pane_id}' -s "s$N" -x 120 -y 30 \
+        env HOME="$T/home" FAKE_MODE="$mode" FAKE_LOG="$FAKE_LOG" "$@" \
+        bash -c '"$0" "$1"; true' "$T/agents/${FAKE_ENGINE:-claude}" "$T/fake.py")"
+    wait_for 'grep -q READY "$FAKE_LOG"' 25 0.2 || echo "fake agent didn't start" >&2
+}
+
+# write_state <pane> <status> [current_tool] — an agent-state file for the pane.
+write_state() {
+    mkdir -p "$T/home/.agent-sessions/state/999"
+    printf '{\n  "pane_id": "%s",\n  "status": "%s",\n  "status_since": "%s",\n  "current_tool": %s\n}\n' \
+        "$1" "$2" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${3:+\"$3\"}" \
+        | sed 's/"current_tool": $/"current_tool": null/' \
+        > "$T/home/.agent-sessions/state/999/fake${1#%}.json"
+}
+
+ai_run() {
+    HOME="$T/home" AGENT_INJECT_SUBMIT_TIMEOUT="${SUBMIT_TIMEOUT:-1}" "$AI" "$@"
+}
+
+count() { grep -c "^$1" "$FAKE_LOG" || true; }
+
+# ============================================================================
+# Current behaviour (pinned before the F2 refactor)
+# ============================================================================
+
+scenario_submits_a_prompt() {
+    echo "Scenario: a one-line prompt is pasted and submitted"
+
+    # given
+    start_fake submit; local pane="$PANE"
+    echo "hello agent" > "$T/p1"
+
+    # when
+    local rc=0
+    ai_run "$pane" "$T/p1" || rc=$?
+
+    # then
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "the agent got it and submitted" 'wait_for "grep -q \"^SUBMIT 11\" \"$FAKE_LOG\"" 10'
+}
+
+scenario_no_submit_leaves_it_in_the_composer() {
+    echo "Scenario: --no-submit pastes without Enter"
+
+    # given
+    start_fake submit; local pane="$PANE"
+    printf 'draft only' > "$T/p2"   # no trailing newline: unbracketed, an LF is pasted as a CR
+
+    # when
+    ai_run "$pane" "$T/p2" --no-submit
+    sleep 0.5
+
+    # then
+    check "text arrived" 'tmux capture-pane -t "$pane" -p | grep -q "draft only"'
+    check "no Enter sent" '[ "$(count CR)" -eq 0 ]'
+}
+
+scenario_stdin_prompt() {
+    echo "Scenario: '-' reads the prompt from stdin"
+
+    # given
+    start_fake submit; local pane="$PANE"
+
+    # when
+    echo "from stdin" | ai_run "$pane" -
+
+    # then
+    check "submitted" 'wait_for "grep -q \"^SUBMIT 10\" \"$FAKE_LOG\"" 10'
+}
+
+scenario_missing_file_and_pane() {
+    echo "Scenario: a missing file or pane fails without pasting"
+
+    # given
+    start_fake submit; local pane="$PANE"
+    echo x > "$T/p3"
+
+    # when / then
+    local rc=0
+    ai_run "$pane" "$T/does-not-exist" 2>/dev/null || rc=$?
+    check "missing file → non-zero" '[ "$rc" -ne 0 ]'
+    rc=0
+    ai_run "%99999" "$T/p3" 2>/dev/null || rc=$?
+    check "missing pane → non-zero" '[ "$rc" -ne 0 ]'
+    check "nothing reached the agent" '[ "$(count CR)" -eq 0 ]'
+}
+
+scenario_wait_ready_waits_for_idle() {
+    echo "Scenario: --wait-ready holds the paste until the agent stops working"
+
+    # given: the agent is working; it goes idle after ~1.5 s
+    start_fake submit; local pane="$PANE"
+    write_state "$pane" working
+    ( sleep 1.5; write_state "$pane" waiting ) &
+    echo "after you" > "$T/p4"
+
+    # when
+    local t0=$SECONDS
+    ai_run "$pane" "$T/p4" --wait-ready || true
+    wait
+
+    # then
+    check "waited for idle" '[ $((SECONDS - t0)) -ge 1 ]'
+    check "then submitted" 'wait_for "grep -q \"^SUBMIT 9\" \"$FAKE_LOG\"" 10'
+}
+
+scenario_remote_forward_keeps_flags_and_stdin() {
+    echo "Scenario: a remote pane is forwarded in one tmux-remote exec, flags and prompt intact"
+
+    # given: a fake tmux-remote that knows 'far' and records the forward
+    local fb; fb="$(mktemp -d)"
+    cat > "$fb/tmux-remote" <<EOF
+#!/bin/bash
+case "\$1" in
+    resolve-pane) printf 'far\tfar.invalid\t%%7\n' ;;
+    --timeout) shift 2; echo "\$@" > "$fb/cmd"; cat > "$fb/stdin"; exit 0 ;;
+esac
+EOF
+    chmod +x "$fb/tmux-remote"
+    echo "over there" > "$T/p5"
+
+    # when
+    PATH="$fb:$PATH" HOME="$T/home" "$AI" far:%7 "$T/p5" --no-submit --wait-ready
+
+    # then
+    check "one exec to far" 'grep -q "^exec far " "$fb/cmd"'
+    check "runs agent-inject there, no claude-inject fallback (F21)" \
+        'grep -q " agent-inject %7" "$fb/cmd" && ! grep -q claude-inject "$fb/cmd"'
+    check "pane and stdin marker forwarded" 'grep -q "%7 -" "$fb/cmd"'
+    check "flags forwarded" 'grep -q -- "--no-submit" "$fb/cmd" && grep -q -- "--wait-ready" "$fb/cmd"'
+    check "prompt piped" 'grep -q "over there" "$fb/stdin"'
+    rm -rf "$fb"
+}
+
+# ============================================================================
+# F2: bracketed paste, verified submit, refusal
+# ============================================================================
+
+scenario_bracketed_paste_when_requested() {
+    echo "Scenario: the paste is bracketed when the agent enabled bracketed-paste mode"
+
+    # given
+    start_fake submit; local pane="$PANE"
+    echo "bracket me" > "$T/b1"
+
+    # when
+    ai_run "$pane" "$T/b1" || true
+
+    # then
+    check "paste start marker seen" '[ "$(count BRACKET-START)" -eq 1 ]'
+    check "paste end marker seen" '[ "$(count BRACKET-END)" -eq 1 ]'
+}
+
+scenario_no_brackets_when_not_requested() {
+    echo "Scenario: no paste markers for an app that didn't ask for them"
+
+    # given
+    start_fake submit FAKE_NO_BRACKET=1; local pane="$PANE"
+    printf 'plain' > "$T/b2"
+
+    # when
+    ai_run "$pane" "$T/b2" || true
+
+    # then
+    check "no markers" '[ "$(count BRACKET-START)" -eq 0 ]'
+    check "still submitted" 'wait_for "grep -q \"^SUBMIT 5\" \"$FAKE_LOG\"" 10'
+}
+
+scenario_multiline_prompt_submits_once() {
+    echo "Scenario: a 40-line prompt is one submit, not 40 Enters"
+
+    # given
+    start_fake submit; local pane="$PANE"
+    seq -f "line %g of the prompt" 1 40 > "$T/b3"
+
+    # when
+    local rc=0
+    ai_run "$pane" "$T/b3" || rc=$?
+
+    # then
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "exactly one submit" '[ "$(count SUBMIT)" -eq 1 ]'
+    check "the submit carried every line" '[ "$(grep "^SUBMIT" "$FAKE_LOG" | cut -d" " -f2)" -ge 800 ]'
+}
+
+scenario_trailing_newline_with_no_submit() {
+    echo "Scenario: --no-submit with a trailing newline doesn't submit"
+
+    # given
+    start_fake submit; local pane="$PANE"
+    echo "draft with newline" > "$T/b4"
+
+    # when
+    ai_run "$pane" "$T/b4" --no-submit
+    sleep 0.5
+
+    # then
+    check "not submitted" '[ "$(count SUBMIT)" -eq 0 ]'
+}
+
+scenario_verified_submit_needs_one_enter() {
+    echo "Scenario: when the first Enter takes, no second one is sent"
+
+    # given
+    start_fake submit; local pane="$PANE"
+    echo "just once" > "$T/v1"
+
+    # when
+    local rc=0
+    ai_run "$pane" "$T/v1" || rc=$?
+
+    # then
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "one Enter" '[ "$(count CR)" -eq 1 ]'
+}
+
+scenario_retries_a_swallowed_enter() {
+    echo "Scenario: a swallowed Enter (muse's failure mode) gets one retry"
+
+    # given
+    start_fake swallow-first; local pane="$PANE"
+    echo "second time lucky" > "$T/v2"
+
+    # when
+    local rc=0 err
+    err="$(ai_run "$pane" "$T/v2" 2>&1 >/dev/null)" || rc=$?
+
+    # then
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "two Enters" '[ "$(count CR)" -eq 2 ]'
+    check "submitted" '[ "$(count SUBMIT)" -eq 1 ]'
+    check "says it needed a second Enter" 'echo "$err" | grep -q "second Enter"'
+}
+
+scenario_stalled_exits_3() {
+    echo "Scenario: a prompt that never submits fails fast with exit 3"
+
+    # given
+    start_fake never; local pane="$PANE"
+    echo "into the void" > "$T/v3"
+
+    # when
+    local rc=0 err
+    err="$(ai_run "$pane" "$T/v3" 2>&1 >/dev/null)" || rc=$?
+
+    # then
+    check "exit 3" '[ "$rc" -eq 3 ]'
+    check "two Enters, no more" '[ "$(count CR)" -eq 2 ]'
+    check "says stalled" 'echo "$err" | grep -q "stalled"'
+}
+
+scenario_screen_footer_verifies_without_state() {
+    echo "Scenario: a pane without hook state is verified by its working footer"
+
+    # given: the agent writes no state file (e.g. muse without the hook block); on submit, a
+    # real capture of muse working
+    FAKE_ENGINE=muse start_fake screen FAKE_WORK_SCREEN="$FIXTURES/muse/working/thinking.txt"; local pane="$PANE"
+    echo "no hooks here" > "$T/v4"
+
+    # when
+    local rc=0
+    ai_run "$pane" "$T/v4" || rc=$?
+
+    # then
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "one Enter" '[ "$(count CR)" -eq 1 ]'
+}
+
+scenario_a_working_screen_verifies_while_the_state_lags() {
+    echo "Scenario: after an idle pane's paste, its agent's working screen (claude's spinner, muse's and codex's footers: agent_detect's rules) counts as submitted while its state file still says waiting (2026-11-05: a submitted FYI read as stalled, exit 3; claude no longer prints 'esc to interrupt'); codex 0.175's too, its composer framed by rule lines since 0.174 (12-09: 'not submitted after two Enters: stalled' on a new codex 0.174 worker; the cause was a /rename left in its composer, swarm-name's)"
+
+    local f e pane rc n=0
+    for f in claude/working/spinner-with-token-count.txt muse/working/thinking.txt codex/working/thinking.txt \
+        codex/working/0175-thinking.txt codex/working/0175-running-a-command-background-terminal.txt; do
+        # given: a state file saying waiting, which the agent doesn't update; on submit, a real
+        # capture of its engine working
+        e="${f%%/*}" n=$((n + 1))
+        FAKE_ENGINE="$e" start_fake screen FAKE_WORK_SCREEN="$FIXTURES/$f"; pane="$PANE"
+        write_state "$pane" waiting
+        echo "an FYI for $e" > "$T/lag-$n"
+
+        # when
+        rc=0
+        ai_run "$pane" "$T/lag-$n" 2>/dev/null || rc=$?
+
+        # then
+        check "$f: exit 0 (got $rc)" '[ "$rc" -eq 0 ]'
+        check "$f: one Enter" '[ "$(count CR)" -eq 1 ]'
+    done
+}
+
+scenario_busy_agent_is_not_verified() {
+    echo "Scenario: a prompt queued to a working agent isn't verified (state can't tell)"
+
+    # given: the agent is mid-turn and won't react to the Enter
+    start_fake never; local pane="$PANE"
+    write_state "$pane" working
+    echo "for later" > "$T/v5"
+
+    # when
+    local rc=0 t0=$SECONDS
+    ai_run "$pane" "$T/v5" || rc=$?
+
+    # then
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "one Enter" '[ "$(count CR)" -eq 1 ]'
+    check "didn't wait for verification" '[ $((SECONDS - t0)) -lt 2 ]'
+}
+
+scenario_refuses_an_open_dialog() {
+    echo "Scenario: a pane showing a permission dialog is refused (exit 4); --force overrides"
+
+    # given
+    start_fake submit; local pane="$PANE"
+    write_state "$pane" waiting permission_prompt
+    echo "would answer the dialog" > "$T/v6"
+
+    # when
+    local rc=0 err
+    err="$(ai_run "$pane" "$T/v6" 2>&1 >/dev/null)" || rc=$?
+
+    # then
+    check "exit 4" '[ "$rc" -eq 4 ]'
+    check "says why" 'echo "$err" | grep -q "permission_prompt"'
+    check "nothing typed" '! tmux capture-pane -t "$pane" -p | grep -q "would answer"'
+
+    # when: forced
+    rc=0
+    ai_run "$pane" "$T/v6" --force || rc=$?
+
+    # then
+    check "forced paste goes through" 'wait_for "grep -q \"^SUBMIT\" \"$FAKE_LOG\"" 10'
+}
+
+scenario_refuses_a_plan_approval_dialog() {
+    echo "Scenario: claude waiting on ExitPlanMode (state working + that tool) is refused too (exit 4)"
+
+    # given
+    start_fake submit; local pane="$PANE"
+    write_state "$pane" working ExitPlanMode
+    echo "would answer the plan" > "$T/v6b"
+
+    # when
+    local rc=0 err
+    err="$(ai_run "$pane" "$T/v6b" 2>&1 >/dev/null)" || rc=$?
+
+    # then
+    check "exit 4" '[ "$rc" -eq 4 ]'
+    check "says why" 'echo "$err" | grep -q "ExitPlanMode"'
+    check "nothing typed" '! tmux capture-pane -t "$pane" -p | grep -q "would answer"'
+}
+
+scenario_refuses_a_question_box_its_state_no_longer_names() {
+    echo "Scenario: claude showing an AskUserQuestion box, its state file rewritten by a later notification (waiting, idle_prompt), is refused (exit 4): the screen shows the box"
+
+    # given: the multi-select box agent-inject once answered (the Mac, 2026-10-28)
+    start_fake submit FAKE_SCREEN="$FIXTURES/claude/needs_input/ask-user-question-multiselect.txt"; local pane="$PANE"
+    write_state "$pane" waiting idle_prompt
+    echo "would answer the box" > "$T/q1"
+
+    # when
+    local rc=0 err
+    err="$(ai_run "$pane" "$T/q1" 2>&1 >/dev/null)" || rc=$?
+
+    # then
+    check "exit 4 (got $rc)" '[ "$rc" -eq 4 ]'
+    check "says why: the screen's rule" 'echo "$err" | grep -q "question box"'
+    check "nothing pasted" '[ "$(count BRACKET-START)" -eq 0 ] && ! tmux capture-pane -t "$pane" -p | grep -q "would answer"'
+    check "no Enter" '[ "$(count CR)" -eq 0 ]'
+}
+
+scenario_refuses_claudes_folder_trust_dialog() {
+    echo "Scenario: claude asking whether to trust its folder (before any hook: no state file) is refused (exit 4): an Enter would pick its first choice, 'No, exit' (a swarm master, a dev server, 2026-11-12: a swarm-send's Enter quit the worker)"
+
+    # given: the dialog as claude draws it in a folder it doesn't trust (a dev server,
+    # claude 2.1.319)
+    start_fake submit FAKE_SCREEN="$FIXTURES/claude/needs_input/folder-trust.txt"; local pane="$PANE"
+    echo "would answer the trust dialog" > "$T/q3"
+
+    # when
+    local rc=0 err
+    err="$(ai_run "$pane" "$T/q3" 2>&1 >/dev/null)" || rc=$?
+
+    # then
+    check "exit 4 (got $rc)" '[ "$rc" -eq 4 ]'
+    check "says why: the screen's rule (got: $err)" 'echo "$err" | grep -q "folder trust"'
+    check "nothing pasted" '[ "$(count BRACKET-START)" -eq 0 ]'
+    check "no Enter" '[ "$(count CR)" -eq 0 ]'
+}
+
+scenario_refuses_a_muse_approval_without_a_state_file() {
+    echo "Scenario: muse asking to approve a command (no hook fires for it, no state file) is refused (exit 4)"
+
+    # given
+    FAKE_ENGINE=muse start_fake submit FAKE_SCREEN="$FIXTURES/muse/needs_input/approval-allow-this-stage-once.txt"
+    local pane="$PANE"
+    echo "would approve the command" > "$T/q2"
+
+    # when
+    local rc=0 err
+    err="$(ai_run "$pane" "$T/q2" 2>&1 >/dev/null)" || rc=$?
+
+    # then
+    check "exit 4 (got $rc)" '[ "$rc" -eq 4 ]'
+    check "says why: the screen's rule" 'echo "$err" | grep -q "command approval"'
+    check "nothing pasted" '[ "$(count BRACKET-START)" -eq 0 ]'
+    check "no Enter" '[ "$(count CR)" -eq 0 ]'
+}
+
+scenario_plain_shell_is_not_verified() {
+    echo "Scenario: a pane without an agent process gets the paste and Enter, no verification"
+
+    # given: a plain shell
+    N=$((N + 1))
+    local pane
+    pane="$(tmux new-session -d -P -F '#{pane_id}' -s "s$N" -x 120 -y 30 bash --norc)"
+    sleep 0.3
+    printf 'echo shell-got-%s' "$N" > "$T/s1"
+
+    # when
+    local rc=0 t0=$SECONDS
+    ai_run "$pane" "$T/s1" || rc=$?
+
+    # then
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "no verification wait" '[ $((SECONDS - t0)) -lt 2 ]'
+    check "the shell ran it" 'wait_for "tmux capture-pane -t \"$pane\" -p | grep -q \"^shell-got-$N\"" 10'
+}
+
+scenario_muse_is_verified_too() {
+    echo "Scenario: a muse pane swallowing the first Enter is retried like any agent"
+
+    # given
+    FAKE_ENGINE=muse start_fake swallow-first; local pane="$PANE"
+    echo "muse follow-up" > "$T/m1"
+
+    # when
+    local rc=0
+    ai_run "$pane" "$T/m1" 2>/dev/null || rc=$?
+
+    # then
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "submitted on the retry" '[ "$(count CR)" -eq 2 ] && [ "$(count SUBMIT)" -eq 1 ]'
+}
+
+scenario_codex_is_verified_too() {
+    echo "Scenario: a codex pane swallowing the first Enter is retried like any agent (live, codex 0.166.0 took agent-inject's first Enter 15 times out of 15 with 1-, 3- and 40-line prompts: its paste-burst detector leaves a bracketed paste alone) (README step 14)"
+
+    # given
+    FAKE_ENGINE=codex start_fake swallow-first; local pane="$PANE"
+    echo "codex follow-up" > "$T/c1"
+
+    # when
+    local rc=0
+    ai_run "$pane" "$T/c1" 2>/dev/null || rc=$?
+
+    # then
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "bracketed" '[ "$(count BRACKET-START)" -eq 1 ] && [ "$(count BRACKET-END)" -eq 1 ]'
+    check "submitted on the retry" '[ "$(count CR)" -eq 2 ] && [ "$(count SUBMIT)" -eq 1 ]'
+}
+
+scenario_refuses_a_codex_question_by_its_screen() {
+    echo "Scenario: codex asking a question is refused (exit 4) by its screen: request_user_input's box (no state file), and the default mode's async question while its hooks say working (the turn goes on, the model sleeping on clocksleep) (README step 14)"
+
+    # given: the box, no state file; the queued async question, the hooks saying working
+    FAKE_ENGINE=codex start_fake submit FAKE_SCREEN="$FIXTURES/codex/needs_input/question.txt"
+    local box="$PANE" box_log="$FAKE_LOG"
+    FAKE_ENGINE=codex start_fake submit FAKE_SCREEN="$FIXTURES/codex/needs_input/async-question-queued.txt"
+    local queued="$PANE" queued_log="$FAKE_LOG"
+    write_state "$queued" working
+    echo "would answer the question" > "$T/c2"
+
+    # when
+    local rc_box=0 rc_queued=0 err_box err_queued
+    err_box="$(ai_run "$box" "$T/c2" 2>&1 >/dev/null)" || rc_box=$?
+    err_queued="$(ai_run "$queued" "$T/c2" 2>&1 >/dev/null)" || rc_queued=$?
+
+    # then
+    check "the box: exit 4 (got $rc_box), by its rule" '[ "$rc_box" -eq 4 ] && echo "$err_box" | grep -q "question box"'
+    check "the async question: exit 4 (got $rc_queued), by its rule" '[ "$rc_queued" -eq 4 ] && echo "$err_queued" | grep -q "async question"'
+    check "nothing pasted, no Enter" \
+        '! grep -qE "^(BRACKET-START|CR)" "$box_log" && ! grep -qE "^(BRACKET-START|CR)" "$queued_log"'
+}
+
+scenario_remote_forward_passes_force_and_timeout() {
+    echo "Scenario: the remote forward carries --force, the submit timeout and the lock wait (the remote agent-inject may wait for another sender to that pane)"
+
+    # given
+    local fb; fb="$(mktemp -d)"
+    cat > "$fb/tmux-remote" <<EOF
+#!/bin/bash
+case "\$1" in
+    resolve-pane) printf 'far\tfar.invalid\t%%7\n' ;;
+    --timeout) echo "\$2" > "$fb/timeout"; shift 2; echo "\$@" > "$fb/cmd"; cat > /dev/null; exit 4 ;;
+esac
+EOF
+    chmod +x "$fb/tmux-remote"
+    echo x > "$T/r1"
+
+    # when
+    local rc=0
+    PATH="$fb:$PATH" HOME="$T/home" AGENT_INJECT_SUBMIT_TIMEOUT=7 AGENT_INJECT_LOCK_WAIT=40 "$AI" far:%7 "$T/r1" --force || rc=$?
+
+    # then
+    check "--force forwarded" 'grep -q -- "--force" "$fb/cmd"'
+    check "timeout forwarded" 'grep -q "AGENT_INJECT_SUBMIT_TIMEOUT=7" "$fb/cmd"'
+    check "lock wait forwarded" 'grep -q "AGENT_INJECT_LOCK_WAIT=40" "$fb/cmd"'
+    check "ssh timeout covers the lock wait and two verify windows" '[ "$(cat "$fb/timeout")" -ge 74 ]'
+    check "remote exit code preserved" '[ "$rc" -eq 4 ]'
+    rm -rf "$fb"
+}
+
+# ============================================================================
+# Two senders, one pane: a per-pane lock
+# ============================================================================
+
+scenario_it_should_never_glue_two_senders_prompts_in_one_composer() {
+    echo "Scenario: a second sender to the same pane waits until the first one's prompt is submitted, so two prompts never glue into one (an orchestrator's composer held 'TODO updated: …mdTODO updated: …md', 2026-12-08; two leads' replies glued, 2026-12-10)"
+
+    # given: an agent that swallows the first Enter (muse's failure mode), and a first sender
+    # waiting to see its prompt taken
+    start_fake swallow-first; local pane="$PANE"
+    echo "first message" > "$T/g1"    # 13 characters
+    echo "second" > "$T/g2"           # 6
+    local rc1=0 rc2=0 p1
+    SUBMIT_TIMEOUT=2 ai_run "$pane" "$T/g1" 2>/dev/null & p1=$!
+    wait_for 'grep -q "^CR" "$FAKE_LOG"' 50 0.1 || true
+
+    # when: a second sender comes while the first one's Enter hasn't taken yet
+    SUBMIT_TIMEOUT=2 ai_run "$pane" "$T/g2" 2>/dev/null || rc2=$?
+    wait "$p1" || rc1=$?
+
+    # then
+    check "both exit 0 (got $rc1, $rc2)" '[ "$rc1" -eq 0 ] && [ "$rc2" -eq 0 ]'
+    check "the first submitted alone (log: $(tr '\n' ' ' < "$FAKE_LOG"))" 'wait_for "grep -qx \"SUBMIT 13\" \"$FAKE_LOG\"" 25 0.2'
+    check "the second submitted alone" 'wait_for "grep -qx \"SUBMIT 6\" \"$FAKE_LOG\"" 25 0.2'
+    check "never one glued prompt (SUBMIT 19)" '! grep -qx "SUBMIT 19" "$FAKE_LOG"'
+}
+
+scenario_it_should_give_up_with_exit_6_when_another_sender_keeps_the_pane() {
+    echo "Scenario: a sender that can't get the pane within AGENT_INJECT_LOCK_WAIT pastes nothing and exits 6"
+
+    # given: a first sender stuck on an agent that never takes its Enter (two 2 s windows)
+    start_fake never; local pane="$PANE"
+    echo "stuck one" > "$T/k1"
+    echo "late" > "$T/k2"
+    local rc=0 err p1
+    SUBMIT_TIMEOUT=2 ai_run "$pane" "$T/k1" 2>/dev/null & p1=$!
+    wait_for 'grep -q "^CR" "$FAKE_LOG"' 50 0.1 || true
+
+    # when
+    err=$(AGENT_INJECT_LOCK_WAIT=1 ai_run "$pane" "$T/k2" 2>&1 >/dev/null) || rc=$?
+    wait "$p1" || true
+
+    # then
+    check "exit 6 (got $rc)" '[ "$rc" -eq 6 ]'
+    check "says another sender holds the pane (got: $err)" 'echo "$err" | grep -q "another sender"'
+    check "one paste only, the first sender's" '[ "$(count BRACKET-START)" -eq 1 ]'
+}
+
+# ============================================================================
+# --submit-only: press Enter on what is already in the composer (swarm-nudge)
+# ============================================================================
+
+scenario_submit_only_submits_the_composer() {
+    echo "Scenario: --submit-only submits text already sitting in the composer, verified"
+
+    # given: a prompt pasted earlier that never got its Enter
+    start_fake submit; local pane="$PANE"
+    printf 'left in composer' > "$T/s1"
+    ai_run "$pane" "$T/s1" --no-submit
+    sleep 0.3
+
+    # when
+    local rc=0
+    ai_run "$pane" --submit-only || rc=$?
+
+    # then
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "the pending text was submitted, nothing pasted again" 'wait_for "grep -q \"^SUBMIT 16\$\" \"$FAKE_LOG\"" 10'
+    check "one Enter" '[ "$(count CR)" -eq 1 ]'
+}
+
+scenario_submit_only_stalled_exits_3() {
+    echo "Scenario: --submit-only on a composer that won't submit fails with exit 3"
+
+    # given
+    start_fake never; local pane="$PANE"
+    printf 'stuck' > "$T/s2"
+    ai_run "$pane" "$T/s2" --no-submit
+    sleep 0.3
+
+    # when
+    local rc=0
+    ai_run "$pane" --submit-only 2>/dev/null || rc=$?
+
+    # then
+    check "exit 3" '[ "$rc" -eq 3 ]'
+    check "two Enters" '[ "$(count CR)" -eq 2 ]'
+}
+
+scenario_submit_only_refuses_an_open_dialog() {
+    echo "Scenario: --submit-only never presses Enter into a dialog (exit 4)"
+
+    # given
+    start_fake submit; local pane="$PANE"
+    write_state "$pane" waiting permission_prompt
+
+    # when
+    local rc=0
+    ai_run "$pane" --submit-only 2>/dev/null || rc=$?
+
+    # then
+    check "exit 4" '[ "$rc" -eq 4 ]'
+    check "no Enter" '[ "$(count CR)" -eq 0 ]'
+}
+
+scenario_submit_only_remote_forward() {
+    echo "Scenario: --submit-only is forwarded to a remote pane without a prompt file"
+
+    # given
+    local fb; fb="$(mktemp -d)"
+    cat > "$fb/tmux-remote" <<EOF
+#!/bin/bash
+case "\$1" in
+    resolve-pane) printf 'far\tfar.invalid\t%%7\n' ;;
+    --timeout) shift 2; echo "\$@" > "$fb/cmd"; cat > /dev/null; exit 0 ;;
+esac
+EOF
+    chmod +x "$fb/tmux-remote"
+
+    # when
+    local rc=0
+    PATH="$fb:$PATH" HOME="$T/home" "$AI" far:%7 --submit-only </dev/null || rc=$?
+
+    # then
+    check "exit 0" '[ "$rc" -eq 0 ]'
+    check "--submit-only forwarded" 'grep -q -- "--submit-only" "$fb/cmd"'
+    rm -rf "$fb"
+}
+
+
+run_suite "agent-inject tests" "$@"

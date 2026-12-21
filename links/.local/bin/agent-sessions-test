@@ -1,0 +1,345 @@
+#!/usr/bin/env bash
+# agent-sessions-test — run the agent-tooling test suites, one line per suite (F0)
+#
+# Usage: agent-sessions-test [-v] [--live] [suite ...]
+#        agent-sessions-test --remote <alias> [-v] [--live] [suite ...]
+#        agent-sessions-test --list
+#        agent-sessions-test --coverage
+#
+# Default suites: every *-test in the agent-tooling manifest (what agent-sync
+# ships), plus local-only suites present here (tmux-hooks-test: it tests this
+# host's ~/.tmux.conf; nvc-test: this host's nvim setup, ~3 min). Every suite is
+# isolated: shims, a sandbox HOME, or a private `tmux -L` server, never your tmux.
+# agent-sync doesn't ship the local ones, so another host may hold an old copy or
+# lack what they need: one that doesn't call private_tmux, or whose `--check-host`
+# says not ready, is skipped (a "- <suite> skipped: <why>" line), unless named.
+# Suites run one after another, with stdin on /dev/null (nvc-test's nvim takes a
+# terminal over); the full output of each goes to a log. The last line totals
+# suites and tests. A full run that passes records the python3 it ran on, and when, in
+# ~/.local/share/agent-sessions/TESTED: the doctor's python check compares tmux's with it.
+#
+#   -v                stream each suite's own output (indented) as it runs
+#
+# Colour: on a terminal, the ✓/✗ and the total (and with -v the suites' own ✓/✗);
+# never with NO_COLOR. --remote asks the remote runner for it (AGENT_TEST_COLOR=1).
+#   --live            include live_* scenarios (real claude, muse, codex): AGENT_TEST_LIVE=1
+#   --remote <alias>  run on that devserver instead. Checks first that its
+#                     tooling matches this host (agent-sync --check), so stale
+#                     code is never tested.
+#   --list            list the default suites
+#   --coverage        the tool × suite matrix (markdown), exit 1 on a gap: every
+#                     shipped tool (a manifest entry named agent-*, swarm-*, debate-*
+#                     or tmux-remote; executable, not a link, dir, *-lib, *.py or
+#                     suite) needs a suite whose "# Covers:" line names it, and a
+#                     suite may only name shipped tools. Every shipped tool and
+#                     manifest suite (this runner too) also needs a zsh completion
+#                     (completions/_<name>, its "#compdef" line naming it, and no
+#                     other file's), every
+#                     completion must offer -h and --help, and every other flag a
+#                     completion offers must show in its command's --help (run
+#                     in a scratch dir). And the public files agent-sync ships (its
+#                     manifest's .local/bin entries, minus those listed in
+#                     agent-tooling.private-files and its .site companion) must
+#                     name none of the site's internal tools (agent-site-lib's
+#                     SITE_INTERNAL_NAMES; without it, not checked: it says so). A
+#                     full run (no suites named, not --remote)
+#                     writes it to ../tests/COVERAGE.md.
+#
+# Exit: 0 all suites passed, 1 a suite failed (or usage error / drift).
+# Env: AGENT_TEST_BIN (suite dir, default: this script's dir), AGENT_SYNC_MANIFEST (default:
+#      the suite dir's agent-tooling.manifest, so a worktree's runner reads its worktree's),
+#      AGENT_TEST_LOG_DIR (default: $TMPDIR/agent-sessions-test), AGENT_TEST_RECORD (the python3
+#      record, default: ~/.local/share/agent-sessions/TESTED).
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN="${AGENT_TEST_BIN:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}"
+MANIFEST="${AGENT_SYNC_MANIFEST:-$BIN/agent-tooling.manifest}"
+LOCAL_SUITES="tmux-hooks-test nvc-test"
+LOG_ROOT="${AGENT_TEST_LOG_DIR:-${TMPDIR:-/tmp}/agent-sessions-test}"
+
+usage() { sed -n '2,/^$/{/^$/d;s/^# \{0,1\}//;p}' "$0"; }
+
+live=false
+verbose=false
+remote=""
+list=false
+coverage=false
+names=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --live) live=true; shift ;;
+        -v|--verbose) verbose=true; shift ;;
+        --remote) remote="${2:-}"; shift 2 || { usage >&2; exit 1; } ;;
+        --list) list=true; shift ;;
+        --coverage) coverage=true; shift ;;
+        -*) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
+        *) names+=("$1"); shift ;;
+    esac
+done
+
+# Colour on a terminal, or when a --remote caller asks; the suites get the ask only
+# with -v (their logs stay plain).
+if [ -z "${NO_COLOR:-}" ] && { [ -t 1 ] || [ "${AGENT_TEST_COLOR:-}" = 1 ]; }; then
+    GREEN=$'\e[32m' RED=$'\e[31m' DIM=$'\e[2m' RESET=$'\e[0m'
+else
+    GREEN="" RED="" DIM="" RESET=""
+fi
+unset AGENT_TEST_COLOR
+
+# local_extras [--skipped] — the local-only suites present here that can run: they call
+# private_tmux, and their --check-host says ready. --skipped: the others, as
+# "<suite><TAB><why>".
+local_extras() {
+    local s why nl=$'\n'
+    for s in $LOCAL_SUITES; do
+        [ -x "$BIN/$s" ] && ! grep -qx "\.local/bin/$s" "$MANIFEST" || continue
+        why=""
+        if ! grep -qE '^[[:space:]]*private_tmux[[:space:]]' "$BIN/$s"; then
+            why="no private_tmux, so it may use your tmux (an old copy?)"
+        elif ! why=$("$BIN/$s" --check-host 2>&1 >/dev/null); then
+            why="${why%%"$nl"*}"; why="${why:-its --check-host says this host is not ready}"
+        else
+            why=""
+        fi
+        if [ "${1:-}" = --skipped ]; then
+            if [ -n "$why" ]; then printf '%s\t%s\n' "$s" "$why"; fi
+        elif [ -z "$why" ]; then
+            echo "$s"
+        fi
+    done
+    return 0
+}
+
+default_suites() {
+    # Every *-test in the manifest except this runner (its name ends in -test too).
+    sed -n 's|^\.local/bin/\([^/]*-test\)$|\1|p' "$MANIFEST" | grep -vx "$(basename "$0")"
+    local_extras
+}
+
+# shipped_tools — the tools the coverage gate covers, one per line
+shipped_tools() {
+    local t
+    sed -n 's|^\.local/bin/\([^/]*\)$|\1|p' "$MANIFEST" | while read -r t; do
+        case "$t" in *-test|*-lib|*.py) continue ;; agent-*|swarm-*|debate-*|tmux-remote|tmux-status-lines|tmux-status-share|tmux-layout-legacy|devs) ;; *) continue ;; esac
+        if [ -f "$BIN/$t" ] && [ -x "$BIN/$t" ] && [ ! -L "$BIN/$t" ]; then echo "$t"; fi
+    done
+}
+
+# completion_targets — what needs a zsh completion: the shipped tools and every *-test in
+# the manifest (this runner too), one per line
+completion_targets() {
+    local t
+    shipped_tools
+    sed -n 's|^\.local/bin/\([^/]*-test\)$|\1|p' "$MANIFEST" | while read -r t; do
+        if [ -f "$BIN/$t" ] && [ -x "$BIN/$t" ]; then echo "$t"; fi
+    done
+}
+
+# completion_flags <file> — the flags a completion offers: the _arguments specs' '-x[,
+# '--xx[, '--xx=, '*--xx[, '(excl)--xx[ and {-x,--xx} forms (split on commas first: one
+# match each)
+completion_flags() {
+    grep -v '^#' "$1" | tr ',' '\n' | grep -oE "(^|['{)]|'\*)--?[A-Za-z][A-Za-z0-9-]*(\[|=|\}|\+|$)" \
+        | sed -E "s/^['{)*]+//; s/(\[|=|\}|\+)$//" | LC_ALL=C sort -u
+}
+
+# completions — every completion target named on a "#compdef" line in completions/, by one
+# file only, every completion offering -h and --help (every tool takes both), and every other
+# flag a completion offers shown by its commands' --help; prints the problems, returns 1 if any
+completions() {
+    local f first t flag help rc=0 scratch pair
+    local -A file_of=()
+    for f in "$BIN"/completions/_*; do
+        [ -f "$f" ] || continue
+        read -r first < "$f" || true
+        case "$first" in "#compdef "*) ;; *) continue ;; esac
+        for t in ${first#"#compdef "}; do
+            # two claims: which file a check reads (the last) isn't the one zsh uses
+            if [ -n "${file_of[$t]:-}" ]; then
+                pair=$(printf '%s\n' "${file_of[$t]##*/}" "${f##*/}" | LC_ALL=C sort | paste -sd ' ')
+                echo "$t is claimed by two completions: ${pair/ / and }"; rc=1
+            fi
+            file_of[$t]="$f"
+        done
+    done
+    for t in $(completion_targets); do
+        if [ -z "${file_of[$t]:-}" ]; then echo "$t has no completion"; rc=1; fi
+    done
+    for f in $(printf '%s\n' "${file_of[@]}" | LC_ALL=C sort -u); do
+        if [ "$(completion_flags "$f" | grep -cxE -- '-h|--help')" -ne 2 ]; then
+            echo "${f##*/} doesn't offer -h and --help"; rc=1
+        fi
+    done
+    scratch="$(mktemp -d)"
+    for t in $(printf '%s\n' "${!file_of[@]}" | LC_ALL=C sort); do
+        [ -f "$BIN/$t" ] && [ -x "$BIN/$t" ] || continue
+        help=$(cd "$scratch" && timeout 10 "$BIN/$t" --help </dev/null 2>&1 || true)
+        for flag in $(completion_flags "${file_of[$t]}"); do
+            case "$flag" in -h|--help) continue ;; esac
+            if ! grep -qE -- "(^|[^[:alnum:]-])$flag([^[:alnum:]-]|\$)" <<<"$help"; then
+                echo "${file_of[$t]##*/} offers $flag, which $t --help doesn't show"; rc=1
+            fi
+        done
+    done
+    rm -rf "$scratch"
+    return $rc
+}
+
+# internal_names — the public files agent-sync ships (the manifest's .local/bin entries, a
+# directory's files, minus those agent-tooling.private-files and its .site companion list, next
+# to the manifest) name none of the site's internal tools: the Mac publishes them (Augustin,
+# 2026-11-10). The names come from agent-site-lib (SITE_INTERNAL_NAMES, an ERE), private, as
+# they name them. 1 when one does.
+internal_names() {
+    local names entry f rel p rc=0
+    local -a private=()
+    names=$(. "${AGENT_SITE_LIB:-$BIN/agent-site-lib}" 2>/dev/null && echo "${SITE_INTERNAL_NAMES:-}") || true
+    if [ -z "$names" ]; then
+        echo "no agent-site-lib with SITE_INTERNAL_NAMES: the public files weren't checked for internal names"
+        return 0
+    fi
+    # The companion lists the private files whose own names are internal.
+    mapfile -t private < <(cat "${MANIFEST%/*}/agent-tooling.private-files" "${MANIFEST%/*}/agent-tooling.private-files.site" 2>/dev/null | sed 's/#.*//; s/[[:space:]]*$//; /^$/d')
+    for entry in $(sed -n 's|^\.local/bin/||p' "$MANIFEST"); do
+        while IFS= read -r f; do
+            rel="${f#"$BIN"/}"
+            for p in ${private[@]+"${private[@]}"}; do
+                p="${p#.local/bin/}"
+                if [ "$rel" = "$p" ] || { [[ "$p" == */ ]] && [[ "$rel" == "$p"* ]]; }; then continue 2; fi
+            done
+            while IFS= read -r line; do
+                echo "$rel:${line%%:*} names an internal tool: ${line#*:}"
+                rc=1
+            done < <(grep -nE -- "$names" "$f" 2>/dev/null | cut -c1-160)
+        done < <(find "$BIN/$entry" -type f 2>/dev/null | LC_ALL=C sort)
+    done
+    return $rc
+}
+
+# coverage — the markdown matrix; returns 1 on a gap or a stale claim
+coverage() {
+    local t s rc=0 stale=""
+    local -A by=() shipped=()
+    for t in $(shipped_tools); do shipped[$t]=1; done
+    echo "# Test coverage"
+    echo ""
+    echo "Generated by \`agent-sessions-test\` from each suite's \`# Covers:\` line; don't edit."
+    echo ""
+    echo "| Tool | Suites |"
+    echo "|---|---|"
+    for s in "$BIN"/*-test; do
+        [ -x "$s" ] && [ ! -L "$s" ] || continue
+        for t in $(sed -n 's/^# Covers: *//p' "$s"); do
+            if [ -n "${shipped[$t]:-}" ]; then
+                by[$t]+=" ${s##*/}"
+            else
+                stale+="${s##*/} covers $t, which isn't a shipped tool"$'\n'
+            fi
+        done
+    done
+    for t in $(shipped_tools | LC_ALL=C sort); do
+        if [ -n "${by[$t]:-}" ]; then echo "| $t |${by[$t]} |"; else echo "| $t | **none** |"; rc=1; fi
+    done
+    echo ""
+    if [ -n "$stale" ]; then printf '%s' "$stale"; rc=1; fi
+    completions || rc=1
+    internal_names || rc=1
+    if [ $rc -eq 0 ]; then echo "No gaps."; fi
+    return $rc
+}
+
+if $list; then
+    default_suites
+    exit 0
+fi
+if $coverage; then
+    coverage
+    exit
+fi
+
+# Remote: the same runner on that host, once its tooling is known to match.
+if [ -n "$remote" ]; then
+    if ! agent-sync --check "$remote" >/dev/null 2>&1; then
+        echo "agent-sessions-test: $remote's tooling differs from this host: run agent-sync $remote first" >&2
+        exit 1
+    fi
+    cmd="agent-sessions-test"
+    [ -n "$GREEN" ] && cmd="AGENT_TEST_COLOR=1 $cmd"
+    $live && cmd+=" --live"
+    $verbose && cmd+=" -v"
+    for n in ${names[@]+"${names[@]}"}; do cmd+=" $(printf '%q' "$n")"; done
+    exec tmux-remote --timeout 3600 exec "$remote" "$cmd"
+fi
+
+skipped=()
+full_run=false
+if [ ${#names[@]} -eq 0 ]; then
+    full_run=true
+    mapfile -t names < <(default_suites)
+    mapfile -t skipped < <(local_extras --skipped)
+fi
+for s in "${names[@]}"; do
+    if [ ! -x "$BIN/$s" ]; then
+        echo "agent-sessions-test: no suite $BIN/$s" >&2
+        exit 1
+    fi
+done
+
+$live && export AGENT_TEST_LIVE=1
+logdir="$LOG_ROOT/$(date +%Y%m%d-%H%M%S)-$$"
+mkdir -p "$logdir"
+
+tab=$'\t'
+for line in ${skipped[@]+"${skipped[@]}"}; do
+    printf -- '%s- %-24s skipped: %s%s\n' "$DIM" "${line%%"$tab"*}" "${line#*"$tab"}" "$RESET"
+done
+
+failed=0
+tests_passed=0 tests_total=0 uncounted=0
+for s in "${names[@]}"; do
+    log="$logdir/$s.log"
+    start=$SECONDS
+    rc=0
+    if $verbose; then
+        # errexit is off inside a || list: the suite's own exit code survives pipefail
+        { AGENT_TEST_COLOR=${GREEN:+1} "$BIN/$s" </dev/null 2>&1 | tee "$log" | sed -u 's/^/    /'; rc=${PIPESTATUS[0]}; } || true
+    else
+        "$BIN/$s" </dev/null > "$log" 2>&1 || rc=$?
+    fi
+    # The harness summary: "All N tests passed ✓" or "P/T passed, F failed ✗".
+    counts=$(sed -nE 's/^All ([0-9]+) tests passed.*/\1\/\1/p; s/^([0-9]+\/[0-9]+) passed, [0-9]+ failed.*/\1/p' "$log" | tail -1)
+    if [ -n "$counts" ]; then
+        tests_passed=$((tests_passed + ${counts%/*})); tests_total=$((tests_total + ${counts#*/}))
+    else
+        uncounted=$((uncounted + 1))
+    fi
+    if [ $rc -eq 0 ]; then
+        printf '%s✓%s %-24s %9s %5ss\n' "$GREEN" "$RESET" "$s" "${counts:-?}" $((SECONDS - start))
+    else
+        failed=$((failed + 1))
+        printf '%s✗%s %-24s %9s %5ss  exit %s, log: %s\n' "$RED" "$RESET" "$s" "${counts:-?}" $((SECONDS - start)) "$rc" "$log"
+    fi
+done
+
+echo ""
+# A suite that died before its summary has no count: say so rather than under-count.
+tests="${tests_passed}/${tests_total} tests"
+if [ $uncounted -eq 1 ]; then tests+=" + 1 suite uncounted"; fi
+if [ $uncounted -gt 1 ]; then tests+=" + $uncounted suites uncounted"; fi
+colour=$GREEN; [ $failed -eq 0 ] || colour=$RED
+echo "$colour$(( ${#names[@]} - failed ))/${#names[@]} suites passed, $tests$RESET (logs: $logdir)"
+# A full run regenerates the coverage matrix (F19)
+if $full_run && mkdir -p "$BIN/../tests"; then
+    coverage > "$BIN/../tests/COVERAGE.md" || true
+fi
+# A full run that passes records the python3 it ran on (the doctor's python check)
+if $full_run && [ $failed -eq 0 ]; then
+    record="${AGENT_TEST_RECORD:-$HOME/.local/share/agent-sessions/TESTED}"
+    if version=$(python3 -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])' 2>/dev/null); then
+        mkdir -p "$(dirname "$record")" && echo "$version $(date +%Y-%m-%dT%H:%M:%S%z)" > "$record" || true
+    fi
+fi
+[ $failed -eq 0 ]

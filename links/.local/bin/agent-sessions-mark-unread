@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+# Toggle unread flag for the current tmux pane's agent session (its pane id, so the mark
+# follows the window when it moves). Reuses the TUI's unread.json so both stay in sync.
+# Also writes unread-protected.json so pane-focus detection won't
+# auto-clear until the user has left the window.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
+    echo "Usage: agent-sessions-mark-unread"
+    echo ""
+    echo "Toggle the unread flag for the current tmux pane's agent session."
+    echo "Marks as unread if currently read, and vice versa. Syncs with"
+    echo "agent-sessions-tui via shared unread.json."
+    echo ""
+    echo "Designed to be bound to a tmux key (e.g. prefix-u)."
+    exit 0
+fi
+
+CACHE_DIR="$HOME/.cache/agent-sessions"
+LOG_FILE="$CACHE_DIR/unread.log"
+mkdir -p "$CACHE_DIR"
+
+log() { echo "$(date +%H:%M:%S) $1" >> "$LOG_FILE"; }
+
+# unread_edit, unread_marks: the marks (pane ids; --protected: unread-protected.json) under
+# their lock, replaced atomically (F9)
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"
+
+# The focused pane, if the status bar knows an agent there (statusbar-prev.json, keyed by
+# pane id); else the first pane of this window it knows; else the focused pane
+prev_file="$CACHE_DIR/statusbar-prev.json"
+known() { jq -e --arg p "$1" 'has($p)' "$prev_file" >/dev/null 2>&1; }
+pane=$(tmux display-message -p '#{pane_id}')
+if ! known "$pane"; then
+    while read -r p; do
+        if known "$p"; then pane="$p"; break; fi
+    done < <(tmux list-panes -F '#{pane_id}')
+fi
+target=$(tmux display-message -p -t "$pane" '#{session_name}:#{window_index}.#{pane_index}')   # what people read
+
+if unread_marks | jq -e --arg p "$pane" 'index($p) != null' >/dev/null 2>&1; then
+    # Already unread — remove from both
+    unread_edit --arg p "$pane" 'map(select(. != $p))'
+    unread_edit --protected --arg p "$pane" 'map(select(. != $p))'
+    log "TOGGLE UNREAD- $target (manual mark-read)"
+    log "TOGGLE PROTECT- $target (manual mark-read)"
+    tmux display-message "Marked as read: $target"
+else
+    # Add to unread + protect from auto-clear
+    unread_edit --arg p "$pane" 'if index($p) then . else . + [$p] end'
+    unread_edit --protected --arg p "$pane" 'if index($p) then . else . + [$p] end'
+    log "TOGGLE UNREAD+ $target (manual mark-unread)"
+    log "TOGGLE PROTECT+ $target (manual mark-unread)"
+    tmux display-message "Marked as unread: $target"
+fi

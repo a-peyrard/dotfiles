@@ -1,0 +1,4 @@
+#compdef agent-test-lib-test agent-sync-test agent-doctor-test agent-freeze-test agent-hooks-test agent-lib-test agent-inject-test agent-next-test agent-sessions-test-test agent-unread-test agent-urgent-test debate-test swarm-test buck2-idle-reap-test local-git-backup-test agent-jump-test tmux-remote-test agent-detect-test agent-events-test agent-notify-test agent-metrics-test agent-sessions-tui-test agent-thaw-test agent-docs-test agent-completions-test tmux-hooks-test agent-copy-test devs-test agent-inbox-test tmux-status-lines-test tmux-status-share-test agent-mac-jump-test agent-jump-trace-test agent-refresh-test agent-tower-test agent-switch-test
+
+# the agent-tooling suites (agent-test-lib's run_suite): a scenario, or --list
+_arguments '(- *)'{-h,--help}'[show the help]' '(- *)--list[list the scenarios]' '*:scenario:_agent_scenarios'

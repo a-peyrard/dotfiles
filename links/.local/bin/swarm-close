@@ -1,30 +1,52 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # swarm-close — Terminate sessions in a swarm
 #
-# Usage: swarm-close --id <id> [--name <name>] [--kill] [--cleanup]
+# Usage: swarm-close --id <id> [--name <name>] [--kill] [--cleanup] [--server <alias>]
 #
 # Without --name: closes all sessions in the swarm.
-# Graceful mode (default): sends /exit, waits 2s, kills survivors.
+# With --server: delegates to swarm-close on that remote (its panes.txt lives there).
+# Graceful mode (default): sends /exit, waits until they're gone (SWARM_CLOSE_GRACE s at most),
+# kills survivors.
 # --kill: force-kill immediately.
-# --cleanup: also remove /tmp/swarm/<id>/ (refuses if sessions alive).
+# --cleanup: also remove the swarm's folder (swarm_dir <id>) on every host, once every worker
+# is confirmed gone, leaving the tombstone <swarm root>/.cleaned-<id> for workers' late
+# SessionEnd hooks. Without it, each worker of this host closed alive leaves its session in the
+# folder (closed-<name>.txt): swarm-resume brings it back with its conversation.
+# Each worker of this host it closes has its pings removed from the Mac (devbridge's
+# notify-remove, by session; best effort: the Mac asleep changes nothing).
 
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
 set -euo pipefail
 
 if [[ "${1:-}" =~ ^(-h|--help)$ ]]; then
     cat << 'HELP'
-Usage: swarm-close --id <id> [--name <name>] [--kill] [--cleanup]
+Usage: swarm-close --id <id> [--name <name>] [--kill] [--cleanup] [--server <alias>]
 
-Terminate sessions in a swarm.
+Terminate sessions in a swarm. Each worker of this host it closes has its pings removed
+from the Mac (best effort: the Mac asleep changes nothing).
 
 Options:
-  --name <name>   Close only this session (default: close all)
-  --kill          Force-kill immediately (default: send /exit, wait 2s, then kill)
-  --cleanup       Also remove /tmp/swarm/<id>/ (refuses if sessions still alive)
+  --name <name>     Close only this session (default: close all); once it's gone, its
+                    line leaves panes.txt, so the name can be spawned again
+  --kill            Force-kill immediately (default: send /exit, wait until they're
+                    gone, SWARM_CLOSE_GRACE seconds at most, then kill)
+  --cleanup         Also remove the swarm's folder on every host, once every worker
+                    is confirmed gone; else keep it and name the workers still alive
+                    (or the host that didn't answer). Without it, each worker of this
+                    host closed alive leaves its session there (closed-<name>.txt):
+                    swarm-resume --id <id> --name <name> brings it back
+  --server <alias>  Run this swarm-close ON the named remote (tmux-remote alias).
+                    Use for swarms created on a remote, whose panes.txt lives
+                    on that host.
 
 Examples:
-  swarm-close --id my-swarm                    # graceful close all
-  swarm-close --id my-swarm --name worker1     # close one session
-  swarm-close --id my-swarm --kill --cleanup   # force-kill + remove files
+  swarm-close --id my-swarm                          # graceful close all
+  swarm-close --id my-swarm --name worker1           # close one session
+  swarm-close --id my-swarm --kill --cleanup         # force-kill + remove files
+  swarm-close --id se-foo --server myserver --kill --cleanup  # tear down a remote swarm
+
+Env: SWARM_CLOSE_GRACE  seconds the workers get to exit after /exit (default: 15; the
+                        codex launcher returns ~8 s after codex's session ends)
 HELP
     exit 0
 fi
@@ -33,6 +55,7 @@ id=""
 name=""
 force_kill=false
 cleanup=false
+server="local"
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -40,71 +63,283 @@ while [ $# -gt 0 ]; do
         --name) name="$2"; shift 2 ;;
         --kill) force_kill=true; shift ;;
         --cleanup) cleanup=true; shift ;;
+        --server) server="$2"; shift 2 ;;
         *) echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
 
 if [ -z "$id" ]; then
-    echo "Usage: swarm-close --id <id> [--name <name>] [--kill] [--cleanup]" >&2
+    echo "Usage: swarm-close --id <id> [--name <name>] [--kill] [--cleanup] [--server <alias>]" >&2
     exit 1
 fi
 
-swarm_dir="/tmp/swarm/${id}"
+# Remote delegation: a swarm created ON a remote
+# keeps its panes.txt on that host, so a local swarm-close can't see it ("No panes file
+# found"). With --server, run the same swarm-close over the transport on that host and
+# return its exit status. (The remote's swarm-close then handles its local panes.txt and
+# process-subtree teardown.)
+# The laptop (servers.toml's laptop entry), which nothing reaches from here: its own swarm-close
+# closes its workers, through the inbox (agent-inbox close waits for its report).
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # agent_servers, swarm_dir, swarm_server_here, swarm_panes, pane_session_id
+swarm_server_here "$server" && server=local   # --server <this host's alias>: closed here
+laptop="$(agent_servers --laptop)"
+close_on_laptop() {
+    local args=(--to "$laptop" --id "$id")
+    [ -n "$name" ] && args+=(--name "$name")
+    $force_kill && args+=(--kill)
+    $cleanup && args+=(--cleanup)
+    agent-inbox close "${args[@]}"
+}
+if [ -n "$laptop" ] && [ "$server" = "$laptop" ]; then
+    close_on_laptop
+    exit $?
+fi
+if [ "$server" != "local" ]; then
+    command -v tmux-remote >/dev/null || { echo "swarm-close: tmux-remote not on PATH" >&2; exit 1; }
+    remote_args="--id $(printf '%q' "$id")"
+    [ -n "$name" ] && remote_args="$remote_args --name $(printf '%q' "$name")"
+    $force_kill && remote_args="$remote_args --kill"
+    $cleanup && remote_args="$remote_args --cleanup"
+    exec tmux-remote exec "$server" "swarm-close $remote_args"
+fi
+
+swarm_dir="$(swarm_dir "$id")"
 panes_file="${swarm_dir}/panes.txt"
+
+# The swarm's late watchers (swarm-wait leaves one when it gives up, to wake the asker when
+# the answer comes later): a closed swarm wakes nobody. Each leads its own process group.
+for f in "$swarm_dir"/.latewatch-${name:-*}; do
+    [ -f "$f" ] || continue
+    p=$(cat "$f" 2>/dev/null) || p=""
+    if [ -n "$p" ]; then kill -- "-$p" 2>/dev/null || true; fi
+    rm -f "$f"
+done
 
 if [ ! -f "$panes_file" ]; then
     echo "No panes file found: $panes_file" >&2
     exit 1
 fi
+# read once, a worker named by this host's alias as a local one (swarm_panes)
+panes=$(swarm_panes "$panes_file")
 
 closed=0
-alive=0
 
-while IFS=: read -r pname pane; do
+
+# Workers on the laptop: one close there for this swarm (or the named worker); every loop below
+# skips them, and --cleanup counts the laptop's confirmation as its probe.
+laptop_ok=true
+if [ -n "$laptop" ] && grep -q "^${name:-[^:]*}:${laptop}:" <<< "$panes"; then
+    report=$(close_on_laptop) || laptop_ok=false
+    [ -n "$report" ] && grep -v '^Closed [0-9]* sessions$' <<< "$report"
+    n=$(sed -n 's/^Closed \([0-9]*\) sessions$/\1/p' <<< "$report" | tail -1)
+    closed=$((closed + ${n:-0}))
+fi
+on_laptop() { [ -n "$laptop" ] && [ "$1" = "$laptop" ]; }
+
+# Every loop over panes.txt's lines reads them on fd 3: a remote call in its body (tmux-remote is
+# ssh, which reads its stdin) would otherwise eat the rest of the file (finding 28).
+
+# any_alive — whether a worker this close sent /exit to still has its pane
+any_alive() {
+    while IFS=: read -r -u 3 pname server pane; do
+        [ -z "$pane" ] && continue
+        [ -n "$name" ] && [ "$pname" != "$name" ] && continue
+        on_laptop "$server" && continue
+        swarm_worker_alive "$server" "$pane" "$id" "$pname" && return 0
+    done 3<<< "$panes"
+    return 1
+}
+
+# Capture each worker pane's whole process tree up front, while the pane exists.
+# An agent that ignores the SIGHUP from kill-pane (claude, muse, codex: 4 to 7 of a codex
+# worker's processes outlived its pane, live on 0.166.0) survives the pane's death and
+# reparents — an invisible leak (local AND remote: validated cross-server 2026-06-10).
+# The pane's own pid is swarm-spawn's launcher, which does die from the SIGHUP, so
+# walking the tree from it after the kill finds nothing: the tree has to be captured
+# before.
+
+# Same walk on a remote worker's host. The body is single-quoted so its
+# $/"/$(...) reach the remote shell intact; only the root pid is interpolated.
+remote_tree_pids() {  # server root_pid
+    tmux-remote exec "$1" 'all='"$2"'; frontier=$all; while [ -n "$frontier" ]; do next=; for p in $frontier; do for c in $(ps -eo pid=,ppid= | while read a b; do [ "$b" = "$p" ] && echo "$a"; done); do next="$next $c"; done; done; frontier=$(echo $next); all="$all $frontier"; done; echo $all' 2>/dev/null || true
+}
+
+declare -A captured_tree=()  # "server:pane" -> pane pid + descendants
+for srv in $(cut -d: -f2 <<< "$panes" | sort -u); do
+    on_laptop "$srv" && continue
+    declare -A pid_of=()
+    while read -r p_id p_pid; do
+        [ -n "$p_id" ] && pid_of["$p_id"]="$p_pid"
+    done < <(tmux-remote --server "$srv" list-panes -a -F '#{pane_id} #{pane_pid}' 2>/dev/null || true)
+    while IFS=: read -r -u 3 pname server pane; do
+        [ "$server" = "$srv" ] && [ -n "$pane" ] && [ -n "${pid_of[$pane]:-}" ] || continue
+        [ -n "$name" ] && [ "$pname" != "$name" ] && continue
+        # a pane that isn't the worker any more (tmux restarted): its processes are someone else's
+        swarm_worker_alive "$srv" "$pane" "$id" "$pname" || continue
+        if [ "$srv" = "local" ]; then
+            captured_tree["${srv}:${pane}"]=$(tree_pids "${pid_of[$pane]}")   # agent-hooks-lib
+        else
+            captured_tree["${srv}:${pane}"]=$(remote_tree_pids "$srv" "${pid_of[$pane]}")
+        fi
+    done 3<<< "$panes"
+    unset pid_of
+done
+
+# record_for_resume <name> <pane> <session> — a worker of this host about to close: its session
+# and its window, for swarm-resume to bring it back there (closed-<name>.txt, key=value like
+# meta.txt); nothing when its session is unknown
+record_for_resume() {
+    local window
+    [ -n "$3" ] || return 0
+    window=$(tmux display-message -p -t "$2" '#{window_id}' 2>/dev/null) || window=""
+    printf 'session=%s\nwindow=%s\n' "$3" "$window" > "$swarm_dir/closed-$1.txt"
+}
+
+# remove_pings — the closed workers' pings, gone from the Mac (its notify-remove handler, by
+# session; DEVBRIDGE_MAC_PORT reaches the Mac from a devserver and from the Mac itself): a
+# closed worker's ping is stale (Augustin, 2026-12-01). Best effort and silent: the first send
+# that fails (the Mac asleep) ends the tries, never the close.
+remove_pings() {
+    local devbridge session
+    devbridge=$(command -v devbridge || echo "$HOME/.bin/devbridge")
+    for session in ${closed_sessions[@]+"${closed_sessions[@]}"}; do
+        "$devbridge" send --port "${DEVBRIDGE_MAC_PORT:-19998}" notify-remove session="$session" \
+            >/dev/null 2>&1 || return 0
+    done
+}
+
+closed_sessions=()  # the sessions of this host's workers this close ends, for remove_pings
+while IFS=: read -r -u 3 pname server pane; do
     [ -z "$pane" ] && continue
     [ -n "$name" ] && [ "$pname" != "$name" ] && continue
+    on_laptop "$server" && continue
 
-    if tmux list-panes -a -F '#{pane_id}' 2>/dev/null | grep -q "^${pane}$"; then
+    if swarm_worker_alive "$server" "$pane" "$id" "$pname"; then
+        if [ "$server" = local ]; then
+            session=$(pane_session_id "$pane")
+            [ -n "$session" ] && closed_sessions+=("$session")
+            $cleanup || record_for_resume "$pname" "$pane" "$session"
+        fi
         if $force_kill; then
-            tmux kill-pane -t "$pane" 2>/dev/null
-            echo "  Killed $pname ($pane)"
+            tmux-remote --server "$server" kill-pane -t "$pane" 2>/dev/null
+            echo "  Killed $pname ($server:$pane)"
         else
-            tmux send-keys -t "$pane" '/exit' C-m 2>/dev/null
-            echo "  Sent /exit to $pname ($pane)"
+            # The Enter in a send-keys of its own, after a pause: codex takes an Enter that comes
+            # with the keys before it as part of a paste (0.166.0, plain tmux: in the same
+            # send-keys or one right after, "/exit" stayed in the composer 4/4; 50 ms later it
+            # exited 4/4). tmux-remote's own ~0.1 s per call isn't something to count on
+            tmux-remote --server "$server" send-keys -t "$pane" '/exit' 2>/dev/null
+            sleep 0.3
+            tmux-remote --server "$server" send-keys -t "$pane" C-m 2>/dev/null
+            echo "  Sent /exit to $pname ($server:$pane)"
         fi
         closed=$((closed + 1))
     else
-        echo "  $pname ($pane) — already gone"
+        echo "  $pname ($server:$pane) — already gone"
     fi
-done < "$panes_file"
+done 3<<< "$panes"
 
 if ! $force_kill && [ $closed -gt 0 ]; then
-    sleep 2
-    while IFS=: read -r pname pane; do
+    deadline=$((SECONDS + ${SWARM_CLOSE_GRACE:-15}))
+    while any_alive && [ $SECONDS -lt $deadline ]; do sleep 0.5; done
+
+    while IFS=: read -r -u 3 pname server pane; do
         [ -z "$pane" ] && continue
         [ -n "$name" ] && [ "$pname" != "$name" ] && continue
-        if tmux list-panes -a -F '#{pane_id}' 2>/dev/null | grep -q "^${pane}$"; then
-            tmux kill-pane -t "$pane" 2>/dev/null
-            echo "  Force-killed $pname ($pane) (didn't exit gracefully)"
+        on_laptop "$server" && continue
+        if swarm_worker_alive "$server" "$pane" "$id" "$pname"; then
+            tmux-remote --server "$server" kill-pane -t "$pane" 2>/dev/null
+            echo "  Force-killed $pname ($server:$pane) (didn't exit gracefully)"
         fi
-    done < "$panes_file"
+    done 3<<< "$panes"
 fi
 
-# Check if any sessions still alive (for --cleanup safety)
-while IFS=: read -r pname pane; do
+# Process-level teardown: kill-pane only SIGHUPs the pane; an agent that ignores
+# SIGHUP keeps running, detached. SIGKILL what's left of the captured tree.
+while IFS=: read -r -u 3 pname server pane; do
     [ -z "$pane" ] && continue
-    if tmux list-panes -a -F '#{pane_id}' 2>/dev/null | grep -q "^${pane}$"; then
-        alive=$((alive + 1))
+    [ -n "$name" ] && [ "$pname" != "$name" ] && continue
+    tree="${captured_tree[${server}:${pane}]:-}"
+    [ -z "$tree" ] && continue
+    if [ "$server" = "local" ]; then
+        survivors=""
+        for pid in $tree; do kill -0 "$pid" 2>/dev/null && survivors+=" $pid"; done
+        if [ -n "$survivors" ]; then
+            echo "  Tearing down survivor processes of $pname:$survivors"
+            for pid in $survivors; do kill -KILL "$pid" 2>/dev/null || true; done
+        fi
+    else
+        # Can't cheaply probe liveness across hosts — kill the captured tree
+        # unconditionally (no-op for pids that already exited).
+        echo "  Tearing down any survivor of $pname on $server (pids $tree)"
+        tmux-remote exec "$server" "kill -KILL $tree 2>/dev/null; true" 2>/dev/null || true
     fi
-done < "$panes_file"
+done 3<<< "$panes"
+
+remove_pings
+
+# --name: the worker's line goes once it's confirmed gone, so its name can be spawned again
+# (a swarm master, a dev server, 2026-11-12: a dead worker's line stayed, "already exists"). Under
+# swarm-spawn's lock: a spawn appending meanwhile keeps its line. The laptop's workers are its own
+if [ -n "$name" ] && ! $cleanup && [ -f "$panes_file" ]; then
+    (
+        flock -x 200
+        gone=true
+        while IFS=: read -r -u 3 pname server pane; do
+            [ "$pname" = "$name" ] || continue
+            if on_laptop "$server" || swarm_worker_alive "$server" "$pane" "$id" "$pname"; then gone=false; fi
+        done 3<<< "$panes"
+        if $gone; then
+            awk -F: -v n="$name" '$1 != n' "$panes_file" > "$panes_file.tmp" && mv "$panes_file.tmp" "$panes_file"
+        fi
+    ) 200>"${swarm_dir}/.panes.lock"
+fi
 
 if $cleanup; then
-    if [ $alive -gt 0 ]; then
-        echo "ERROR: $alive sessions still alive. Use --kill --cleanup to force." >&2
+    # Remove nothing until every worker is confirmed gone, by one probe per host: a host
+    # that doesn't answer confirms nothing (its workers may still run, and closing them
+    # takes panes.txt).
+    still_alive="" no_answer=""
+    $laptop_ok || no_answer+=" $laptop"
+    for srv in $(cut -d: -f2 <<< "$panes" | sort -u); do
+        on_laptop "$srv" && continue
+        listed=$(tmux-remote exec "$srv" "tmux list-panes -a -F '$SWARM_WORKER_FORMAT' 2>/dev/null; echo answered" 2>/dev/null) || true
+        if [ "$(tail -1 <<< "$listed")" != answered ]; then no_answer+=" $srv"; continue; fi
+        while IFS=: read -r -u 3 pname server pane; do
+            # still the worker (a pane that has its number but not its tag is someone else's)
+            if [ "$server" = "$srv" ] && [ -n "$pane" ] &&
+                grep -qxF -- "$pane $(swarm_worker_tag "$id" "$pname")" <<< "$listed"; then
+                still_alive+=" $pname ($srv:$pane)"
+            fi
+        done 3<<< "$panes"
+    done
+    if [ -n "$still_alive$no_answer" ]; then
+        [ -n "$still_alive" ] && echo "ERROR: still alive:$still_alive. Use --kill --cleanup to force." >&2
+        [ -n "$no_answer" ] && echo "ERROR: no answer from$no_answer: its workers may still run" >&2
+        echo "Kept $swarm_dir: swarm-close finds the workers through its panes.txt" >&2
         exit 1
     fi
-    rm -rf "$swarm_dir"
+
+    # A tombstone, written before the dir goes, for the workers' SessionEnd hooks: one
+    # forked as its agent exits isn't in the trees captured above, so it can run after
+    # the rm; it finds the tombstone and stays quiet (the master closed the swarm, nobody
+    # waits). Tombstones older than a day are pruned. Shell code, run here and on each remote,
+    # so each host finds its own root and folder (a legacy one too): the tombstone always in
+    # the root, where swarm-hook-session-end looks.
+    tidy="$(swarm_dir_sh "$id"); r=\"$SWARM_ROOT_SH\"; mkdir -p \"\$r\" && touch \"\$r/.cleaned-\${d##*/}\";"
+    tidy+=" find \"\$r\" -maxdepth 1 -name '.cleaned-*' -mmin +1440 -delete 2>/dev/null; rm -rf \"\$d\""
+
+    # Best-effort remote cleanup: wipe the swarm's folder on every remote server
+    # that hosted a worker (the local one is removed below).
+    for remote in $(cut -d: -f2 <<< "$panes" | grep -v '^local$' | sort -u); do
+        on_laptop "$remote" && continue   # its own swarm-close --cleanup did
+        tmux-remote exec "$remote" "$tidy" 2>/dev/null || true
+        echo "  Cleaned remote $remote's folder of ${id}"
+    done
+
+    eval "$tidy" || true
     echo "Cleaned up $swarm_dir"
 fi
 
 echo "Closed $closed sessions"
+$laptop_ok || exit 1

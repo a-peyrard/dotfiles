@@ -1,0 +1,4 @@
+#compdef agent-user-manager-restart-test
+
+# agent-user-manager-restart-test's scenarios (agent-test-lib's run_suite), or --list
+_arguments '(- *)--list[list the scenarios]' '(- *)'{-h,--help}'[show the help]' '*:scenario:_agent_scenarios'

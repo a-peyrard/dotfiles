@@ -1,0 +1,32 @@
+# agent-bash4-lib — the bash 4 guard, sourced as the first command of every tool that needs bash
+# >= 4 (an associative array, mapfile, a case change), on a line of its own:
+#
+#   . "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+#
+# The Mac's /bin/bash is 3.2, and `#!/usr/bin/env bash` finds it first wherever /opt/homebrew/bin
+# isn't on PATH yet: a fresh agent's Bash (path_helper puts the system folders first), tmux
+# run-shell, Alfred. There the tool died on its first declare -A ('declare: -A: invalid option').
+# Under bash 3 the guard runs the tool again with Homebrew's bash, the same $0 and arguments, that
+# bash's folder first on PATH (the tools it calls find it too); without one it names the fix and
+# exits 1. Under bash >= 4: one integer compare, no fork.
+#
+# Only the file being run is run again: sourced by a lib or by a shell, the guard says why and
+# returns 1. AGENT_BASH4_REEXEC holds the pid of a run the guard started (exec keeps the pid), so
+# a Homebrew bash that is old too says so instead of looping, and the tools that run calls may
+# still run again on their own. agent-lib-test checks that each tool sources it first.
+# Tests only: AGENT_BASH4_FAKE_VERSION stands for BASH_VERSINFO[0], AGENT_BASH4_CANDIDATES for
+# the Homebrew bashes. Bash 3.2 safe, like everything the guard runs before it.
+
+if [ "${AGENT_BASH4_FAKE_VERSION:-${BASH_VERSINFO[0]}}" -lt 4 ]; then
+    if [ "${BASH_SOURCE[1]:-}" = "$0" ] && [ "${AGENT_BASH4_REEXEC:-}" != "$$" ]; then
+        for _agent_bash4 in ${AGENT_BASH4_CANDIDATES:-/opt/homebrew/bin/bash /usr/local/bin/bash}; do
+            [ -x "$_agent_bash4" ] || continue
+            AGENT_BASH4_REEXEC=$$ PATH="${_agent_bash4%/*}:$PATH" exec "$_agent_bash4" "$0" ${1+"$@"}
+        done
+    fi
+    _agent_bash4=${BASH_SOURCE[1]:-$0}
+    echo "${_agent_bash4##*/}: needs bash 4 or newer, this is bash $BASH_VERSION ($BASH): brew install bash" >&2
+    unset _agent_bash4
+    [ "${BASH_SOURCE[1]:-}" = "$0" ] && exit 1
+    return 1
+fi

@@ -1,0 +1,543 @@
+#!/usr/bin/env bash
+# tmux-remote — Transport abstraction for cross-devserver tmux control.
+#
+# The ONE place that talks to remote servers. All session tooling (swarm-*,
+# agent-inject, agent-status-bar, swarm-sessions) routes through here — no
+# script ever calls `ssh` directly.
+#
+# Usage:
+#   tmux-remote <tmux-args...>                 Local tmux passthrough
+#   tmux-remote --server dev2 <tmux-args...>   Run tmux on a specific server
+#   tmux-remote --all <tmux-args...>           Local + all remotes (parallel),
+#                                              each output line prefixed [name]
+#   tmux-remote exec dev2 "command"            Run an arbitrary command on a server
+#                                              (on this host, nested in itself: 3 levels,
+#                                              then exit 125)
+#   tmux-remote resolve-pane dev2:%123         → "dev2<TAB>host<TAB>%123"
+#   tmux-remote resolve-pane %123              → "local<TAB>$(hostname -f)<TAB>%123"
+#   tmux-remote health [server]                ControlMaster liveness (ssh -O check)
+#                                              + each host's agent-sync tooling stamp;
+#                                              on the laptop, a server whose tunnel
+#                                              doesn't answer: its devs tunnel is down
+#   tmux-remote connect [server|--all] [--batch]
+#                                              Open dead masters with a live ssh
+#                                              agent; --batch never prompts.
+#                                              Exit 0 up, 3 auth needed, 1
+#                                              unreachable, 2 refused (agent)
+#   tmux-remote servers                        The server registry: alias, fqdn,
+#                                              source (env / file / discovered) and
+#                                              servers.toml's attributes; exit 1 when
+#                                              that file is bad (its last good copy
+#                                              is listed and used)
+#
+# Global flags (before the subcommand):
+#   --timeout N   SSH timeout in seconds (default 5). Status bar uses 2.
+#
+# Config, the server registry (F20; agent-hooks-lib's agent_servers, one parser in
+# agent_sessions_common.py):
+#   1. $TMUX_REMOTE_SERVERS, space-separated "alias:fqdn" pairs: if set, it is the
+#      whole list;
+#   2. else ~/.config/agent-sessions/servers.toml, one [servers.<alias>] table per
+#      server (host, theme, ssh_tunnel, forward, reverse; laptop and ssh_agent for the
+#      laptop, which is never reached by ssh), a default. Without it, no servers.
+# Aliases are keys (panes.txt, swarm --server, the status bar's cache): pin them.
+#
+# Transport: pure SSH over a ControlMaster socket. Agent sessions cannot open
+# new SSH connections, only reuse a live master — so we check liveness
+# (ssh -O check) before every call and degrade to local-only on failure,
+# printing a remediation hint. Masters are (re)opened only by `connect`, from
+# the tmux-server context: the client-attached hook, the status-bar refresher,
+# and the prefix-C popup. Every call names the socket itself
+# (/tmp/ssh-ctrl-$USER@<host>), so no ssh config is needed: other calls ride a
+# master in BatchMode (never a prompt); `connect` keeps it 8 h, with keepalives
+# that close it within ~45 s once the network is gone. On the laptop (servers.toml's
+# laptop entry), a server with ssh_tunnel is reached at localhost:<port>, a port its
+# ET session (`devs`) forwards to the server's port 22: the certificate alone gets
+# in there, and the tunnel survives the laptop's sleep.
+#
+# Env knobs: TMUX_REMOTE_AGENT_GLOBS (agent sockets to probe when
+# $SSH_AUTH_SOCK is dead), TMUX_REMOTE_AGENT_COMMS (processes that mark an
+# agent session, where `connect` refuses to run), AGENT_TOOLING_VERSION_FILE
+# ($HOME-relative stamp written by agent-sync).
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -uo pipefail
+
+TIMEOUT=5
+# Every ssh call names the master itself (ssh_dest), so no ssh config is needed (the Mac
+# has none). A call rides it and never prompts; opening one keeps it 8 h, and the keepalives
+# close it within ~45 s once its network is gone (a laptop's sleep), so it reads down, not hung.
+SSH_RIDE=(-o ControlMaster=no -o BatchMode=yes)
+SSH_OPEN=(-o ControlMaster=yes -o ControlPersist=8h -o ServerAliveInterval=15 -o ServerAliveCountMax=3)
+AGENT_GLOBS="${TMUX_REMOTE_AGENT_GLOBS:-/tmp/et_forward_sock_*/sock /tmp/ssh-*/agent.*}"
+. "${BASH_SOURCE[0]%/*}/agent-hooks-lib"   # AGENT_ENGINE_COMMS, agent_servers
+# The laptop (servers.toml's laptop entry, listed only on the laptop itself) reaches a server
+# with ssh_tunnel = <port> at localhost:<port>: a port its ET session forwards to the server's
+# port 22 (devs opens it), where the certificate alone gets in, and which survives a sleep.
+SERVERS="" ON_LAPTOP="" LAPTOP_AGENT=""
+declare -A TUNNEL=()
+while read -r alias fqdn _ attrs; do
+    SERVERS+="$alias:$fqdn "
+    for kv in $attrs; do
+        case "$kv" in
+            ssh_tunnel=*) TUNNEL[$fqdn]="${kv#*=}" ;;
+            laptop=true) ON_LAPTOP=1 ;;
+            ssh_agent=*) LAPTOP_AGENT="${kv#*=}"; LAPTOP_AGENT="${LAPTOP_AGENT/#\~/$HOME}" ;;
+        esac
+    done
+done < <(agent_servers)
+AGENT_COMMS="${TMUX_REMOTE_AGENT_COMMS:-$AGENT_ENGINE_COMMS}"
+TOOLING_VERSION_FILE="${AGENT_TOOLING_VERSION_FILE:-.local/share/agent-sessions/VERSION}"
+
+# Non-interactive SSH shells don't source ~/.env.d, so ~/.local/bin (where the
+# session tools live, synced via dotfiles) isn't on PATH. Prepend it to every
+# remote command so `agent-inject`, `swarm-spawn`, etc. resolve over SSH.
+REMOTE_PATH_PREFIX='export PATH="$HOME/.local/bin:$PATH"; '
+
+usage() {
+    sed -n '2,/^set /p' "$0" | sed 's/^# \{0,1\}//; $d'
+    exit "${1:-0}"
+}
+
+# ---------------------------------------------------------------------------
+# Config helpers
+# ---------------------------------------------------------------------------
+
+# Resolve a short name (dev1, dev2) to its fqdn. Empty if unknown.
+resolve_host() {
+    local name="$1" pair
+    for pair in $SERVERS; do
+        if [ "${pair%%:*}" = "$name" ]; then
+            echo "${pair#*:}"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# Print every configured short name, one per line.
+all_names() {
+    local pair
+    for pair in $SERVERS; do
+        echo "${pair%%:*}"
+    done
+}
+
+# The short name of the server we're running on (matched by hostname -f).
+local_name() {
+    local me pair
+    me="$(hostname -f)"
+    for pair in $SERVERS; do
+        if [ "${pair#*:}" = "$me" ]; then
+            echo "${pair%%:*}"
+            return 0
+        fi
+    done
+    echo "local"
+}
+
+# True if a routing key refers to this host (the literal "local", the local
+# short name, or any name whose fqdn matches hostname -f).
+is_local_name() {
+    local name="$1" host
+    [ "$name" = "local" ] && return 0
+    [ "$name" = "$(local_name)" ] && return 0
+    host="$(resolve_host "$name")" || return 1
+    [ "$host" = "$(hostname -f)" ]
+}
+
+# ---------------------------------------------------------------------------
+# SSH transport (the only place ssh is invoked)
+# ---------------------------------------------------------------------------
+
+# ssh_dest <host> — DEST_OPTS and DEST_HOST: the options and destination of <host>'s
+# kept-open connection, named after it (/tmp/ssh-ctrl-$USER@<host>: through a tunnel ssh's %h
+# would read localhost for every server). On the laptop, a server with a tunnel: localhost,
+# its port, the host key checked as the server's, the laptop's key agent.
+ssh_dest() {
+    local host="$1"
+    DEST_OPTS=(-o "ControlPath=/tmp/ssh-ctrl-${USER}@${host}") DEST_HOST="$host"
+    if [ -n "$ON_LAPTOP" ] && [ -n "${TUNNEL[$host]:-}" ]; then
+        DEST_OPTS+=(-p "${TUNNEL[$host]}" -o "HostKeyAlias=$host")
+        [ -z "$LAPTOP_AGENT" ] || DEST_OPTS+=(-o "IdentityAgent=$LAPTOP_AGENT")
+        DEST_HOST=localhost
+    fi
+}
+
+# Check ControlMaster liveness for a host. On a dead/stale master, remove the
+# socket and print a remediation hint. Returns non-zero so callers can degrade.
+ctrl_alive() {
+    local host="$1"
+    ssh_dest "$host"
+    if ssh "${SSH_RIDE[@]}" "${DEST_OPTS[@]}" -O check "$DEST_HOST" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "/tmp/ssh-ctrl-${USER}@${host}" 2>/dev/null || true
+    echo "tmux-remote: ControlMaster dead for $host — run: tmux-remote connect --all (or prefix C in tmux)" >&2
+    return 1
+}
+
+# Print a usable ssh-agent socket: the laptop's (servers.toml's ssh_agent) or
+# $SSH_AUTH_SOCK if it answers, else the newest user-owned socket matching
+# AGENT_GLOBS that answers. tmux's global
+# SSH_AUTH_SOCK goes stale once the ET/ssh session that set it ends, and every
+# process tmux spawns inherits it. ssh-add -l: 0 keys, 1 no keys, 2 no agent.
+find_live_agent() {
+    local sock rc
+    # shellcheck disable=SC2086  # AGENT_GLOBS is a list of globs
+    for sock in "$LAPTOP_AGENT" "${SSH_AUTH_SOCK:-}" $(ls -t $AGENT_GLOBS 2>/dev/null); do
+        [ -S "$sock" ] && [ -O "$sock" ] || continue
+        rc=0
+        SSH_AUTH_SOCK="$sock" timeout 2 ssh-add -l >/dev/null 2>&1 || rc=$?
+        if [ "$rc" -le 1 ]; then
+            echo "$sock"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# True when an ancestor process is a coding agent. A guard against accidents,
+# not a sandbox: agents keep to reuse-only paths (exec, --server). macOS ps
+# prints full paths (/usr/local/bin/claude_code/native/claude): the last part.
+in_agent_session() {
+    local pid=$$ line comm
+    while [ "${pid:-0}" -gt 1 ]; do
+        line="$(ps -o ppid=,comm= -p "$pid" 2>/dev/null)" || return 1
+        read -r pid comm <<<"$line"
+        case " $AGENT_COMMS " in *" ${comm##*/} "*) return 0 ;; esac
+    done
+    return 1
+}
+
+# Open one server's master unless it's already up. Serialized per host: a
+# second ssh -fN racing the first would become a plain, never-ending connection.
+# Exit codes as documented for `connect`.
+connect_one() {
+    local name="$1" host="$2" sock="$3" batch="$4"
+    local lock="/tmp/ssh-ctrl-${USER}@${host}.connect-lock"
+    (
+        flock -n 9 || { echo "[$name] connect already in progress"; exit 0; }
+        ssh_dest "$host"
+        if ssh "${SSH_RIDE[@]}" "${DEST_OPTS[@]}" -O check "$DEST_HOST" 2>/dev/null; then
+            echo "[$name] ok ($host)"
+            exit 0
+        fi
+        rm -f "/tmp/ssh-ctrl-${USER}@${host}" 2>/dev/null || true
+
+        if [ -z "$sock" ] && [ "$batch" = 1 ]; then
+            echo "[$name] auth needed — no live ssh agent (attach from your laptop, or press prefix C)"
+            exit 3
+        fi
+
+        # The forked master must not inherit the lock (fd 9) or a pipe we wait on.
+        local err rc=0
+        err="$(mktemp)"
+        if [ "$batch" = 1 ]; then
+            SSH_AUTH_SOCK="$sock" timeout $((TIMEOUT * 4)) \
+                ssh -o BatchMode=yes -o ConnectTimeout="$TIMEOUT" "${SSH_OPEN[@]}" "${DEST_OPTS[@]}" -fN "$DEST_HOST" \
+                </dev/null >/dev/null 2>"$err" 9>&- || rc=$?
+        else
+            SSH_AUTH_SOCK="${sock:-${SSH_AUTH_SOCK:-}}" \
+                ssh -o ConnectTimeout="$TIMEOUT" "${SSH_OPEN[@]}" "${DEST_OPTS[@]}" -fN "$DEST_HOST" >/dev/null 2>"$err" 9>&- || rc=$?
+        fi
+        local why; why="$(grep -v '^Warning' "$err" | head -1)"
+        rm -f "$err"
+
+        if [ "$rc" -eq 0 ]; then
+            echo "[$name] connected ($host)"
+            exit 0
+        fi
+        if grep -qE 'Permission denied|Host key verification failed|passphrase' <<<"$why"; then
+            echo "[$name] auth needed — ${why:-ssh exit $rc} (press prefix C)"
+            exit 3
+        fi
+        echo "[$name] unreachable — ${why:-ssh exit $rc}"
+        exit 1
+    ) 9>"$lock"
+}
+
+# timed_ssh <host> <remote command> — ssh within --timeout; a command it kills (exit 124)
+# says so: it may have run on the host anyway.
+timed_ssh() {
+    local host="$1" rc=0; shift
+    ssh_dest "$host"
+    timeout "$TIMEOUT" ssh -o ConnectTimeout="$TIMEOUT" "${SSH_RIDE[@]}" "${DEST_OPTS[@]}" "$DEST_HOST" "$@" || rc=$?
+    if [ $rc -eq 124 ]; then
+        echo "tmux-remote: $host: no answer within $TIMEOUT s; the command may still have run there (--timeout N for a longer one)" >&2
+    fi
+    return $rc
+}
+
+# Run a command on a remote host over the live master. Args are passed verbatim
+# and re-quoted so quoting survives the SSH boundary. The remote login shell may be
+# zsh, which expands a leading = (EQUALS: =ls is ls's path) that %q leaves bare.
+ssh_run() {
+    local host="$1"; shift
+    ctrl_alive "$host" || return 1
+    local arg q quoted=""
+    for arg in "$@"; do
+        printf -v q '%q' "$arg"
+        [[ "$q" == =* ]] && q="\\$q"
+        quoted+="$q "
+    done
+    timed_ssh "$host" "${REMOTE_PATH_PREFIX}${quoted}"
+}
+
+# Run a single raw command string on a remote host (no re-quoting).
+ssh_run_raw() {
+    local host="$1" cmd="$2"
+    ctrl_alive "$host" || return 1
+    timed_ssh "$host" "${REMOTE_PATH_PREFIX}${cmd}"
+}
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+cmd_server() {
+    local name="$1"; shift
+    if is_local_name "$name"; then
+        tmux "$@"
+        return $?
+    fi
+    local host
+    if ! host="$(resolve_host "$name")"; then
+        echo "tmux-remote: unknown server '$name'" >&2
+        return 1
+    fi
+    ssh_run "$host" tmux "$@"
+}
+
+cmd_all() {
+    local me; me="$(local_name)"
+    local tmpdir; tmpdir="$(mktemp -d)"
+
+    # Local first (instant).
+    tmux "$@" 2>/dev/null | sed "s/^/[$me] /" || true
+
+    # Remotes in parallel: each background subshell writes its prefixed output
+    # (and any warning) to per-server files, then we drain them in order.
+    local name host
+    for name in $(all_names); do
+        [ "$name" = "$me" ] && continue
+        host="$(resolve_host "$name")"
+        (
+            if out="$(ssh_run "$host" tmux "$@" 2>/dev/null)"; then
+                printf '%s\n' "$out" | sed "s/^/[$name] /"
+            else
+                echo "tmux-remote: [$name] unreachable" >&2
+            fi
+        ) >"$tmpdir/$name.out" 2>"$tmpdir/$name.err" &
+    done
+    wait
+
+    for name in $(all_names); do
+        [ "$name" = "$me" ] && continue
+        [ -s "$tmpdir/$name.out" ] && cat "$tmpdir/$name.out"
+        [ -s "$tmpdir/$name.err" ] && cat "$tmpdir/$name.err" >&2
+    done
+    rm -rf "$tmpdir"
+}
+
+EXEC_MAX_DEPTH=3
+cmd_exec() {
+    local name="$1"; shift
+    local cmd="$*"
+    if is_local_name "$name"; then
+        # A command that runs itself again here through exec stops at EXEC_MAX_DEPTH levels
+        # (12-14: swarm-wait-boot, a worker named by its own host, 291,104 deep on a dev server)
+        local depth=$(( ${TMUX_REMOTE_DEPTH:-0} + 1 ))
+        if [ "$depth" -gt "$EXEC_MAX_DEPTH" ]; then
+            echo "tmux-remote: exec nested $EXEC_MAX_DEPTH deep on this host: refused (a command running itself again here?)" >&2
+            return 125
+        fi
+        TMUX_REMOTE_DEPTH=$depth bash -c "$cmd"
+        return $?
+    fi
+    local host
+    if ! host="$(resolve_host "$name")"; then
+        echo "tmux-remote: unknown server '$name'" >&2
+        return 1
+    fi
+    ssh_run_raw "$host" "$cmd"
+}
+
+cmd_resolve_pane() {
+    local spec="$1"
+    if [[ "$spec" == *:* ]]; then
+        local name="${spec%%:*}" pane="${spec#*:}" host
+        if is_local_name "$name"; then
+            printf 'local\t%s\t%s\n' "$(hostname -f)" "$pane"
+            return 0
+        fi
+        if ! host="$(resolve_host "$name")"; then
+            echo "tmux-remote: unknown server '$name'" >&2
+            return 1
+        fi
+        printf '%s\t%s\t%s\n' "$name" "$host" "$pane"
+    else
+        printf 'local\t%s\t%s\n' "$(hostname -f)" "$spec"
+    fi
+}
+
+# " · tooling <rev> (<date> <hh:mm>)" from an agent-sync stamp line
+# ("<rev> <iso-time> <set>@<version> from <host>"), so drift between hosts shows.
+tooling_suffix() {
+    local rev ts
+    read -r rev ts _ <<<"$1"
+    if [ -z "$rev" ]; then
+        echo " · tooling unstamped"
+    else
+        echo " · tooling $rev (${ts%%T*} ${ts:11:5})"
+    fi
+}
+
+# tab_closed <host> — on the laptop, <host> has a tunnel and nothing listens on its port: its devs
+# tab (the ET session holding the tunnel) is closed, so neither connect nor prefix C reach it
+tab_closed() {
+    local port
+    [ -n "$ON_LAPTOP" ] && port="${TUNNEL[$1]:-}" && [ -n "$port" ] || return 1
+    ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null
+}
+
+cmd_health() {
+    local me; me="$(local_name)"
+    local names
+    if [ $# -gt 0 ]; then
+        names="$1"
+    else
+        names="$(all_names)"
+    fi
+    local rc=0 name host stamp
+    for name in $names; do
+        if [ "$name" = "$me" ] || is_local_name "$name"; then
+            echo "[$name] ok (local)$(tooling_suffix "$(cat "$HOME/$TOOLING_VERSION_FILE" 2>/dev/null)")"
+            continue
+        fi
+        if ! host="$(resolve_host "$name")"; then
+            echo "[$name] unknown server" >&2
+            rc=1
+            continue
+        fi
+        ssh_dest "$host"
+        if ssh "${SSH_RIDE[@]}" "${DEST_OPTS[@]}" -O check "$DEST_HOST" 2>/dev/null; then
+            stamp="$(ssh_run_raw "$host" "cat \"\$HOME/$TOOLING_VERSION_FILE\" 2>/dev/null" 2>/dev/null)"
+            echo "[$name] ok ($host)$(tooling_suffix "$stamp")"
+        else
+            rm -f "/tmp/ssh-ctrl-${USER}@${host}" 2>/dev/null || true
+            if tab_closed "$host"; then
+                echo "[$name] DOWN ($host) — its devs tunnel is down: run devs tunnel $name"
+            else
+                echo "[$name] DOWN ($host) — run: tmux-remote connect $name (or prefix C in tmux)"
+            fi
+            rc=1
+        fi
+    done
+    return $rc
+}
+
+cmd_connect() {
+    local batch=0 names="" arg
+    for arg in "$@"; do
+        case "$arg" in
+            --batch) batch=1 ;;
+            --all) names="$(all_names)" ;;
+            -*) echo "tmux-remote: connect: unknown flag $arg" >&2; return 2 ;;
+            *) names="$names $arg" ;;
+        esac
+    done
+    [ -z "${names// /}" ] && names="$(all_names)"
+
+    if in_agent_session; then
+        echo "tmux-remote: connect refused inside an agent session (agents only reuse masters) — press prefix C in tmux" >&2
+        return 2
+    fi
+
+    local sock rc=0 r name host
+    sock="$(find_live_agent)" || sock=""
+    for name in $names; do
+        is_local_name "$name" && continue
+        if ! host="$(resolve_host "$name")"; then
+            echo "[$name] unknown server" >&2
+            rc=1
+            continue
+        fi
+        r=0
+        connect_one "$name" "$host" "$sock" "$batch" || r=$?
+        if [ "$r" -eq 3 ]; then
+            rc=3
+        elif [ "$r" -ne 0 ] && [ "$rc" -eq 0 ]; then
+            rc=1
+        fi
+    done
+    return $rc
+}
+
+# The registry, one line per server with its source; then where the list comes from
+# (agent_sessions_common.servers_listing).
+cmd_servers() {
+    case "${1:-}" in
+        "") agent_servers --listing ;;
+        *) echo "tmux-remote: servers: unknown flag $1" >&2; return 2 ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------
+# Arg parsing
+# ---------------------------------------------------------------------------
+
+# Leading global flags.
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --timeout) TIMEOUT="$2"; shift 2 ;;
+        -h|--help) usage 0 ;;
+        *) break ;;
+    esac
+done
+
+[ $# -eq 0 ] && usage 1
+
+# -h/--help right after a subcommand: the usage (not a server or a pane named --help)
+case "$1:${2:-}" in
+    exec:-h|exec:--help|resolve-pane:-h|resolve-pane:--help|health:-h|health:--help \
+        |connect:-h|connect:--help|servers:-h|servers:--help) usage 0 ;;
+esac
+
+case "$1" in
+    --server)
+        shift
+        [ $# -lt 1 ] && { echo "tmux-remote: --server needs a name" >&2; exit 1; }
+        cmd_server "$@"
+        ;;
+    --all)
+        shift
+        cmd_all "$@"
+        ;;
+    exec)
+        shift
+        [ $# -lt 2 ] && { echo "tmux-remote: exec needs <server> <command>" >&2; exit 1; }
+        cmd_exec "$@"
+        ;;
+    resolve-pane)
+        shift
+        [ $# -lt 1 ] && { echo "tmux-remote: resolve-pane needs a pane spec" >&2; exit 1; }
+        cmd_resolve_pane "$1"
+        ;;
+    health)
+        shift
+        cmd_health "$@"
+        ;;
+    connect)
+        shift
+        cmd_connect "$@"
+        ;;
+    servers)
+        shift
+        cmd_servers "$@"
+        ;;
+    *)
+        # Default: local tmux passthrough.
+        tmux "$@"
+        ;;
+esac

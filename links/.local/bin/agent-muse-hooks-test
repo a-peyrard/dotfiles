@@ -1,0 +1,227 @@
+#!/usr/bin/env bash
+# agent-muse-hooks-test — tests for agent-muse-hooks (our hooks into muse's settings.json)
+# Covers: agent-muse-hooks
+#
+# Usage: agent-muse-hooks-test              Run all scenarios
+#        agent-muse-hooks-test <name>...    Run those scenarios, in order
+#        agent-muse-hooks-test --list       List available scenarios
+#        agent-muse-hooks-test --help       This help
+#
+# Exit code = failed checks. Built on agent-test-lib. Every scenario builds a sandbox HOME with a
+# template and, when it needs one, a muse settings.json: your ~/.config is never read or written.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+
+COMP_DIR="${AGENT_COMPLETIONS_DIR:-$BIN_DIR/completions}"
+
+suite_setup() { RUN_DIR=$(mktemp -d /tmp/agent-muse-hooks-test-XXXXXX); }
+suite_teardown() { if [ -n "${RUN_DIR:-}" ]; then rm -rf "$RUN_DIR"; fi; }
+
+# A template like the real one, cut down: agent-state on two events (one with muse's "*"
+# matcher), agent-notify in a group of its own; commands from ~/
+TEMPLATE='{"hooks": {
+  "PreToolUse": [{"matcher": "*", "hooks": [
+    {"type": "command", "command": "~/.local/bin/agent-state --runtime muse pre-tool-use", "timeout": 10}]}],
+  "Stop": [{"hooks": [{"type": "command", "command": "~/.local/bin/agent-state --runtime muse stop", "timeout": 10}]},
+           {"hooks": [{"type": "command", "command": "~/.local/bin/agent-notify --runtime muse stop", "timeout": 10}]}]
+}}'
+
+# muse's own settings around the hooks, another tool's hook, and an old copy of ours from a
+# devserver (another home: what the Mac would get if the file were copied)
+SETTINGS='{"model": "m-1", "provider": {"name": "p"}, "tui": {"theme": "dark"}, "hooks": {
+  "Stop": [{"hooks": [{"type": "command", "command": "/opt/other/stop-hook", "timeout": 5}]},
+           {"hooks": [{"type": "command", "command": "/home/someone/.local/bin/agent-state --runtime muse stop", "timeout": 10}]}],
+  "PreCompact": [{"hooks": [{"type": "command", "command": "/opt/other/compact"}]}]
+}}'
+
+H=""  # the sandbox HOME
+fresh() {
+    H="$RUN_DIR/home-$RANDOM$RANDOM"
+    mkdir -p "$H/.config/agent-sessions" "$H/.config/muse"
+    printf '%s\n' "$TEMPLATE" > "$H/.config/agent-sessions/muse-hooks.json"
+}
+with_settings() { printf '%s\n' "${1:-$SETTINGS}" > "$H/.config/muse/settings.json"; }
+
+# install [args...] — agent-muse-hooks in the sandbox: output in OUT, exit code in RC
+OUT="" RC=0
+install() {
+    RC=0
+    OUT=$(env HOME="$H" "$BIN_DIR/agent-muse-hooks" "$@" 2>&1) || RC=$?
+}
+
+settings() { cat "$H/.config/muse/settings.json" 2>/dev/null; }
+# py <expr> — expr evaluated on the settings (s), printed
+py() { python3 -c "import json, sys; s = json.load(open(sys.argv[1])); print($1)" "$H/.config/muse/settings.json"; }
+# ours — the commands of our handlers, in order, one per line
+ours() { py '"\n".join(h["command"] for gs in s["hooks"].values() for g in gs for h in g["hooks"] if "agent-" in h["command"])'; }
+backups() { ls "$H/.config/muse/" | grep -c 'settings.json.bak-' || true; }
+
+# ============================================================================
+# Scenarios
+# ============================================================================
+
+scenario_the_dry_run_writes_nothing_and_shows_each_hook() {
+    echo "Scenario: the default is a dry run: it shows each hook of ours it would add or remove, with this home in the commands, and writes nothing"
+
+    # given
+    fresh; with_settings
+    local before; before=$(settings)
+
+    # when
+    install
+
+    # then
+    check "exit 0 ($RC)" '[ $RC = 0 ]'
+    check "says dry run" 'grep -q "dry run (nothing written)" <<<"$OUT"'
+    check "adds ours, with this home (got: $(grep "^  +" <<<"$OUT" | head -1))" \
+        'grep -qF "+ PreToolUse  $H/.local/bin/agent-state --runtime muse pre-tool-use" <<<"$OUT" && grep -qF "+ Stop  $H/.local/bin/agent-notify --runtime muse stop" <<<"$OUT"'
+    check "removes the old copy" 'grep -qF -- "- Stop  /home/someone/.local/bin/agent-state --runtime muse stop" <<<"$OUT"'
+    check "settings.json unchanged, no backup" '[ "$(settings)" = "$before" ] && [ "$(backups)" = 0 ]'
+}
+
+scenario_apply_writes_the_template_s_hooks_with_this_home() {
+    echo "Scenario: --apply writes the template's hooks into settings.json with this home (muse runs a command as is: a ~ wouldn't do), keeps every other key and the other tools' hooks, and keeps the old file as a dated backup"
+
+    # given
+    fresh; with_settings
+
+    # when
+    install --apply
+
+    # then
+    check "exit 0 ($RC: $(tail -1 <<<"$OUT"))" '[ $RC = 0 ]'
+    check "ours, from this home (got: $(ours | tr '\n' '|'))" \
+        '[ "$(ours | sort)" = "$(printf "%s\n" "$H/.local/bin/agent-state --runtime muse pre-tool-use" "$H/.local/bin/agent-state --runtime muse stop" "$H/.local/bin/agent-notify --runtime muse stop" | sort)" ]'
+    check "the * matcher kept" '[ "$(py "s[\"hooks\"][\"PreToolUse\"][0][\"matcher\"]")" = "*" ]'
+    check "muse's other settings kept" '[ "$(py "(s[\"model\"], s[\"provider\"], s[\"tui\"])")" = "('"'"'m-1'"'"', {'"'"'name'"'"': '"'"'p'"'"'}, {'"'"'theme'"'"': '"'"'dark'"'"'})" ]'
+    check "the other tools' hooks kept" 'settings | grep -qF /opt/other/stop-hook && settings | grep -qF /opt/other/compact'
+    check "the old copy gone" '! settings | grep -qF /home/someone'
+    check "one backup, the file before" '[ "$(backups)" = 1 ] && grep -qF /home/someone "$H"/.config/muse/settings.json.bak-*'
+}
+
+scenario_a_rerun_writes_nothing() {
+    echo "Scenario: a second --apply finds the template's hooks there: nothing to do, nothing written (no new backup)"
+
+    # given
+    fresh; with_settings; install --apply
+    local after; after=$(settings)
+
+    # when
+    install --apply
+
+    # then
+    check "exit 0, nothing to do (got: $(tail -1 <<<"$OUT"))" '[ $RC = 0 ] && grep -q "nothing to do" <<<"$OUT"'
+    check "unchanged, still one backup" '[ "$(settings)" = "$after" ] && [ "$(backups)" = 1 ]'
+}
+
+scenario_settings_without_hooks_get_ours() {
+    echo "Scenario: a settings.json with no hooks key (the Mac's) gets ours, its other keys kept; a missing settings.json is exit 1, nothing written (start muse once)"
+
+    # given
+    fresh; with_settings '{"model": "m-1"}'
+
+    # when
+    install --apply
+
+    # then
+    check "exit 0 ($RC)" '[ $RC = 0 ]'
+    check "ours in, the model kept" '[ "$(ours | wc -l)" = 3 ] && [ "$(py "s[\"model\"]")" = m-1 ]'
+
+    # given: no settings.json
+    fresh
+
+    # when
+    install --apply
+
+    # then
+    check "exit 1, says so (got: $OUT)" '[ $RC = 1 ] && grep -q "no such file" <<<"$OUT"'
+    check "nothing written" '[ ! -e "$H/.config/muse/settings.json" ]'
+}
+
+scenario_remove_takes_only_ours_out() {
+    echo "Scenario: --remove --apply takes our hooks out (this home's and old copies), keeps the other tools' and muse's settings"
+
+    # given
+    fresh; with_settings; install --apply
+
+    # when
+    install --remove --apply
+
+    # then
+    check "exit 0 ($RC)" '[ $RC = 0 ]'
+    check "none of ours left" '[ -z "$(ours)" ]'
+    check "the others kept" 'settings | grep -qF /opt/other/stop-hook && [ "$(py "s[\"model\"]")" = m-1 ]'
+}
+
+scenario_a_bad_file_changes_nothing() {
+    echo "Scenario: a settings.json that isn't JSON, or hooks that aren't hooks JSON, is exit 1 and left as it is"
+
+    # given
+    fresh; with_settings '{"model": "m-1", '
+
+    # when
+    install --apply
+
+    # then
+    check "exit 1 (got $RC: $OUT)" '[ $RC = 1 ] && grep -qF "settings.json" <<<"$OUT"'
+    check "left as it is" '[ "$(settings)" = "{\"model\": \"m-1\", " ]'
+
+    # given
+    with_settings '{"hooks": {"Stop": "not a list"}}'
+
+    # when
+    install --apply
+
+    # then
+    check "exit 1 for bad hooks" '[ $RC = 1 ] && grep -q "not hooks JSON" <<<"$OUT"'
+}
+
+scenario_the_flags_choose_the_files() {
+    echo "Scenario: --template and --settings choose the files"
+
+    # given
+    fresh
+    printf '%s\n' "$TEMPLATE" > "$H/t.json"; rm "$H/.config/agent-sessions/muse-hooks.json"
+    printf '{"model": "x"}\n' > "$H/s.json"
+
+    # when
+    install --apply --template "$H/t.json" --settings "$H/s.json"
+
+    # then
+    check "exit 0 ($RC: $OUT)" '[ $RC = 0 ]'
+    check "the chosen settings got ours" 'grep -qF "$H/.local/bin/agent-state --runtime muse stop" "$H/s.json"'
+}
+
+scenario_usage_errors() {
+    echo "Scenario: an unknown flag, or one missing its value, is exit 2 with the usage"
+
+    # given
+    fresh; with_settings
+
+    # when/then
+    install --bogus
+    check "unknown flag: 2 (got $RC)" '[ $RC = 2 ] && grep -q "Usage:" <<<"$OUT"'
+    install --template
+    check "a flag without its value: 2 (got $RC)" '[ $RC = 2 ]'
+}
+
+scenario_completion_matches_help() {
+    echo "Scenario: the zsh completion offers exactly the flags --help documents"
+
+    # given
+    local comp="$COMP_DIR/_agent-muse-hooks"
+
+    # when
+    local helpflags compflags
+    helpflags=$("$BIN_DIR/agent-muse-hooks" --help | grep -oE -- '--[a-z][a-z-]+' | sort -u)
+    compflags=$(grep -oE -- '--[a-z][a-z-]+' "$comp" 2>/dev/null | sort -u)
+
+    # then
+    check "a completion file" '[ -f "$comp" ]'
+    check "same flags (help: $(echo $helpflags), completion: $(echo $compflags))" '[ "$helpflags" = "$compflags" ]'
+}
+
+run_suite "agent-muse-hooks-test" "$@"

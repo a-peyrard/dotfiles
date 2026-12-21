@@ -1,0 +1,1035 @@
+#!/usr/bin/env bash
+# agent-detect-test — screen detection on real captures (F5)
+# Covers: agent-detect agent-capture agent-status-bar agent-sessions-tui
+#
+# Usage: agent-detect-test              Run all scenarios
+#        agent-detect-test <name>       Run a specific scenario
+#        agent-detect-test --list       List available scenarios
+#
+# agent-capture saves an agent pane's screen as a fixture, under
+# agent-detect-fixtures/<engine>/<state>/. Captures are real screens of claude, muse and
+# codex. agent-detect (agent_detect.py's rules) must say, for every fixture, the state
+# its directory names ("none": no rule may decide, e.g. claude streaming text, which
+# looks like an idle composer). classify() combines that with the hook state.
+# Private tmux server, sandbox dirs.
+
+. "${BASH_SOURCE[0]%/*}/agent-bash4-lib"
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$BIN_DIR/agent-test-lib"
+private_tmux agent-detect-test
+
+T=""
+suite_teardown() { if [ -n "$T" ]; then rm -rf "$T"; fi; }
+fresh() {
+    suite_teardown
+    T="$(mktemp -d)"
+    mkdir -p "$T/agents"
+    tmux has-session -t detect 2>/dev/null || tmux new-session -d -s detect -x 120 -y 30
+}
+
+# screen_pane <comm> <text> — PANE: a window showing <text> (with a colour), whose pane
+# process parents a process named <comm> (a sleep)
+PANE=""
+screen_pane() {
+    local pane_pid
+    ln -sf "$(command -v sleep)" "$T/agents/$1"
+    PANE=$(tmux new-window -d -t detect: -P -F '#{pane_id}' \
+        "bash -c 'printf \"\\033[31m%s\\033[0m\\n\" \"$2\"; \"$T/agents/$1\" 600; true'")
+    pane_pid=$(tmux display-message -t "$PANE" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"$1\"' | grep -q ." 30 || true
+}
+
+# ── agent-capture ───────────────────────────────────────────────────────────
+
+scenario_capture_saves_the_screen_under_engine_and_state() {
+    echo "Scenario: agent-capture saves the pane's screen, colours kept, under <engine>/<state>/<name>.txt"
+
+    # given
+    fresh; screen_pane muse.real "Allow this stage once"
+
+    # when
+    local rc=0
+    "$BIN_DIR/agent-capture" "$PANE" needs_input sample --dir "$T/fx" > "$T/out" 2>&1 || rc=$?
+
+    # then
+    local f="$T/fx/muse/needs_input/sample.txt"
+    check "exit 0" '[ $rc -eq 0 ]'
+    check "the file, under the pane's engine and the state" '[ -f "$f" ]'
+    check "the screen's text" 'grep -q "Allow this stage once" "$f"'
+    check "with its colours (escape sequences)" 'grep -q $'"'"'\033\['"'"' "$f"'
+    check "it prints the path" 'grep -qF "$f" "$T/out"'
+
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_capture_refuses_what_it_cant_file() {
+    echo "Scenario: agent-capture refuses an unknown state, a pane with no agent (unless --engine), a missing pane"
+
+    # given
+    fresh; screen_pane muse.real "hello"
+    local shell_pane
+    shell_pane=$(tmux new-window -d -t detect: -P -F '#{pane_id}' bash)
+
+    # when/then
+    local rc
+    rc=0; "$BIN_DIR/agent-capture" "$PANE" busy x --dir "$T/fx" 2>/dev/null || rc=$?
+    check "unknown state: exit 1" '[ $rc -eq 1 ]'
+    rc=0; "$BIN_DIR/agent-capture" "$shell_pane" idle x --dir "$T/fx" 2>/dev/null || rc=$?
+    check "no agent in the pane: exit 1" '[ $rc -eq 1 ]'
+    rc=0; "$BIN_DIR/agent-capture" "$shell_pane" idle x --engine claude --dir "$T/fx" >/dev/null 2>&1 || rc=$?
+    check "... unless --engine names it" '[ $rc -eq 0 ] && [ -f "$T/fx/claude/idle/x.txt" ]'
+    rc=0; "$BIN_DIR/agent-capture" %99999 idle x --engine claude --dir "$T/fx" 2>/dev/null || rc=$?
+    check "no such pane: exit 1" '[ $rc -eq 1 ]'
+    check "nothing else written" '[ "$(find "$T/fx" -type f | wc -l)" -eq 1 ]'
+
+    tmux kill-window -t "$PANE" 2>/dev/null || true; tmux kill-window -t "$shell_pane" 2>/dev/null || true
+}
+
+# ── agent-detect over the fixtures ──────────────────────────────────────────
+
+FIXTURES="$BIN_DIR/agent-detect-fixtures"
+
+scenario_every_fixture_is_detected_as_its_directory_says() {
+    echo "Scenario: agent-detect says, for every captured screen, the state its directory names"
+
+    # given/when/then: one check per fixture
+    local f engine state got n=0
+    while IFS= read -r f; do
+        engine=$(echo "$f" | cut -d/ -f1); state=$(echo "$f" | cut -d/ -f2)
+        got=$("$BIN_DIR/agent-detect" --engine "$engine" --file "$FIXTURES/$f" 2>&1) || true
+        check "$f: $state (got $got)" '[ "$got" = "$state" ]'
+        n=$((n + 1))
+    done < <(cd "$FIXTURES" && find . -name '*.txt' | sed 's#^\./##' | sort)
+    check "fixtures found ($n)" '[ $n -ge 20 ]'
+}
+
+scenario_every_engine_has_fixtures_for_its_states() {
+    echo "Scenario: claude, muse and codex each have captures for every state their rules decide"
+
+    # then
+    local engine state
+    for state in working needs_input idle none; do
+        check "claude/$state" '[ -n "$(find "$FIXTURES/claude/$state" -name "*.txt" 2>/dev/null)" ]'
+    done
+    for state in working needs_input idle overlay; do
+        check "muse/$state" '[ -n "$(find "$FIXTURES/muse/$state" -name "*.txt" 2>/dev/null)" ]'
+    done
+    for state in working needs_input idle overlay none; do
+        check "codex/$state" '[ -n "$(find "$FIXTURES/codex/$state" -name "*.txt" 2>/dev/null)" ]'
+    done
+    check "no state outside working/needs_input/idle/overlay/none" \
+        '[ -z "$(cd "$FIXTURES" && find . -mindepth 2 -maxdepth 2 -type d | grep -vE "/(working|needs_input|idle|overlay|none)$")" ]'
+}
+
+scenario_each_engine_s_captures_name_their_version() {
+    echo "Scenario: each engine's captures name the version they were checked on (<engine>/VERSION, first word; # lines are notes), so agent-doctor can tell when the installed claude, muse or codex is newer (R3)"
+
+    # then
+    local engine v
+    for engine in claude muse codex; do
+        v=$(grep -v '^#' "$FIXTURES/$engine/VERSION" 2>/dev/null | awk 'NF { print $1; exit }') || true
+        check "$engine: a version (got: ${v:-none})" '[[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]'
+    done
+}
+
+scenario_explain_shows_the_rule_and_its_evidence() {
+    echo "Scenario: agent-detect --explain names the rule and the lines that matched"
+
+    # when
+    local out none
+    out=$("$BIN_DIR/agent-detect" --engine muse --file "$FIXTURES/muse/needs_input/approval-allow-this-stage-once.txt" --explain)
+    none=$("$BIN_DIR/agent-detect" --engine claude --file "$FIXTURES/claude/none/streaming-text-no-spinner.txt" --explain)
+
+    # then
+    check "the state first" '[ "$(echo "$out" | head -1)" = needs_input ]'
+    check "the rule" 'echo "$out" | grep -qx "rule: muse / command approval"'
+    check "both paired lines" 'echo "$out" | grep -q "| Would you like to run" && echo "$out" | grep -q "| .*Allow this stage once"'
+    check "no match says so" '[ "$(echo "$none" | head -1)" = none ] && echo "$none" | grep -q "none of claude"'
+    check "a dialog's kind, after its rule" '[ "$(echo "$out" | sed -n 3p)" = "kind: permission" ]'
+}
+
+scenario_detect_a_live_pane() {
+    echo "Scenario: agent-detect --pane reads a live pane, engine from the agent it parents"
+
+    # given: a pane showing muse's working line, parenting a muse.real
+    fresh; screen_pane muse.real "◆ Thinking (5s · esc to interrupt)"
+    local shell_pane rc=0
+    shell_pane=$(tmux new-window -d -t detect: -P -F '#{pane_id}' bash)
+
+    # when/then
+    check "working, as muse" '[ "$("$BIN_DIR/agent-detect" --pane "$PANE" --explain | sed -n 2p)" = "rule: muse / esc to interrupt" ]'
+    "$BIN_DIR/agent-detect" --pane "$shell_pane" >/dev/null 2>&1 || rc=$?
+    check "a pane with no agent: an error" '[ $rc -ne 0 ]'
+
+    tmux kill-window -t "$PANE" 2>/dev/null || true; tmux kill-window -t "$shell_pane" 2>/dev/null || true
+}
+
+# ── classify: hook state + screen ───────────────────────────────────────────
+
+# classify <engine> <hook state JSON | null> <age> <fixture | -> [<static s> [<native>]] —
+# classify()'s answer; "-" gives a get_screen that fails the call (the screen must not be
+# needed); <native>: claude's own status (its ~/.claude/sessions/<pid>.json), none if not given
+classify() {
+    PYTHONPATH="$BIN_DIR" python3 -c "
+import json, sys, agent_detect as d
+state = json.loads(sys.argv[2]); fixture = sys.argv[4]
+def get_screen():
+    if fixture == '-': raise AssertionError('screen read')
+    return open(fixture if fixture.startswith('/') else '$FIXTURES/' + fixture).read()
+static = float(sys.argv[5]) if len(sys.argv) > 5 else 0.0
+native = {'native': sys.argv[6]} if len(sys.argv) > 6 else {}
+print(d.classify(sys.argv[1], state, float(sys.argv[3]), get_screen, static, **native))" "$@" 2>&1
+}
+
+W='{"status": "working", "current_tool": "Bash"}'
+S='{"status": "waiting", "current_tool": null}'
+P='{"status": "waiting", "current_tool": "permission_prompt"}'
+Q='{"status": "waiting", "current_tool": "AskUserQuestion"}'
+X='{"status": "working", "current_tool": "ExitPlanMode"}'
+R='{"status": "waiting", "current_tool": "request_user_input"}'
+
+scenario_classify_combines_hook_state_and_screen() {
+    echo "Scenario: classify: the hook state, checked against the screen where the hooks fall short"
+
+    # then: no state file, the screen decides (no rule or an overlay: idle)
+    check "no state, muse working screen: working" '[ "$(classify muse null 0 muse/working/thinking.txt)" = working ]'
+    check "no state, muse approval: needs_input" '[ "$(classify muse null 0 muse/needs_input/approval-allow-this-stage-once.txt)" = needs_input ]'
+    check "no state, muse picker: idle" '[ "$(classify muse null 0 muse/overlay/theme-menu.txt)" = idle ]'
+    check "no state, claude streaming (no rule): idle" '[ "$(classify claude null 0 claude/none/streaming-text-no-spinner.txt)" = idle ]'
+    # then: a state file; "working" is checked against the screen once 5 s old (F6)
+    check "working, 3 s old, muse approval on screen: still working" \
+        '[ "$(classify muse "$W" 3 muse/needs_input/approval-allow-this-stage-once.txt)" = working ]'
+    check "working for 6 s, muse approval on screen: needs_input (N3)" \
+        '[ "$(classify muse "$W" 6 muse/needs_input/approval-allow-this-stage-once.txt)" = needs_input ]'
+    check "working for 6 s, muse idle composer: idle (a missed Stop, an Esc)" \
+        '[ "$(classify muse "$W" 6 muse/idle/after-a-turn.txt)" = idle ]'
+    check "working for 6 s, muse still showing esc to interrupt: working" \
+        '[ "$(classify muse "$W" 6 muse/working/thought-summary.txt)" = working ]'
+    check "working for 6 s, a muse picker open: working" \
+        '[ "$(classify muse "$W" 6 muse/overlay/theme-menu.txt)" = working ]'
+    check "working for 6 s, claude interrupted: idle (N2)" \
+        '[ "$(classify claude "$W" 6 claude/idle/interrupted-during-a-tool.txt)" = idle ]'
+    check "working for 6 s, claude streaming (no spinner, no marker): working" \
+        '[ "$(classify claude "$W" 6 claude/none/streaming-text-no-spinner.txt)" = working ]'
+    check "working for 6 s, claude spinner: working" \
+        '[ "$(classify claude "$W" 6 claude/working/thinking-spinner.txt)" = working ]'
+    check "working for 6 s, claude turn done: idle (a missed Stop)" \
+        '[ "$(classify claude "$W" 6 claude/idle/after-a-turn.txt)" = idle ]'
+    check "AskUserQuestion pending: needs_input, screen unread (N4)" '[ "$(classify claude "$Q" 1 -)" = needs_input ]'
+    check "ExitPlanMode pending: needs_input, screen unread (N4)" '[ "$(classify claude "$X" 1 -)" = needs_input ]'
+    check "stopped, claude AskUserQuestion on screen: needs_input" \
+        '[ "$(classify claude "$S" 5 claude/needs_input/ask-user-question.txt)" = needs_input ]'
+    check "stopped, claude idle: idle" '[ "$(classify claude "$S" 5 claude/idle/after-a-turn.txt)" = idle ]'
+    check "stopped, claude waiting for its background agent: working (its turn resumes by itself)" \
+        '[ "$(classify claude "$S" 5 claude/working/waiting-for-a-background-agent.txt)" = working ]'
+    check "stopped, claude done with a shell still running: idle (a server may never end)" \
+        '[ "$(classify claude "$S" 5 claude/idle/turn-done-a-shell-still-running.txt)" = idle ]'
+    check "stopped, muse double checking (esc to interrupt): idle (only claude's working screen counts)" \
+        '[ "$(classify muse "$S" 5 muse/working/double-checking.txt)" = idle ]'
+    check "a permission notification: needs_input, screen unread" '[ "$(classify claude "$P" 5 -)" = needs_input ]'
+    check "working, fresh: working, screen unread" '[ "$(classify claude "$W" 3 -)" = working ]'
+}
+
+scenario_classify_takes_claude_s_own_status_as_a_hint() {
+    echo "Scenario: classify: claude's own status (its ~/.claude/sessions/<pid>.json, S1: busy, waiting, idle, shell) is a hint: waiting is needs_input; agreeing with the hooks, no screen is read; disagreeing, the screen is read for a dialog only (a dialog wins), else claude's own word; an unknown value, and the other engines' panes: as before"
+
+    # then: claude waits on a dialog (an AskUserQuestion box, a plan approval)
+    check "waiting, the hooks stopped: needs_input, screen unread" '[ "$(classify claude "$S" 5 - 0 waiting)" = needs_input ]'
+    check "waiting, the hooks working: needs_input, screen unread" '[ "$(classify claude "$W" 1 - 0 waiting)" = needs_input ]'
+    # then: the two agree
+    check "idle, the hooks stopped: idle, screen unread" '[ "$(classify claude "$S" 60 - 0 idle)" = idle ]'
+    check "shell (idle, a background shell still running), the hooks stopped: idle, screen unread" \
+        '[ "$(classify claude "$S" 60 - 0 shell)" = idle ]'
+    check "busy, the hooks working 30 s ago: working, screen unread" '[ "$(classify claude "$W" 30 - 0 busy)" = working ]'
+    # then: they disagree; the screen is read for a dialog, else claude's word
+    check "idle, the hooks working 1 s ago (an interrupt sends no Stop: N2): idle at once" \
+        '[ "$(classify claude "$W" 1 claude/none/rewind-first-turn.txt 0 idle)" = idle ]'
+    check "idle, the hooks' ExitPlanMode still pending (dismissed with Esc, no hook): idle" \
+        '[ "$(classify claude "$X" 30 claude/idle/after-a-turn.txt 0 idle)" = idle ]'
+    check "busy, the hooks stopped (its background agents still run): working" \
+        '[ "$(classify claude "$S" 5 claude/working/waiting-for-a-background-agent.txt 0 busy)" = working ]'
+    check "idle, no state file, its folder-trust dialog on screen: needs_input (a dialog wins)" \
+        '[ "$(classify claude null 0 claude/needs_input/folder-trust.txt 0 idle)" = needs_input ]'
+    check "busy, the hooks stopped, a question box on screen: needs_input (a dialog wins)" \
+        '[ "$(classify claude "$S" 5 claude/needs_input/ask-user-question.txt 0 busy)" = needs_input ]'
+    # then: no hint
+    check "a value claude didn't write before (no hint): the hooks' idle checked against the screen" \
+        '[ "$(classify claude "$S" 5 claude/needs_input/ask-user-question.txt 0 pondering)" = needs_input ]'
+    check "codex with a value (claude's files only): as before" \
+        '[ "$(classify codex "$S" 5 codex/idle/after-a-turn.txt 0 busy)" = idle ]'
+}
+
+# background <engine> <fixture | -> [<native>] — background_job()'s answer ("-": no screen read)
+background() {
+    PYTHONPATH="$BIN_DIR" python3 -c "
+import sys, agent_detect as d
+fixture = sys.argv[2]
+screen = None if fixture == '-' else open('$FIXTURES/' + fixture).read()
+print(d.background_job(sys.argv[1], sys.argv[3] if len(sys.argv) > 3 else None, screen))" "$@" 2>&1
+}
+
+scenario_an_idle_agent_s_background_job_is_seen() {
+    echo "Scenario: background_job: an idle agent still runs a background job (item 7): claude by its own word (shell), else by its turn-done line (· N shells still running); codex by the line above its composer (N background terminals running); muse shows none"
+
+    # then: claude
+    check "claude says shell: yes, no screen needed" '[ "$(background claude - shell)" = True ]'
+    check "claude says idle: no, whatever the screen" '[ "$(background claude claude/idle/turn-done-a-shell-still-running.txt idle)" = False ]'
+    check "claude, no word, its turn-done line names a shell: yes" '[ "$(background claude claude/idle/turn-done-a-shell-still-running.txt)" = True ]'
+    check "claude, no word, a plain turn done: no" '[ "$(background claude claude/idle/after-a-turn.txt)" = False ]'
+    check "claude, no word, no screen: no" '[ "$(background claude -)" = False ]'
+    # then: codex, muse
+    check "codex idle, a background terminal above its composer: yes" '[ "$(background codex codex/idle/0175-interrupted.txt)" = True ]'
+    check "codex idle, none: no" '[ "$(background codex codex/idle/0175-after-a-turn.txt)" = False ]'
+    check "muse idle: no" '[ "$(background muse muse/idle/after-a-turn.txt)" = False ]'
+}
+
+# kind <engine> <hook state JSON | null> <fixture | -> — needs_input_kind()'s answer; "-" gives
+# a get_screen that fails the call (the screen must not be needed)
+kind() {
+    PYTHONPATH="$BIN_DIR" python3 -c "
+import json, sys, agent_detect as d
+state = json.loads(sys.argv[2]); fixture = sys.argv[3]
+def get_screen():
+    if fixture == '-': raise AssertionError('screen read')
+    return open('$FIXTURES/' + fixture).read()
+print(d.needs_input_kind(sys.argv[1], state, get_screen))" "$@" 2>&1
+}
+
+scenario_every_dialog_says_whether_it_asks_a_permission_or_a_question() {
+    echo "Scenario: needs_input_kind: each captured dialog says what it waits on, a permission (a command to run, a folder or hooks to trust: one key) or a question (a question, a plan to read), so prefix N can put permissions first"
+
+    # given: what each needs_input capture waits on (a new capture goes in this table)
+    local -A want=(
+        [claude/needs_input/permission-dialog.txt]=permission
+        [claude/needs_input/folder-trust.txt]=permission
+        [claude/needs_input/ask-user-question.txt]=question
+        [claude/needs_input/ask-user-question-multiselect.txt]=question
+        [claude/needs_input/ask-user-question-multiselect-120-cols.txt]=question
+        [claude/needs_input/ask-user-question-multiselect-on-submit.txt]=question
+        [claude/needs_input/exit-plan-mode.txt]=question
+        [muse/needs_input/approval-allow-this-stage-once.txt]=permission
+        [muse/needs_input/trust-workspace.txt]=permission
+        [muse/needs_input/plugin-hooks-review.txt]=permission
+        [codex/needs_input/trust-this-folder.txt]=permission
+        [codex/needs_input/0175-trust-this-folder.txt]=permission
+        [codex/needs_input/hooks-need-review.txt]=permission
+        [codex/needs_input/0175-hooks-need-review.txt]=permission
+        [codex/needs_input/question.txt]=question
+        [codex/needs_input/0175-question.txt]=question
+        [codex/needs_input/async-question-queued.txt]=question
+        [codex/needs_input/0175-async-question-queued.txt]=question
+        [codex/needs_input/async-question-answer-panel.txt]=question
+        [codex/needs_input/0175-async-question-answer-panel.txt]=question
+    )
+
+    # when/then: one check per capture, no hook state (the screen decides)
+    local f got n=0
+    while IFS= read -r f; do
+        got=$(kind "${f%%/*}" null "$f") || true
+        check "$f: ${want[$f]:-not in the table} (got $got)" '[ -n "${want[$f]:-}" ] && [ "$got" = "${want[$f]}" ]'
+        n=$((n + 1))
+    done < <(cd "$FIXTURES" && find . -path '*/needs_input/*.txt' | sed 's#^\./##' | sort)
+    check "every capture is in the table ($n captures, ${#want[@]} rows)" '[ "$n" -eq "${#want[@]}" ]'
+}
+
+scenario_a_hook_that_says_needs_input_says_what_it_waits_on() {
+    echo "Scenario: needs_input_kind: when the hook state is what said needs_input, its tool says the kind, the screen unread (claude's permission notification: a permission; a question tool, a plan, an MCP form: a question)"
+
+    # given: the hook states (P, Q, X, R above) and an MCP elicitation
+    local E='{"status": "waiting", "current_tool": "elicitation_dialog"}'
+
+    # then
+    check "a permission notification: permission" '[ "$(kind claude "$P" -)" = permission ]'
+    check "AskUserQuestion pending: question" '[ "$(kind claude "$Q" -)" = question ]'
+    check "ExitPlanMode pending: question" '[ "$(kind claude "$X" -)" = question ]'
+    check "an MCP elicitation form: question" '[ "$(kind claude "$E" -)" = question ]'
+    check "codex request_user_input pending: question" '[ "$(kind codex "$R" -)" = question ]'
+    check "stopped, the screen's dialog decides: claude's permission dialog" \
+        '[ "$(kind claude "$S" claude/needs_input/permission-dialog.txt)" = permission ]'
+    check "working, the screen's dialog decides: muse's approval" \
+        '[ "$(kind muse "$W" muse/needs_input/approval-allow-this-stage-once.txt)" = permission ]'
+    check "no dialog on screen: no kind" '[ -z "$(kind claude "$S" claude/idle/after-a-turn.txt)" ]'
+}
+
+scenario_classify_judges_codex_by_the_marker_line_nearest_its_composer() {
+    echo "Scenario: classify: codex is judged by the marker line nearest its composer (its working line, \"Worked for\", the interrupt): while text streams codex hides its working line, so a screen no rule decides leaves the hooks' word"
+
+    # then: no state file (hooks not trusted yet), the screen decides
+    check "no state, codex working line: working" '[ "$(classify codex null 0 codex/working/thinking.txt)" = working ]'
+    check "no state, codex question: needs_input" '[ "$(classify codex null 0 codex/needs_input/question.txt)" = needs_input ]'
+    check "no state, codex permissions picker: idle" '[ "$(classify codex null 0 codex/overlay/permissions-picker.txt)" = idle ]'
+    check "no state, codex streaming (no rule): idle" '[ "$(classify codex null 0 codex/none/streaming-text-no-working-line.txt)" = idle ]'
+    # then: a state file; "working" is checked against the screen once 5 s old
+    check "working for 6 s, codex streaming (no working line, no marker): working" \
+        '[ "$(classify codex "$W" 6 codex/none/streaming-text-no-working-line.txt)" = working ]'
+    check "working for 6 s, codex running a command in a background terminal: working" \
+        '[ "$(classify codex "$W" 6 codex/working/running-a-command-background-terminal.txt)" = working ]'
+    check "working for 6 s, codex turn done: idle (a missed Stop)" \
+        '[ "$(classify codex "$W" 6 codex/idle/after-a-turn.txt)" = idle ]'
+    check "working for 6 s, codex interrupted, its background terminal still running: idle" \
+        '[ "$(classify codex "$W" 6 codex/idle/interrupted.txt)" = idle ]'
+    check "working for 6 s, codex question: needs_input" \
+        '[ "$(classify codex "$W" 6 codex/needs_input/question.txt)" = needs_input ]'
+    check "working 12 s, codex streaming, static 12 s: working (only claude is judged by a still screen)" \
+        '[ "$(classify codex "$W" 12 codex/none/streaming-text-no-working-line.txt 12)" = working ]'
+    check "stopped, codex question on screen: needs_input" \
+        '[ "$(classify codex "$S" 5 codex/needs_input/question.txt)" = needs_input ]'
+    check "stopped, codex working line: idle (only claude's working screen counts)" \
+        '[ "$(classify codex "$S" 5 codex/working/thinking.txt)" = idle ]'
+    check "request_user_input pending: needs_input, screen unread" '[ "$(classify codex "$R" 1 -)" = needs_input ]'
+}
+
+scenario_codex_s_async_question_needs_the_user_while_its_turn_goes_on() {
+    echo "Scenario: classify: codex's question in its default mode (request_user_input_async) keeps the turn going (the model sleeps on clocksleep under its working line) while the question waits in the queue above the composer (\"? 1 question\", \"shift+← to answer\"): needs_input once the hooks have been quiet 5 s"
+
+    # given: the hooks say working on clocksleep, as they do while the model waits for the answer
+    local C='{"status": "working", "current_tool": "clocksleep"}'
+    local f=codex/needs_input/async-question-queued.txt
+
+    # when
+    local rule; rule=$("$BIN_DIR/agent-detect" --engine codex --file "$FIXTURES/$f" --explain | sed -n 2p)
+
+    # then
+    check "the screen: the queued question, not the working line (got $rule)" '[ "$rule" = "rule: codex / async question" ]'
+    check "working for 6 s on clocksleep, the question queued: needs_input" '[ "$(classify codex "$C" 6 "$f")" = needs_input ]'
+    check "no state (hooks not trusted), the question queued: needs_input" '[ "$(classify codex null 0 "$f")" = needs_input ]'
+}
+
+scenario_codex_s_question_stays_red_through_each_new_clocksleep() {
+    echo "Scenario: classify: a codex the hooks call working, however fresh, with a question on screen is needs_input: clocksleep ends after 60 s and the model sleeps again (live: PostToolUse, then PreToolUse 3 s later), so the hooks look fresh each minute, and a dot back to sage for 5 s would restart the bar's 30 s needs-input episode (a ping every needs-input gap); a fresh working codex's screen says nothing else (a stale turn end is no idle)"
+
+    # given: the hooks fresh, between two clocksleep calls and at the next one
+    local between='{"status": "working", "current_tool": null}' sleeping='{"status": "working", "current_tool": "clocksleep"}'
+
+    # then
+    check "1 s after clocksleep ended, the question queued: needs_input" \
+        '[ "$(classify codex "$between" 1 codex/needs_input/async-question-queued.txt)" = needs_input ]'
+    check "a new clocksleep, 0 s old, the question queued: needs_input" \
+        '[ "$(classify codex "$sleeping" 0 codex/needs_input/async-question-queued.txt)" = needs_input ]'
+    check "the answer panel open, 2 s old: needs_input" \
+        '[ "$(classify codex "$sleeping" 2 codex/needs_input/async-question-answer-panel.txt)" = needs_input ]'
+    check "fresh, the working line: working" '[ "$(classify codex "$between" 1 codex/working/thinking.txt)" = working ]'
+    check "fresh, the previous turn's end still on screen: working (no idle before 5 s)" \
+        '[ "$(classify codex "$between" 1 codex/idle/after-a-turn.txt)" = working ]'
+    check "claude, fresh: working, the screen unread, as before" '[ "$(classify claude "$W" 3 -)" = working ]'
+}
+
+scenario_codex_s_answer_panel_open_is_needs_input_not_the_last_turn_s_end() {
+    echo "Scenario: classify: codex's answer panel (shift+← on its queued question) replaces the composer with the question and an indented \"› 1. …\" selector: needs_input, by its footer; without one, the selector stands in for the composer, so the working line above it decides, not the previous turn's marker above the user's prompt"
+
+    # given: the hooks still say working on clocksleep; the panel, and the panel without its
+    # footer (the previous turn ended interrupted, above the prompt)
+    local C='{"status": "working", "current_tool": "clocksleep"}'
+    local f=codex/needs_input/async-question-answer-panel.txt
+    fresh
+    sed 's/\x1b\[[0-9;:]*[a-zA-Z]//g' "$FIXTURES/$f" | grep -v 'main prompt$' > "$T/no-footer.txt"
+
+    # when
+    local rule bare
+    rule=$("$BIN_DIR/agent-detect" --engine codex --file "$FIXTURES/$f" --explain | sed -n 2p)
+    bare=$("$BIN_DIR/agent-detect" --engine codex --file "$T/no-footer.txt" --explain | sed -n 2p)
+
+    # then
+    check "the panel, by its footer (got $rule)" '[ "$rule" = "rule: codex / answer panel" ]'
+    check "working for 6 s on clocksleep, the panel open: needs_input" '[ "$(classify codex "$C" 6 "$f")" = needs_input ]'
+    check "no footer: the working line above the selector (got $bare)" '[ "$bare" = "rule: codex / working line" ]'
+    check "no footer, working for 6 s: working, not idle" '[ "$(classify codex "$C" 6 "$T/no-footer.txt")" = working ]'
+}
+
+scenario_a_codex_first_turn_streaming_under_its_banner_is_no_fresh_session() {
+    echo "Scenario: codex's first turn, its banner still on screen, streaming text (no working line): no rule decides, the hooks do; the banner alone (a prompt typed, not sent) is a fresh session"
+
+    # given: the fresh session's screen with a sent prompt and streamed text above its
+    # composer, and the same with the prompt only typed into the composer
+    fresh
+    mkdir -p "$T/fx/codex"
+    sed 's/\x1b\[[0-9;:]*[a-zA-Z]//g' "$FIXTURES/codex/idle/fresh-session.txt" > "$T/fx/codex/plain.txt"
+    awk '/^› Ask Codex/ { print "› Write an essay about tmux."; print ""; print "• Tmux began in 2007" } { print }' \
+        "$T/fx/codex/plain.txt" > "$T/fx/codex/first-turn-streaming.txt"
+    sed 's/^› Ask Codex to do anything/› Write an essay about tmux./' "$T/fx/codex/plain.txt" > "$T/fx/codex/typed-not-sent.txt"
+
+    # when
+    local streaming typed
+    streaming=$("$BIN_DIR/agent-detect" --engine codex --file "$T/fx/codex/first-turn-streaming.txt")
+    typed=$("$BIN_DIR/agent-detect" --engine codex --file "$T/fx/codex/typed-not-sent.txt")
+
+    # then
+    check "first turn streaming: none (got $streaming)" '[ "$streaming" = none ]'
+    check "a prompt typed, not sent: idle (got $typed)" '[ "$typed" = idle ]'
+}
+
+scenario_classify_reads_a_static_claude_screen_as_idle() {
+    echo "Scenario: classify: a working claude whose screen no rule decides, unchanged for 10 s, is idle (F6 gap: the first-turn rewind)"
+
+    # then: the rewind after an Esc during a fresh session's first thought (no marker)
+    check "working 12 s, the rewind, static 12 s: idle" \
+        '[ "$(classify claude "$W" 12 claude/none/rewind-first-turn.txt 12)" = idle ]'
+    check "working 12 s, the rewind, static 4 s: working" \
+        '[ "$(classify claude "$W" 12 claude/none/rewind-first-turn.txt 4)" = working ]'
+    check "working 8 s (state younger than 10 s), static 12 s: working" \
+        '[ "$(classify claude "$W" 8 claude/none/rewind-first-turn.txt 12)" = working ]'
+    check "working 12 s, a spinner on screen, static 12 s: working (a rule decides)" \
+        '[ "$(classify claude "$W" 12 claude/working/thinking-spinner.txt 12)" = working ]'
+    local plain; plain=$(mktemp); printf 'some output\nmore output\n' > "$plain"
+    check "a screen no rule decides, static: claude idle" '[ "$(classify claude "$W" 12 "$plain" 12)" = idle ]'
+    check "the same for muse: working (only claude is judged by a still screen)" \
+        '[ "$(classify muse "$W" 12 "$plain" 12)" = working ]'
+    rm -f "$plain"
+    check "stopped claude, static: idle as before" '[ "$(classify claude "$S" 12 claude/idle/after-a-turn.txt 12)" = idle ]'
+}
+
+scenario_classify_uses_the_pane_s_own_engine_rules() {
+    echo "Scenario: claude's dialog patterns printed in a muse transcript don't make muse needs_input (N6)"
+
+    # given: a muse idle screen whose transcript, right above the composer, shows a
+    # claude-style selection dialog
+    fresh
+    mkdir -p "$T/fx/muse"
+    awk -v c="$(sed 's/\x1b\[[0-9;:]*[a-zA-Z]//g' "$FIXTURES/muse/idle/fresh-session.txt" | grep -n '^❯' | tail -1 | cut -d: -f1)" \
+        'NR == c - 1 { print "◆ Claude would show:"; print "❯ 1. Yes"; print "Esc to cancel" } { print }' \
+        "$FIXTURES/muse/idle/fresh-session.txt" > "$T/fx/muse/quoting.txt"
+
+    # when
+    local got as_claude
+    got=$(FIXTURES="$T/fx" classify muse "$S" 5 muse/quoting.txt)
+    as_claude=$("$BIN_DIR/agent-detect" --engine claude --file "$T/fx/muse/quoting.txt")
+
+    # then
+    check "the screen does hold a claude dialog's lines (claude's rules say needs_input)" '[ "$as_claude" = needs_input ]'
+    check "muse's rules: idle" '[ "$got" = idle ]'
+}
+
+scenario_a_question_box_footer_quoted_in_the_transcript_is_not_a_dialog() {
+    echo "Scenario: claude idle, its transcript quoting an AskUserQuestion footer (indented, like any tool output), is idle"
+
+    # given: claude's idle screen, with the footer quoted just above its turn-done line
+    fresh
+    mkdir -p "$T/fx/claude"
+    awk -v c="$(sed 's/\x1b\[[0-9;:]*[a-zA-Z]//g' "$FIXTURES/claude/idle/after-a-turn.txt" | grep -n 'for [0-9]*[smh]\b' | tail -1 | cut -d: -f1)" \
+        'NR == c { print "  ⎿  Enter to select · ↑/↓ to navigate · Esc to cancel"; print "" } { print }' \
+        "$FIXTURES/claude/idle/after-a-turn.txt" > "$T/fx/claude/quoting.txt"
+
+    # when
+    local got
+    got=$("$BIN_DIR/agent-detect" --engine claude --file "$T/fx/claude/quoting.txt")
+
+    # then
+    check "precondition: the quote is on screen" 'grep -q "⎿  Enter to select · " "$T/fx/claude/quoting.txt"'
+    check "idle (got $got)" '[ "$got" = idle ]'
+}
+
+# ── The status bar and the TUI classify through agent_detect ────────────────
+
+# fixture_pane <comm> <screen file> — PANE: a window drawing that screen down to its
+# last row (trailing blank lines dropped, as on a live agent), whose pane process
+# parents a process named <comm>
+fixture_pane() {
+    local pane_pid screen="$T/screen-$RANDOM.txt"
+    python3 -c "import re, sys
+lines = open(sys.argv[1], encoding='utf-8').read().split('\n')
+while lines and not re.sub(r'\x1b\[[0-9;:?]*[a-zA-Z]', '', lines[-1]).strip(): lines.pop()
+sys.stdout.write('\n'.join(lines))" "$2" > "$screen"
+    ln -sf "$(command -v sleep)" "$T/agents/$1"
+    PANE=$(tmux new-window -d -t detect: -P -F '#{pane_id}' "bash -c 'cat \"$screen\"; \"$T/agents/$1\" 600; true'")
+    pane_pid=$(tmux display-message -t "$PANE" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"$1\"' | grep -q ." 30 || true
+}
+
+# stopped_state <pane> — a state file for the pane: its agent stopped a minute ago
+stopped_state() {
+    local dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    jq -n --arg p "$1" --arg s "$(date -u -d '1 minute ago' +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: "s1", pane_id: $p, status: "waiting", status_since: $s, current_tool: null}' > "$dir/s1.json"
+    touch -d "1 minute ago" "$dir/s1.json"
+}
+
+# working_state <pane> — a state file for the pane: working, no hook event for 20 s
+working_state() {
+    local dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    jq -n --arg p "$1" --arg s "$(date -u -d '20 seconds ago' +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: "s1", pane_id: $p, status: "working", status_since: $s, current_tool: null}' > "$dir/s1.json"
+    touch -d "20 seconds ago" "$dir/s1.json"
+}
+
+# pane_state <pane> <status> <current_tool | ""> <seconds ago> — a state file for the pane
+pane_state() {
+    local dir="$T/home/.agent-sessions/state/$(tmux display-message -p '#{pid}')"
+    mkdir -p "$dir"
+    jq -n --arg p "$1" --arg st "$2" --arg tool "$3" --arg s "$(date -u -d "$4 seconds ago" +%Y-%m-%dT%H:%M:%SZ)" \
+        '{session_id: "s1", pane_id: $p, status: $st, status_since: $s,
+          current_tool: (if $tool == "" then null else $tool end)}' > "$dir/s${1#%}.json"
+    touch -d "$4 seconds ago" "$dir/s${1#%}.json"
+}
+# ticking_pane — PANE: a fake claude whose screen changes every 0.3 s with output no rule
+# decides (like streamed text or a tool's output)
+ticking_pane() {
+    local pane_pid
+    ln -sf "$(command -v sleep)" "$T/agents/claude"
+    PANE=$(tmux new-window -d -t detect: -P -F '#{pane_id}' "bash -c '\"$T/agents/claude\" 600 & for i in \$(seq 1000); do echo \"compiling module \$i\"; sleep 0.3; done'")
+    pane_pid=$(tmux display-message -t "$PANE" -p '#{pane_pid}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$pane_pid '\$1 == p && \$2 == \"claude\"' | grep -q ." 30 || true
+}
+bar() { HOME="$T/home" TMUX_REMOTE_SERVERS="" AGENT_STATIC_AFTER=1 "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true; }
+bar_says() { jq -r --arg p "$PANE" '.[$p]' "$T/home/.cache/agent-sessions/statusbar-prev.json" 2>/dev/null; }
+
+scenario_the_status_bar_turns_a_static_working_claude_idle() {
+    echo "Scenario: the status bar: a working claude showing the first-turn rewind turns idle once its screen stays still (F6 gap)"
+
+    # given: the rewind screen (static), a working state with no event for 20 s
+    fresh; mkdir -p "$T/home"
+    fixture_pane claude "$FIXTURES/claude/none/rewind-first-turn.txt"
+    working_state "$PANE"
+
+    # when/then
+    bar
+    check "first look: still working (got $(bar_says))" '[ "$(bar_says)" = working ]'
+    sleep 1.3; bar
+    check "static for over AGENT_STATIC_AFTER: idle (got $(bar_says))" '[ "$(bar_says)" = idle ]'
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+
+    # given: a claude whose screen keeps changing
+    ticking_pane; working_state "$PANE"
+
+    # when/then
+    bar; sleep 1.3; bar
+    check "a changing screen stays working (got $(bar_says))" '[ "$(bar_says)" = working ]'
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_the_tui_reads_the_bar_s_screen_history() {
+    echo "Scenario: the TUI judges a still screen by the status bar's history (the F6 gap), so it says what the bar says"
+
+    # given: the static rewind screen, working with no event for 20 s, seen still by the bar
+    fresh; mkdir -p "$T/home"
+    fixture_pane claude "$FIXTURES/claude/none/rewind-first-turn.txt"; local seen="$PANE"
+    working_state "$seen"
+    bar; sleep 1.3; bar
+
+    # when
+    local out unseen_out
+    out=$(AGENT_STATIC_AFTER=1 PY="uv run --quiet --with textual>=1.0 python3" tui_status "$seen") || true
+    # given/when: the same screen in a pane the bar never saw, two TUI refreshes 1.3 s apart
+    tmux kill-window -t "$seen" 2>/dev/null || true
+    fixture_pane claude "$FIXTURES/claude/none/rewind-first-turn.txt"; local unseen="$PANE"
+    working_state "$unseen"
+    unseen_out=$(TUI_TWICE=1 AGENT_STATIC_AFTER=1 PY="uv run --quiet --with textual>=1.0 python3" tui_status "$unseen") || true
+
+    # then
+    check "still by the bar's history: IDLE (got $out)" '[ "$out" = IDLE ]'
+    check "no history of its own: WORKING, WORKING, as the bar (got $unseen_out)" '[ "$unseen_out" = "WORKING WORKING" ]'
+    tmux kill-window -t "$unseen" 2>/dev/null || true
+}
+
+scenario_the_tui_shows_what_the_bar_shows_right_after_a_turn() {
+    echo "Scenario: the TUI holds no grace period: a claude that just stopped reads IDLE on the next refresh, as on the bar"
+
+    # given: a claude working (a fresh event), then stopped (TUI_BETWEEN, between the refreshes)
+    fresh; mkdir -p "$T/home"
+    fixture_pane claude "$FIXTURES/claude/idle/after-a-turn.txt"
+    pane_state "$PANE" working Bash 0
+
+    # when: two refreshes, the second given the first's sessions
+    local out
+    out=$(TUI_TWICE=1 TUI_BETWEEN="$(declare -f pane_state); T='$T'; pane_state '$PANE' waiting '' 0" \
+        PY="uv run --quiet --with textual>=1.0 python3" tui_status "$PANE") || true
+
+    # then
+    check "WORKING, then IDLE (got $out)" '[ "$out" = "WORKING IDLE" ]'
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_status_reads_the_bar_s_screen_history() {
+    echo "Scenario: agent-detect --status judges a still screen by the status bar's history, as the bar does"
+
+    # given: the static rewind screen, working with no event for 20 s, seen still by the bar
+    fresh; mkdir -p "$T/home"
+    fixture_pane claude "$FIXTURES/claude/none/rewind-first-turn.txt"; local still="$PANE"
+    working_state "$still"
+    bar; sleep 1.3; bar
+
+    # when
+    local still_says
+    still_says=$(AGENT_STATIC_AFTER=1 status "$still") || true
+
+    # given/when: a claude whose screen keeps changing, under the bar too
+    tmux kill-window -t "$still" 2>/dev/null || true
+    ticking_pane; working_state "$PANE"
+    bar; sleep 1.3; bar
+    local ticking_says
+    ticking_says=$(AGENT_STATIC_AFTER=1 status "$PANE") || true
+
+    # then
+    check "still by the bar's history: idle (got $still_says)" '[ "$still_says" = idle ]'
+    check "a changing screen: working (got $ticking_says)" '[ "$ticking_says" = working ]'
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_the_status_bar_keeps_what_each_red_dot_waits_on() {
+    echo "Scenario: the status bar keeps, beside each red dot (statusbar-dots.json), what it waits on, from the screen it already read or the hook state: a permission or a question (prefix N reads it, no screen of its own); other dots none"
+
+    # given: claude's permission dialog after its Stop (the screen decides), a question the hook
+    # reported (AskUserQuestion), a claude working (a fresh event)
+    fresh; mkdir -p "$T/home"
+    fixture_pane claude "$FIXTURES/claude/needs_input/permission-dialog.txt"; local asks_permission="$PANE"
+    pane_state "$asks_permission" waiting "" 60
+    fixture_pane claude "$FIXTURES/claude/needs_input/ask-user-question.txt"; local asks_question="$PANE"
+    pane_state "$asks_question" waiting AskUserQuestion 0
+    fixture_pane claude "$FIXTURES/claude/working/thinking-spinner.txt"; local busy="$PANE"
+    pane_state "$busy" working Bash 0
+
+    # when
+    bar
+
+    # then
+    local dots="$T/home/.cache/agent-sessions/statusbar-dots.json"
+    check "the permission dialog: red, a permission (got $(jq -c --arg p "$asks_permission" '.[$p]' "$dots" 2>&1))" \
+        'jqe --arg p "$asks_permission" ".[\$p].dot == \"needs_input\" and .[\$p].kind == \"permission\"" "$dots"'
+    check "the question: red, a question (got $(jq -c --arg p "$asks_question" '.[$p]' "$dots" 2>&1))" \
+        'jqe --arg p "$asks_question" ".[\$p].dot == \"needs_input\" and .[\$p].kind == \"question\"" "$dots"'
+    check "the working one: no kind (got $(jq -c --arg p "$busy" '.[$p]' "$dots" 2>&1))" \
+        'jqe --arg p "$busy" ".[\$p].dot == \"working\" and (.[\$p] | has(\"kind\") | not)" "$dots"'
+
+    tmux kill-window -t "$asks_permission"; tmux kill-window -t "$asks_question"; tmux kill-window -t "$busy"
+}
+
+# native_waiting <pane> — claude's own session file for the fake claude under <pane>: waiting
+native_waiting() {
+    local pane_pid pid
+    pane_pid=$(tmux display-message -t "$1" -p '#{pane_pid}')
+    pid=$(ps -eo pid=,ppid=,comm= | awk -v p="$pane_pid" '$2 == p && $3 == "claude" { print $1; exit }')
+    mkdir -p "$T/home/.claude/sessions"
+    jq -n --argjson pid "$pid" '{pid: $pid, sessionId: "made-up-session", status: "waiting",
+        statusUpdatedAt: (now * 1000 | floor)}' > "$T/home/.claude/sessions/$pid.json"
+}
+
+scenario_a_claude_waiting_before_its_hooks_still_says_what_it_waits_on() {
+    echo "Scenario: the status bar: a claude whose own word says waiting while its hooks still say working (its permission notification not sent yet) is red at once, and its dot still says what it waits on, from its screen read in the bar's one tmux call; one whose hooks say it too needs no screen (the merge of try/prefix-n's kinds onto try/native-status' hint)"
+
+    # given: claude's permission dialog, its hooks working (the tool's PreToolUse), its own word
+    # waiting; a question the hooks reported (AskUserQuestion), its own word waiting too
+    fresh; mkdir -p "$T/home" "$T/log"
+    printf '#!/bin/bash\necho "$*" >> %q\nexec %q "$@"\n' "$T/tmux.log" "$TEST_TMUX_BIN/tmux" > "$T/log/tmux"
+    chmod +x "$T/log/tmux"
+    fixture_pane claude "$FIXTURES/claude/needs_input/permission-dialog.txt"; local early="$PANE"
+    pane_state "$early" working Bash 1; native_waiting "$early"
+    fixture_pane claude "$FIXTURES/claude/needs_input/ask-user-question.txt"; local told="$PANE"
+    pane_state "$told" waiting AskUserQuestion 0; native_waiting "$told"
+
+    # when
+    : > "$T/tmux.log"
+    HOME="$T/home" PATH="$T/log:$PATH" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+
+    # then
+    local dots="$T/home/.cache/agent-sessions/statusbar-dots.json" reads
+    reads=$(grep capture-pane "$T/tmux.log" || true)
+    check "the early one: red, a permission (got $(jq -c --arg p "$early" '.[$p]' "$dots" 2>&1))" \
+        'jqe --arg p "$early" ".[\$p].dot == \"needs_input\" and .[\$p].kind == \"permission\"" "$dots"'
+    check "the told one: red, a question (got $(jq -c --arg p "$told" '.[$p]' "$dots" 2>&1))" \
+        'jqe --arg p "$told" ".[\$p].dot == \"needs_input\" and .[\$p].kind == \"question\"" "$dots"'
+    check "one tmux call read the early one's screen, not the told one's (got: $reads)" \
+        '[ "$(grep -c . <<<"$reads")" -eq 1 ] && grep -q -- "-t $early " <<<"$reads" && ! grep -q -- "-t $told " <<<"$reads"'
+
+    tmux kill-window -t "$early"; tmux kill-window -t "$told"
+}
+
+scenario_the_status_bar_shows_a_snoozed_session_as_asleep() {
+    echo "Scenario: the status bar: a snoozed agent (@snooze_until ahead) gets 💤 for its window's dot, isn't in the coloured counts but in a 💤N after them, and asks no needs-input ping; a snooze run out is ignored (its dot is back) and unset, once"
+
+    # given: a claude asking (AskUserQuestion), snoozed; a claude working; an idle claude marked
+    # unread, its snooze run out
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    fixture_pane claude "$FIXTURES/claude/needs_input/ask-user-question.txt"; local asleep="$PANE"
+    pane_state "$asleep" waiting AskUserQuestion 60
+    tmux set -p -t "$asleep" @snooze_until $(( $(date +%s) + 3600 ))
+    fixture_pane claude "$FIXTURES/claude/working/thinking-spinner.txt"; local busy="$PANE"
+    pane_state "$busy" working Bash 0
+    fixture_pane claude "$FIXTURES/claude/idle/after-a-turn.txt"; local woke="$PANE"
+    pane_state "$woke" waiting "" 60
+    tmux set -p -t "$woke" @snooze_until $(( $(date +%s) - 5 ))
+    printf '["%s"]\n' "$woke" > "$T/home/.cache/agent-sessions/unread.json"
+
+    # when
+    local out
+    out=$(HOME="$T/home" TMUX_REMOTE_SERVERS="" AGENT_NOTIFY_NEEDS_INPUT_AFTER=0 AGENT_SESSIONS_HOOKS=0 \
+        "$BIN_DIR/agent-status-bar" 2>/dev/null) || true
+
+    # then (the dots' colours: GREEN #88c088 working, RED #c07088 needs input, ORANGE #d4a060 unread)
+    check "the snoozed window: 💤, no dot (got: $(tmux show-options -w -t "$asleep" -qv @agent))" \
+        '[ "$(tmux show-options -w -t "$asleep" -qv @agent)" = " 💤" ]'
+    check "the run-out one: its gold dot back" '[[ "$(tmux show-options -w -t "$woke" -qv @agent)" == *"#d4a060"* ]]'
+    check "no red count, a sage and a gold one (got: $out)" \
+        '[[ "$out" != *"#c07088"* && "$out" == *"bg=#88c088,bold] 1 "* && "$out" == *"bg=#d4a060,bold] 1 "* ]]'
+    check "💤1 after them (got: $out)" '[[ "$out" == *"💤1"* ]]'
+    check "the snooze run out: unset" '[ -z "$(tmux show-options -p -t "$woke" -qv @snooze_until)" ]'
+    check "the one ahead: kept" '[ -n "$(tmux show-options -p -t "$asleep" -qv @snooze_until)" ]'
+    check "no needs-input ping asked for the snoozed one (got: $(jq -c --arg p "$asleep" '.[$p]' "$T/home/.cache/agent-sessions/statusbar-dots.json"))" \
+        'jqe --arg p "$asleep" ".[\$p].dot == \"needs_input\" and (.[\$p].notified | not)" "$T/home/.cache/agent-sessions/statusbar-dots.json"'
+
+    tmux kill-window -t "$asleep"; tmux kill-window -t "$busy"; tmux kill-window -t "$woke"
+}
+
+scenario_the_status_bar_classifies_through_agent_detect() {
+    echo "Scenario: the status bar: a stopped claude pane showing an AskUserQuestion dialog is needs_input"
+
+    # given
+    fresh; mkdir -p "$T/home"
+    fixture_pane claude "$FIXTURES/claude/needs_input/ask-user-question.txt"
+    stopped_state "$PANE"
+
+    # when
+    HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+
+    # then
+    check "needs_input (got $(bar_says))" '[ "$(bar_says)" = needs_input ]'
+
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+scenario_an_unread_mark_only_changes_an_idle_pane_s_dot() {
+    echo "Scenario: the status bar: an unread mark turns only an idle pane gold; a working one keeps its sage dot, an asking one its rose dot"
+
+    # given: a claude working (a fresh event) and one asking (AskUserQuestion), each marked unread
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    fixture_pane claude "$FIXTURES/claude/working/thinking-spinner.txt"; local busy="$PANE"
+    pane_state "$busy" working Bash 0
+    fixture_pane claude "$FIXTURES/claude/needs_input/ask-user-question.txt"; local asking="$PANE"
+    pane_state "$asking" waiting AskUserQuestion 0
+    printf '["%s", "%s"]\n' "$busy" "$asking" > "$T/home/.cache/agent-sessions/unread.json"
+
+    # when
+    bar
+
+    # then (the dots' colours: GREEN #88c088 working, RED #c07088 needs input, ORANGE #d4a060 unread)
+    local busy_dot asking_dot
+    busy_dot=$(tmux show-options -w -t "$busy" -qv @agent)
+    asking_dot=$(tmux show-options -w -t "$asking" -qv @agent)
+    check "the working pane: sage (got $busy_dot)" '[[ "$busy_dot" == *"#88c088"* ]]'
+    check "the asking pane: rose (got $asking_dot)" '[[ "$asking_dot" == *"#c07088"* ]]'
+
+    tmux kill-window -t "$busy" 2>/dev/null || true; tmux kill-window -t "$asking" 2>/dev/null || true
+}
+
+scenario_swarm_sessions_shows_what_the_bar_shows() {
+    echo "Scenario: swarm-sessions' Status is the bar's (needs_input, working, unread, idle), not the state file's raw word: a finished turn's 'waiting' is idle"
+
+    # given: claude after its turn (the Stop hook's waiting), the same marked unread, the
+    # question box whose state a notification rewrote, a claude working (a fresh event), and the
+    # still rewind screen of a claude "working" for 20 s, which the bar has watched still. The
+    # rewind's state first and the bar's two polls, then the others' states (the fresh one must
+    # still be fresh when read)
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    fixture_pane claude "$FIXTURES/claude/idle/after-a-turn.txt"; local done_="$PANE"
+    fixture_pane claude "$FIXTURES/claude/idle/after-a-turn.txt"; local unseen="$PANE"
+    fixture_pane claude "$FIXTURES/claude/needs_input/ask-user-question-multiselect.txt"; local box="$PANE"
+    fixture_pane claude "$FIXTURES/claude/working/thinking-spinner.txt"; local busy="$PANE"
+    fixture_pane claude "$FIXTURES/claude/none/rewind-first-turn.txt"; local still="$PANE"
+    printf '["%s"]\n' "$unseen" > "$T/home/.cache/agent-sessions/unread.json"
+    pane_state "$still" working Bash 20
+    bar; sleep 1.3; bar
+    pane_state "$done_" waiting "" 60
+    pane_state "$unseen" waiting "" 60
+    pane_state "$box" waiting idle_prompt 60
+    pane_state "$busy" working Bash 0
+
+    # when
+    local table rows
+    table=$(HOME="$T/home" AGENT_STATIC_AFTER=1 "$BIN_DIR/swarm-sessions" -v 2>&1) || true
+    rows=$(HOME="$T/home" AGENT_STATIC_AFTER=1 "$BIN_DIR/swarm-sessions" --rows 2>&1) || true
+    in_table() { echo "$table" | grep -F " $1 " | grep -qw "$2"; }
+    in_rows() { echo "$rows" | jq -se --arg p "$1" --arg s "$2" 'map(select(.pane == $p)) | length == 1 and .[0].status == $s' >/dev/null 2>&1; }
+
+    # then
+    check "a finished turn: idle" 'in_table "$done_" idle && in_rows "$done_" idle'
+    check "marked unread: unread" 'in_table "$unseen" unread && in_rows "$unseen" unread'
+    check "the box on screen: needs_input" 'in_table "$box" needs_input && in_rows "$box" needs_input'
+    check "working: working" 'in_table "$busy" working && in_rows "$busy" working'
+    check "still by the bar's history: idle, or unread as the bar marked it (not working)" \
+        'in_rows "$still" idle || in_rows "$still" unread'
+    check "never the raw word" '! echo "$table" | grep -qw waiting'
+
+    for p in "$done_" "$unseen" "$box" "$busy" "$still"; do tmux kill-window -t "$p" 2>/dev/null || true; done
+}
+
+scenario_the_server_boxes_count_what_the_bar_shows() {
+    echo "Scenario: the count script behind a server's box (REMOTE_COUNT_SCRIPT, run on that host) counts as the bar does: an open question needs input (even under a rewritten state), unread, working, idle; a host that can't run the shared code says so instead of counting"
+
+    # given: two claudes after their turn, another marked unread, the question box under idle_prompt,
+    # an AskUserQuestion state (the old count rule called it idle), a claude working
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    fixture_pane claude "$FIXTURES/claude/idle/after-a-turn.txt"; local done_="$PANE"
+    fixture_pane claude "$FIXTURES/claude/idle/after-a-turn.txt"; local done2="$PANE"
+    fixture_pane claude "$FIXTURES/claude/idle/after-a-turn.txt"; local unseen="$PANE"
+    fixture_pane claude "$FIXTURES/claude/needs_input/ask-user-question-multiselect.txt"; local box="$PANE"
+    fixture_pane claude "$FIXTURES/claude/needs_input/ask-user-question.txt"; local asking="$PANE"
+    fixture_pane claude "$FIXTURES/claude/working/thinking-spinner.txt"; local busy="$PANE"
+    printf '["%s"]\n' "$unseen" > "$T/home/.cache/agent-sessions/unread.json"
+    pane_state "$done_" waiting "" 60
+    pane_state "$done2" waiting "" 60
+    pane_state "$unseen" waiting "" 60
+    pane_state "$box" waiting idle_prompt 60
+    pane_state "$asking" waiting AskUserQuestion 60
+    pane_state "$busy" working Bash 0
+    local script counts cant
+    script=$(python3 -c 'import importlib.machinery, sys
+print(importlib.machinery.SourceFileLoader("sb", sys.argv[1]).load_module().REMOTE_COUNT_SCRIPT)' "$BIN_DIR/agent-status-bar")
+
+    # when: as on a host with the tooling, then one without agent_sessions_common on its PATH (run
+    # from $T: python3 -c finds modules in its working directory, bin/ when the suite runs there)
+    counts=$(HOME="$T/home" PATH="$BIN_DIR:$PATH" bash -c "$script" 2>&1 | tail -1)
+    cant=$(cd "$T" && HOME="$T/home" PATH="$TEST_TMUX_BIN:$(dirname "$(command -v python3)"):/usr/bin:/bin" bash -c "$script" 2>&1 | tail -1)
+
+    # then (needs input, working, unread, idle, requests waiting)
+    check "2 need input, 1 working, 1 unread, 2 idle (got: $counts)" '[ "$counts" = "2 1 1 2 0" ]'
+    check "no shared code there: it says so, no count (got: $cant)" '[[ "$cant" == "tooling "* ]]'
+
+    for p in "$done_" "$done2" "$unseen" "$box" "$asking" "$busy"; do tmux kill-window -t "$p" 2>/dev/null || true; done
+}
+
+scenario_the_server_boxes_leave_a_snoozed_session_out() {
+    echo "Scenario: the count script behind a server's box (run on that host) leaves out a session snoozed there (its @snooze_until ahead), as that host's bar does; one whose snooze ran out counts"
+
+    # given: a claude asking, snoozed; one asking, its snooze run out; one working
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    fixture_pane claude "$FIXTURES/claude/needs_input/ask-user-question.txt"; local asleep="$PANE"
+    fixture_pane claude "$FIXTURES/claude/needs_input/ask-user-question.txt"; local woke="$PANE"
+    fixture_pane claude "$FIXTURES/claude/working/thinking-spinner.txt"; local busy="$PANE"
+    pane_state "$asleep" waiting AskUserQuestion 60
+    pane_state "$woke" waiting AskUserQuestion 60
+    pane_state "$busy" working Bash 0
+    tmux set -p -t "$asleep" @snooze_until $(( $(date +%s) + 3600 ))
+    tmux set -p -t "$woke" @snooze_until $(( $(date +%s) - 5 ))
+    local script counts
+    script=$(python3 -c 'import importlib.machinery, sys
+print(importlib.machinery.SourceFileLoader("sb", sys.argv[1]).load_module().REMOTE_COUNT_SCRIPT)' "$BIN_DIR/agent-status-bar")
+
+    # when
+    counts=$(HOME="$T/home" PATH="$BIN_DIR:$PATH" bash -c "$script" 2>&1 | tail -1)
+
+    # then (needs input, working, unread, idle, requests waiting)
+    check "1 needs input (the run-out one), 1 working (got: $counts)" '[ "$counts" = "1 1 0 0 0" ]'
+
+    for p in "$asleep" "$woke" "$busy"; do tmux kill-window -t "$p" 2>/dev/null || true; done
+}
+
+scenario_the_tui_classifies_through_agent_detect() {
+    echo "Scenario: the TUI: a stopped muse pane quoting a claude dialog is idle, by muse's rules (N6)"
+
+    # given: muse's idle screen with claude dialog lines in the transcript
+    fresh; mkdir -p "$T/home"
+    awk -v c="$(sed 's/\x1b\[[0-9;:]*[a-zA-Z]//g' "$FIXTURES/muse/idle/fresh-session.txt" | grep -n '^❯' | tail -1 | cut -d: -f1)" \
+        'NR == c - 1 { print "◆ Claude would show:"; print "❯ 1. Yes"; print "Esc to cancel" } { print }' \
+        "$FIXTURES/muse/idle/fresh-session.txt" > "$T/quoting.txt"
+    fixture_pane muse.real "$T/quoting.txt"
+    stopped_state "$PANE"
+
+    # when
+    local out
+    out=$(PY="uv run --quiet --with textual>=1.0 python3" tui_status "$PANE") || true
+
+    # then
+    check "IDLE (got $out)" '[ "$out" = IDLE ]'
+
+    tmux kill-window -t "$PANE" 2>/dev/null || true
+}
+
+# status <pane> [--explain] — agent-detect --pane <pane> --status, HOME=$T/home
+status() { HOME="$T/home" "$BIN_DIR/agent-detect" --pane "$1" --status "${@:2}" 2>&1; }
+
+scenario_status_gives_a_live_pane_s_verdict_from_its_state_and_screen() {
+    echo "Scenario: agent-detect --pane --status: classify's verdict, from the pane's state file and its screen (what agent-inject asks)"
+
+    # given: a claude showing the multi-select AskUserQuestion box, whose state file a later
+    # notification rewrote (waiting, idle_prompt: the tool gone; agent-inject pasted into it);
+    # the same state over a claude idle after its turn; a claude that started a tool a second
+    # ago, its screen not redrawn yet; a muse asking to approve a command (muse sends no hook
+    # for it, and this one has no state). Panes first (each takes ~1 s on a dev server), then the
+    # state files, the fresh one last: it must still be fresh when read (5 s: classify's STALE_AFTER)
+    fresh; mkdir -p "$T/home"
+    fixture_pane claude "$FIXTURES/claude/needs_input/ask-user-question-multiselect.txt"; local box="$PANE"
+    fixture_pane claude "$FIXTURES/claude/idle/after-a-turn.txt"; local idle="$PANE"
+    fixture_pane claude "$FIXTURES/claude/idle/after-a-turn.txt"; local busy="$PANE"
+    fixture_pane muse.real "$FIXTURES/muse/needs_input/approval-allow-this-stage-once.txt"; local approval="$PANE"
+    pane_state "$box" waiting idle_prompt 60
+    pane_state "$idle" waiting idle_prompt 60
+    pane_state "$busy" working Bash 1
+
+    # when: each read once, the fresh one first
+    local busy_says box_says idle_says approval_says explained no_state file_err age rc=0
+    busy_says=$(status "$busy") || true
+    box_says=$(status "$box") || true
+    idle_says=$(status "$idle") || true
+    approval_says=$(status "$approval") || true
+    explained=$(status "$box" --explain) || true
+    no_state=$(status "$approval" --explain) || true
+    file_err=$(HOME="$T/home" "$BIN_DIR/agent-detect" --engine claude --status \
+        --file "$FIXTURES/claude/idle/after-a-turn.txt" 2>&1 >/dev/null) || rc=$?
+    age=$(echo "$explained" | sed -n 2p | sed -nE 's/^hook: waiting idle_prompt \(([0-9]+)s old\)$/\1/p')
+
+    # then
+    check "the box on screen, state idle_prompt: needs_input (got $box_says)" '[ "$box_says" = needs_input ]'
+    check "an idle screen, same state: idle (got $idle_says)" '[ "$idle_says" = idle ]'
+    check "working a second ago: working, the hooks decide (got $busy_says)" '[ "$busy_says" = working ]'
+    check "no state file, muse's approval: needs_input (got $approval_says)" '[ "$approval_says" = needs_input ]'
+    check "--explain: the verdict first" '[ "$(echo "$explained" | sed -n 1p)" = needs_input ]'
+    check "--explain: the state file, with its age (got ${age:-none} s)" \
+        '[ -n "$age" ] && [ "$age" -ge 60 ] && [ "$age" -lt 120 ]'
+    check "--explain: the screen's rule" '[ "$(echo "$explained" | sed -n 3p)" = "screen: claude / question box" ]'
+    check "--explain, no state file: says so" '[ "$(echo "$no_state" | sed -n 2p)" = "hook: no state file" ]'
+    check "--status needs a live pane (with --file: an error saying so)" \
+        '[ $rc -ne 0 ] && echo "$file_err" | grep -q -- "--status needs --pane"'
+
+    for p in "$box" "$idle" "$busy" "$approval"; do tmux kill-window -t "$p" 2>/dev/null || true; done
+}
+
+scenario_the_status_bar_keeps_each_session_s_dots_apart() {
+    echo "Scenario: an agent in window 0 of another tmux session doesn't light, or auto-read through, yours (N15)"
+
+    # given: session "n15w" (created first) whose window 0 runs a working claude, unread;
+    # then session "n15m" (most recent: the status bar's current session) with a window 0
+    fresh; mkdir -p "$T/home/.cache/agent-sessions"
+    ln -sf "$(command -v sleep)" "$T/agents/claude"
+    tmux new-session -d -s n15w -x 120 -y 30 "bash -c '\"$T/agents/claude\" 600; true'"
+    local wpane; wpane=$(tmux display-message -t n15w:0 -p '#{pane_id}')
+    wait_for "ps -eo ppid=,comm= | awk -v p=$(tmux display-message -t n15w:0 -p '#{pane_pid}') '\$1 == p && \$2 == \"claude\"' | grep -q ." 30 || true
+    stopped_state "$wpane"
+    printf '["%s"]\n' "$wpane" > "$T/home/.cache/agent-sessions/unread.json"
+    sleep 1; tmux new-session -d -s n15m -x 120 -y 30
+    # a client at the keyboard: without one, nobody watches anything (finding 24)
+    fake_clients "$T/clients" "$(date +%s)"
+
+    # when
+    PATH="$T/clients:$PATH" HOME="$T/home" TMUX_REMOTE_SERVERS="" "$BIN_DIR/agent-status-bar" >/dev/null 2>&1 || true
+
+    # then
+    check "precondition: the current session is n15m" '[ "$(tmux display-message -p "#{session_name}")" = n15m ]'
+    check "the worker's window has its dot" '[ -n "$(tmux show-options -w -t n15w:0 -qv @agent)" ]'
+    check "your window 0 has none" '[ -z "$(tmux show-options -w -t n15m:0 -qv @agent)" ]'
+    check "no dwell started for the worker (you aren't looking at it)" \
+        '! jqe --arg p "$wpane" "has(\$p)" "$T/home/.cache/agent-sessions/unread-dwell.json" >/dev/null 2>&1'
+
+    tmux kill-session -t n15w 2>/dev/null || true; tmux kill-session -t n15m 2>/dev/null || true
+}
+
+# tui_status <pane> — the TUI's status for the pane (discover_sessions), HOME=$T/home
+tui_status() {
+    ${PY:-python3} -c "import importlib.util, importlib.machinery, os, sys
+os.environ['HOME'] = '$T/home'
+loader = importlib.machinery.SourceFileLoader('tui', '$BIN_DIR/agent-sessions-tui')
+spec = importlib.util.spec_from_loader('tui', loader)
+m = importlib.util.module_from_spec(spec); sys.modules['tui'] = m; loader.exec_module(m)
+import subprocess, time
+sessions = m.discover_sessions('none')
+first = [s.status.name for s in sessions if s.pane_id == '$1']
+if os.environ.get('TUI_TWICE'):
+    time.sleep(1.3)
+    if os.environ.get('TUI_BETWEEN'):
+        subprocess.run(['bash', '-c', os.environ['TUI_BETWEEN']], check=True)
+    first += [s.status.name for s in m.discover_sessions('none', {s.target: s for s in sessions}) if s.pane_id == '$1']
+print(*first)" 2>&1
+}
+
+run_suite "agent-detect tests" "$@"
