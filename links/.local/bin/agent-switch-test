@@ -337,6 +337,40 @@ scenario_it_shows_the_list_in_fzf_ranked_and_filterable() {
     cleanup_sandbox
 }
 
+scenario_typing_a_session_s_name_puts_it_first() {
+    echo "Scenario: typing a session's name puts it first (Augustin, 12-21: a short name left its session behind the windows and names that start with it): fzf reloads the list with the query at each change; the lister puts the exact name first, then the names starting with it, the rest in their order; fzf keeps that order among equal matches"
+
+    # given: a wren-ws workspace's windows, a wren-notes session, the wren session (idle: last by
+    # status), another that needs you
+    new_sandbox
+    add_pane %1 wren-ws:6 tern-level unread 10
+    add_pane %2 wren-ws:5 wren-notes unread 20
+    add_pane %3 wren-ws:0 wren idle 600
+    add_pane %4 main:1 other needs_input 30
+
+    # when
+    local plain typed real_fzf picked=""
+    plain=$(listed | cut -f2 | tr '\n' ' ')
+    typed=$({ as_run --list wren || true; } | cut -f2 | tr '\n' ' ')
+    as_run || true   # Esc: what fzf was handed
+    real_fzf=$(command -v fzf || true)
+    if [ -n "$real_fzf" ]; then
+        picked=$({ as_run --list wren || true; } |
+            "$real_fzf" --filter=wren --ansi --scheme=history --delimiter=$'\t' --with-nth=4.. | head -1 | cut -f2)
+    fi
+
+    # then
+    check "no query: by what needs you, as before (got: $plain)" '[ "$plain" = "%4 %1 %2 %3 " ]'
+    check "wren: the wren session, then wren-notes, then the rest in their order (got: $typed)" \
+        '[ "$typed" = "%3 %2 %4 %1 " ]'
+    check "fzf reloads the list with the query at each change (got: $(grep reload "$T/fzf-args"))" \
+        'grep -q -- "change:reload-sync(.*agent-switch --list {q})" "$T/fzf-args"'
+    if [ -n "$real_fzf" ]; then
+        check "the real fzf ranks the wren session first for wren (got: $picked)" '[ "$picked" = "%3" ]'
+    fi
+    cleanup_sandbox
+}
+
 scenario_enter_jumps_there_and_marks_it_read() {
     echo "Scenario: Enter runs agent-jump --read, as the tower's Enter: a pane of this host bare, another host's as <alias>:<pane> with its session"
 
@@ -375,6 +409,30 @@ scenario_on_the_laptop_enter_runs_agent_jump_click() {
         '[ "$(sed -n 1p "$T/jumps")" = "agent-jump-click dev_b:%7 sid-7" ]'
     check "its own: mac:pane (got: $(sed -n 2p "$T/jumps"))" '[ "$(sed -n 2p "$T/jumps")" = "agent-jump-click mac:%2" ]'
     check "no agent-jump" '! grep -q "^agent-jump " "$T/jumps"'
+    cleanup_sandbox
+}
+
+scenario_on_the_laptop_a_popup_finds_agent_jump_click_in_home_bin() {
+    echo "Scenario: on the laptop, from a popup (tmux's server PATH: neither ~/.local/bin nor ~/.bin), Enter finds agent-jump-click in ~/.bin, where the laptop keeps it (12-21: Enter didn't jump, ~/.local/bin/agent-jump-click doesn't exist there)"
+
+    # given: this host is the laptop; agent-jump-click only in ~/.bin, off a PATH that has the
+    # tmux and fzf shims and the system folders
+    new_sandbox
+    registry mac
+    add_pane %2 main:2 mine idle 10
+    mkdir -p "$T/home/.bin" "$T/popup"
+    printf '#!/bin/bash\necho "home-bin $*" >> %q\n' "$T/jumps" > "$T/home/.bin/agent-jump-click"
+    chmod +x "$T/home/.bin/agent-jump-click"
+    ln -s "$T/bin/tmux" "$T/popup/tmux"; ln -s "$T/bin/fzf" "$T/popup/fzf"
+
+    # when
+    local rc=0
+    FZF_PICK=mine PATH="$T/popup:/usr/bin:/bin" HOME="$T/home" "$AS" || rc=$?
+
+    # then
+    check "~/.bin's agent-jump-click ran (got: $(cat "$T/jumps"); rc $rc; tmux: $(cat "$T/log"))" \
+        '[ "$(cat "$T/jumps")" = "home-bin mac:%2" ]'
+    check "exit 0" '[ "$rc" -eq 0 ]'
     cleanup_sandbox
 }
 

@@ -13,7 +13,8 @@ Standard library only and Python 3.9, nothing from agent_sessions_common (its to
 agent-switch runs it on /usr/bin/python3 -I -S, ~20 ms to start where the devservers' python3
 takes ~60 (2026-12-12). The status bar imports switch_rows from here, on every host.
 
-    python3 agent_switch.py --list    the ranked lines: <how>\t<target>\t<session>\t<shown part>
+    python3 agent_switch.py --list [<query>]    the ranked lines: <how>\t<target>\t<session>\t<shown
+                                                part>; a query puts the sessions it names first
 """
 
 from __future__ import annotations
@@ -194,6 +195,18 @@ def attention_key(row):
     return (group, since if status == "needs_input" else -since)
 
 
+def name_rank(row, query):
+    """Where a session's name puts it for what's typed (agent-switch reloads the list at each
+    change): 0 its name is the query, 1 its name starts with it, 2 any other (Augustin, 12-21:
+    a short name left its session behind the windows and names that start with it). No query, or one of several words: 0 for
+    all, fzf's order among equal matches stays the attention order."""
+    query = query.strip().lower().lstrip("^'").rstrip("$")
+    if not query or " " in query:
+        return 0
+    name = (row.get("window_name") or "").lower()
+    return 0 if name == query else 1 if name.startswith(query) else 2
+
+
 def age_text(seconds):
     """agent-tower's ages: minutes, hours, days."""
     seconds = max(0.0, seconds)
@@ -224,8 +237,8 @@ class Listed(NamedTuple):
     name: str    # session_name
 
 
-def listed(found):
-    """Every row of every Source as Listed, in attention order."""
+def listed(found, query=""):
+    """Every row of every Source as Listed, in attention order, the sessions a query names first."""
     rows = []
     for source in found:
         late = source.age is not None and source.age > SOURCE_LATE
@@ -233,7 +246,7 @@ def listed(found):
         windows = [where(row) for row in source.rows]
         for row in source.rows:
             rows.append(Listed(source.alias, row, label, session_name(row, windows.count(where(row)) > 1)))
-    return sorted(rows, key=lambda item: attention_key(item.row))
+    return sorted(rows, key=lambda item: (name_rank(item.row, query), attention_key(item.row)))
 
 
 def jump_fields(item, me, on_laptop):
@@ -247,11 +260,11 @@ def jump_fields(item, me, on_laptop):
     return "jump", row["pane"] if item.alias == me else f"{item.alias}:{row['pane']}", session
 
 
-def lines(found, now, me, on_laptop):
+def lines(found, now, me, on_laptop, query=""):
     """The lines agent-switch feeds fzf: <how>\t<target>\t<session>\t<shown part>, the shown part
     padded into columns: a dot in its status's colour (a snoozed session: 💤), status and age,
     host, workspace:window, name, Now line."""
-    items = listed(found)
+    items = listed(found, query)
     label_width = max((len(item.label) for item in items), default=0)
     where_width = max((len(where(item.row)) for item in items), default=0)
     name_width = max((len(item.name) for item in items), default=0)
@@ -273,11 +286,12 @@ def lines(found, now, me, on_laptop):
 
 
 def main():
-    if sys.argv[1:] != ["--list"]:
-        sys.exit("usage: agent_switch.py --list")
+    if sys.argv[1:2] != ["--list"] or len(sys.argv) > 3:
+        sys.exit("usage: agent_switch.py --list [<query>]")
+    query = sys.argv[2] if len(sys.argv) == 3 else ""
     now = time.time()
     me, laptop, others = hosts()
-    out = lines(sources(now, me, laptop, others), now, me, on_laptop=laptop == me)
+    out = lines(sources(now, me, laptop, others), now, me, on_laptop=laptop == me, query=query)
     try:
         sys.stdout.write("".join(f"{line}\n" for line in out))
         sys.stdout.flush()
