@@ -21,9 +21,11 @@ links/.claude/skills/*
 !links/.claude/skills/ascii-art
 !links/.claude/skills/debate
 !links/.claude/skills/dev-guide
+!links/.claude/skills/night-shift
 !links/.claude/skills/nvc
 !links/.claude/skills/quiet-mode
 !links/.claude/skills/results-walkthrough
+!links/.claude/skills/session-refresh
 !links/.claude/skills/swarm
 !links/.claude/skills/todolist
 **/CLAUDE.md
@@ -86,9 +88,11 @@ links/.agents/skills/*
 !links/.agents/skills/ascii-art/
 !links/.agents/skills/debate/
 !links/.agents/skills/dev-guide/
+!links/.agents/skills/night-shift/
 !links/.agents/skills/nvc/
 !links/.agents/skills/quiet-mode/
 !links/.agents/skills/results-walkthrough/
+!links/.agents/skills/session-refresh/
 !links/.agents/skills/swarm/
 !links/.agents/skills/todolist/
 lib/
