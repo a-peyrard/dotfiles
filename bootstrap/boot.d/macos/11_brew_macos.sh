@@ -48,6 +48,9 @@ pkg_install "cliclick" ${dry_run}
 # open "$(brew --prefix terminal-notifier)/terminal-notifier.app" --args -message test
 pkg_install "terminal-notifier" ${dry_run}
 
+# uv: runs the uv-script tools (agent-tower, agent-sessions-tui)
+pkg_install "uv" ${dry_run}
+
 # Window management (AeroSpace)
 pkg_add_tap "nikitabobko/tap" ${dry_run}
 pkg_install_cask "nikitabobko/tap/aerospace" ${dry_run}
