@@ -19,9 +19,11 @@ links/.claude/personas/*
 !links/.claude/skills/
 links/.claude/skills/*
 !links/.claude/skills/ascii-art
+!links/.claude/skills/debate
 !links/.claude/skills/dev-guide
 !links/.claude/skills/nvc
 !links/.claude/skills/quiet-mode
+!links/.claude/skills/swarm
 !links/.claude/skills/todolist
 **/CLAUDE.md
 links/.agents/AGENTS.md
@@ -81,9 +83,11 @@ links/.config/nvim/lua/claude/review.lua
 # Private (via dotfiles-private-link) or plugin-installed symlinks
 links/.agents/skills/*
 !links/.agents/skills/ascii-art/
+!links/.agents/skills/debate/
 !links/.agents/skills/dev-guide/
 !links/.agents/skills/nvc/
 !links/.agents/skills/quiet-mode/
+!links/.agents/skills/swarm/
 !links/.agents/skills/todolist/
 lib/
 userscripts/
