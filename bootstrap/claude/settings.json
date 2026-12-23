@@ -21,103 +21,107 @@
   "hooks": {
     "Notification": [
       {
+        "matcher": "permission_prompt|elicitation_dialog|idle_prompt",
         "hooks": [
           {
-            "command": "bash ~/.local/bin/agent-state notification",
-            "type": "command"
+            "type": "command",
+            "command": "bash ~/.local/bin/agent-state notification"
           },
           {
+            "type": "command",
             "command": "bash ~/.local/bin/agent-notify notification",
-            "type": "command"
+            "async": true
           }
-        ],
-        "matcher": ""
+        ]
       }
     ],
     "PostToolUse": [
       {
+        "matcher": "",
         "hooks": [
           {
-            "command": "bash ~/.local/bin/agent-state post-tool-use",
-            "type": "command"
+            "type": "command",
+            "command": "bash ~/.local/bin/agent-state post-tool-use"
           }
-        ],
-        "matcher": ""
+        ]
       }
     ],
     "PreToolUse": [
       {
+        "matcher": "",
         "hooks": [
           {
-            "command": "bash ~/.local/bin/agent-state pre-tool-use",
-            "type": "command"
+            "type": "command",
+            "command": "bash ~/.local/bin/agent-state pre-tool-use"
           }
-        ],
-        "matcher": ""
+        ]
       }
     ],
     "SessionEnd": [
       {
+        "matcher": "",
         "hooks": [
           {
-            "command": "bash ~/.local/bin/agent-state session-end",
-            "type": "command"
+            "type": "command",
+            "command": "bash ~/.local/bin/agent-state session-end"
           },
           {
+            "type": "command",
             "command": "bash ~/.local/bin/swarm-hook-session-end",
-            "type": "command"
+            "async": true
           }
-        ],
-        "matcher": ""
+        ]
       }
     ],
     "SessionStart": [
       {
+        "matcher": "",
         "hooks": [
           {
-            "command": "bash ~/.local/bin/agent-state session-start",
-            "type": "command"
+            "type": "command",
+            "command": "bash ~/.local/bin/agent-state session-start"
           },
           {
-            "command": "bash ~/.local/bin/agent-notify init",
-            "type": "command"
+            "type": "command",
+            "command": "bash ~/.local/bin/agent-notify init"
           }
-        ],
-        "matcher": ""
+        ]
       }
     ],
     "Stop": [
       {
+        "matcher": "",
         "hooks": [
           {
-            "command": "bash ~/.local/bin/agent-state stop",
-            "type": "command"
+            "type": "command",
+            "command": "bash ~/.local/bin/agent-state stop"
           },
           {
+            "type": "command",
             "command": "bash ~/.local/bin/agent-notify stop",
-            "type": "command"
+            "async": true
           },
           {
+            "type": "command",
             "command": "bash ~/.local/bin/swarm-hook-stop",
-            "type": "command"
+            "async": true
           }
-        ],
-        "matcher": ""
+        ]
       }
     ],
     "UserPromptSubmit": [
       {
+        "matcher": "",
         "hooks": [
           {
-            "command": "bash ~/.local/bin/agent-state prompt-submit",
-            "type": "command"
+            "type": "command",
+            "command": "bash ~/.local/bin/agent-state prompt-submit"
           },
           {
-            "command": "bash ~/.local/bin/agent-notify cancel",
-            "type": "command"
+            "type": "command",
+            "command": "bash ~/.local/bin/agent-notify cancel"
           }
-        ],
-        "matcher": ""
+        ]
       }
     ]
   }
