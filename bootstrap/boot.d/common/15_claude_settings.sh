@@ -6,7 +6,7 @@
 # dotfiles-private-link on work hosts: plugins, marketplaces, permission rules, the status line).
 # A fragment's values win, objects merge key by key, lists (permission rules) gain the entries
 # they lack. Hooks: ours, a handler running a program the fragment's hooks run (agent-state,
-# agent-notify...), give way to the fragment's; other tools' hooks stay.
+# agent-notify..., or its retired claude-* name), give way to the fragment's; other tools' hooks stay.
 #
 # Nothing to change: nothing written; else the old file is kept as settings.json.bak-<date>.
 # boot.sh reruns this only when this script changes: after editing a fragment, run it by hand
@@ -38,11 +38,13 @@ def deep($a; $b):
   elif ($a | type) == "array" and ($b | type) == "array" then $a + ($b - $a)
   else $b end;
 
-def program: .command | split(" ") | map(select(. != "" and . != "bash" and . != "sh"))
-  | (.[0] // "") | split("/") | last;
+def program: .command | gsub("[\"\\x27]"; "") | split(" ")
+  | map(select(. != "" and . != "bash" and . != "sh")) | (.[0] // "") | split("/") | last;
 
+# ours: the programs the fragment runs, and the retired claude-* names of the agent-* tools
 def hooks($frag):
-  ([$frag[][].hooks[] | program] | unique) as $ours
+  ([$frag[][].hooks[] | program] | unique) as $programs
+  | ($programs + [$programs[] | select(startswith("agent-")) | "claude-" + ltrimstr("agent-")]) as $ours
   | map_values(map(.hooks |= map(select(program | IN($ours[]) | not)) | select(.hooks != [])))
   | reduce ($frag | to_entries[]) as $e (.; .[$e.key] = (.[$e.key] // []) + $e.value)
   | with_entries(select(.value != []));

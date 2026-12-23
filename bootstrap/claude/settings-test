@@ -112,6 +112,27 @@ scenario_it_should_keep_other_keys_and_other_tools_hooks() {
         '[ "$(backups)" -eq 1 ] && jqe --argjson b "$before" ". == \$b" "$HOME_DIR"/.claude/settings.json.bak-*'
 }
 
+scenario_it_should_count_quoted_paths_and_retired_names_as_ours_but_not_lookalikes() {
+    echo "Scenario: ours also covers a quoted path to one of the fragment's programs and the agent tools' retired claude-* names (gone, so a hook still calling one fails at every event); a program whose name only contains ours stays"
+
+    local out rc=0
+    # given: a quoted agent-notify, a retired claude-notify, a lookalike
+    scratch lookalike "$PUBLIC"
+    mkdir -p "$HOME_DIR/.claude"
+    echo '{"hooks": {"Stop": [{"matcher": "", "hooks": [
+      {"type": "command", "command": "bash \"$HOME/.local/bin/agent-notify\" stop"},
+      {"type": "command", "command": "bash ~/.local/bin/claude-notify stop"},
+      {"type": "command", "command": "my-agent-state-x stop"}]}]}}' > "$(settings)"
+
+    # when
+    out=$(merge 2>&1) || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ "$rc" -eq 0 ]'
+    check "Stop: the lookalike, then the fragment's" \
+        'jqe "[.hooks.Stop[].hooks[].command] == [\"my-agent-state-x stop\", \"bash ~/.local/bin/agent-state stop\", \"bash ~/.local/bin/agent-notify stop\"]" "$(settings)"'
+}
+
 scenario_it_should_change_nothing_when_run_twice() {
     echo "Scenario: a second run finds nothing to do: the same file, no second backup"
 
