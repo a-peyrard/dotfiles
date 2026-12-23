@@ -2,9 +2,10 @@
 /.claude/
 links/.config/nvim/.claude/
 
-# links/.claude: only the keybindings and the public personas are versioned here; the rest is
-# Claude's runtime data, plugins' files, or private links (dotfiles-private-link: memory, skills,
-# agents, private personas). A new public file there needs its own ! line.
+# links/.claude: only the keybindings, the public personas and the public skills' links (each to
+# ../../.agents/skills/<name>) are versioned here; the rest is Claude's runtime data, plugins' files,
+# or private links (dotfiles-private-link: memory, skills, agents, private personas). A new public
+# file there needs its own ! line.
 links/.claude/*
 !links/.claude/keybindings.json
 !links/.claude/personas/
@@ -15,6 +16,13 @@ links/.claude/personas/*
 !links/.claude/personas/ai-reviewer.md
 !links/.claude/personas/grumpy.md
 !links/.claude/personas/verifier.md
+!links/.claude/skills/
+links/.claude/skills/*
+!links/.claude/skills/ascii-art
+!links/.claude/skills/dev-guide
+!links/.claude/skills/nvc
+!links/.claude/skills/quiet-mode
+!links/.claude/skills/todolist
 **/CLAUDE.md
 links/.agents/AGENTS.md
 links/.config/nvim/AGENTS.md
@@ -74,6 +82,7 @@ links/.config/nvim/lua/claude/review.lua
 links/.agents/skills/*
 !links/.agents/skills/ascii-art/
 !links/.agents/skills/dev-guide/
+!links/.agents/skills/nvc/
 !links/.agents/skills/quiet-mode/
 !links/.agents/skills/todolist/
 lib/
