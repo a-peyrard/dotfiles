@@ -1,0 +1,212 @@
+#!/usr/bin/env bash
+# settings-test — tests for bootstrap/boot.d/common/15_claude_settings.sh (the versioned fragments
+# merged into ~/.claude/settings.json)
+#
+# Usage: bash bootstrap/claude/settings-test              Run all scenarios (seconds)
+#        bash bootstrap/claude/settings-test <name>...    Run those scenarios, in order
+#        bash bootstrap/claude/settings-test --list       List available scenarios
+#        bash bootstrap/claude/settings-test --help       This help
+#
+# Exit code = failed checks. Built on agent-test-lib. Each scenario runs a copy of the script in a
+# scratch repo, with its own fragments and home: the real ~/.claude isn't read.
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+BIN_DIR="$ROOT/links/.local/bin"
+. "$BIN_DIR/agent-test-lib"
+
+MERGER="$ROOT/bootstrap/boot.d/common/15_claude_settings.sh"
+
+suite_setup() {
+    RUN_DIR=$(mktemp -d /tmp/claude-settings-test-XXXXXX)
+}
+
+suite_teardown() {
+    [ -n "${RUN_DIR:-}" ] && rm -rf "$RUN_DIR"
+    return 0
+}
+
+# scratch <name> <public fragment> [<private fragment>] — a repo with the script and these
+# fragments, and an empty home, under $RUN_DIR/<name>; sets REPO and HOME_DIR
+scratch() {
+    REPO="$RUN_DIR/$1/repo" HOME_DIR="$RUN_DIR/$1/home"
+    mkdir -p "$REPO/bootstrap/boot.d/common" "$REPO/bootstrap/claude" "$HOME_DIR"
+    cp "$MERGER" "$REPO/bootstrap/boot.d/common/"
+    echo "$2" > "$REPO/bootstrap/claude/settings.json"
+    [ -z "${3:-}" ] || echo "$3" > "$REPO/bootstrap/claude/settings.json.private"
+}
+
+# merge [args...] — the scratch copy of the script, with the scratch home
+merge() {
+    env HOME="$HOME_DIR" bash "$REPO/bootstrap/boot.d/common/15_claude_settings.sh" "$@"
+}
+
+settings() { echo "$HOME_DIR/.claude/settings.json"; }
+backups() { find "$HOME_DIR/.claude" -name 'settings.json.bak-*' | wc -l | tr -d ' '; }
+
+PUBLIC='{
+  "editorMode": "vim",
+  "env": {"COMPACT": "90"},
+  "hooks": {
+    "Stop": [{"matcher": "", "hooks": [
+      {"type": "command", "command": "bash ~/.local/bin/agent-state stop"},
+      {"type": "command", "command": "bash ~/.local/bin/agent-notify stop"}]}],
+    "SessionStart": [{"matcher": "", "hooks": [
+      {"type": "command", "command": "bash ~/.local/bin/agent-state session-start"}]}]
+  }
+}'
+
+scenario_it_should_create_the_settings_from_the_fragment_when_there_are_none() {
+    echo "Scenario: a fresh home (no ~/.claude): the settings are the public fragment, nothing to back up"
+
+    local out rc=0
+    # given
+    scratch fresh "$PUBLIC"
+
+    # when
+    out=$(merge 2>&1) || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ "$rc" -eq 0 ]'
+    check "the settings equal the fragment" \
+        'jqe --argjson f "$PUBLIC" ". == \$f" "$(settings)"'
+    check "no backup" '[ "$(backups)" -eq 0 ]'
+}
+
+scenario_it_should_keep_other_keys_and_other_tools_hooks() {
+    echo "Scenario: the fragment's values win and its hooks replace ours (an old agent-notify call, in another event too); the rest stays: other keys, other env vars, another tool's hook; the old file is backed up"
+
+    local out rc=0 before
+    # given: settings with an old value, other keys, another tool's hook, an old hook of ours
+    scratch keep "$PUBLIC"
+    before='{
+      "editorMode": "normal",
+      "model": "some-model",
+      "env": {"OTHER": "1"},
+      "hooks": {
+        "Stop": [{"matcher": "", "hooks": [
+          {"type": "command", "command": "other-tool stop"},
+          {"type": "command", "command": "bash /old/path/agent-notify old-arg"}]}],
+        "Notification": [{"matcher": "", "hooks": [
+          {"type": "command", "command": "bash ~/.local/bin/agent-state notification"}]}]
+      }
+    }'
+    mkdir -p "$HOME_DIR/.claude"
+    echo "$before" > "$(settings)"
+
+    # when
+    out=$(merge 2>&1) || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ "$rc" -eq 0 ]'
+    check "the fragment's value wins" 'jqe ".editorMode == \"vim\"" "$(settings)"'
+    check "other keys stay" 'jqe ".model == \"some-model\"" "$(settings)"'
+    check "env: both variables" 'jqe ".env == {\"OTHER\": \"1\", \"COMPACT\": \"90\"}" "$(settings)"'
+    check "Stop: the other tool's hook, then the fragment's" \
+        'jqe "[.hooks.Stop[].hooks[].command] == [\"other-tool stop\", \"bash ~/.local/bin/agent-state stop\", \"bash ~/.local/bin/agent-notify stop\"]" "$(settings)"'
+    check "Notification: our old hook gone, with its event" 'jqe ".hooks | has(\"Notification\") | not" "$(settings)"'
+    check "SessionStart: the fragment's" \
+        'jqe "[.hooks.SessionStart[].hooks[].command] == [\"bash ~/.local/bin/agent-state session-start\"]" "$(settings)"'
+    check "one backup, the old file" \
+        '[ "$(backups)" -eq 1 ] && jqe --argjson b "$before" ". == \$b" "$HOME_DIR"/.claude/settings.json.bak-*'
+}
+
+scenario_it_should_change_nothing_when_run_twice() {
+    echo "Scenario: a second run finds nothing to do: the same file, no second backup"
+
+    local out rc=0 first
+    # given: settings merged once
+    scratch twice "$PUBLIC"
+    mkdir -p "$HOME_DIR/.claude"
+    echo '{"model": "some-model", "permissions": {"allow": ["Read"]}}' > "$(settings)"
+    merge > /dev/null
+    first=$(cat "$(settings)")
+
+    # when
+    out=$(merge 2>&1) || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ "$rc" -eq 0 ]'
+    check "says it's up to date (got: $out)" 'echo "$out" | grep -q "up to date"'
+    check "the same file" '[ "$(cat "$(settings)")" = "$first" ]'
+    check "still one backup" '[ "$(backups)" -eq 1 ]'
+}
+
+scenario_it_should_merge_the_private_fragment_after_the_public_one() {
+    echo "Scenario: the private fragment, when present, merges after the public one: its values win, its permission rules join the ones already there"
+
+    local out rc=0
+    # given: both fragments set the status line; the settings have a rule of their own
+    scratch private \
+        '{"statusLine": {"type": "command", "command": "public-line"}}' \
+        '{"statusLine": {"type": "command", "command": "private-line"}, "permissions": {"allow": ["Read", "Bash(tool *)"]}}'
+    mkdir -p "$HOME_DIR/.claude"
+    echo '{"permissions": {"allow": ["Bash(mine *)", "Read"]}}' > "$(settings)"
+
+    # when
+    out=$(merge 2>&1) || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ "$rc" -eq 0 ]'
+    check "the private status line wins" 'jqe ".statusLine.command == \"private-line\"" "$(settings)"'
+    check "the rules: ours first, then the fragment's new one, no duplicate" \
+        'jqe ".permissions.allow == [\"Bash(mine *)\", \"Read\", \"Bash(tool *)\"]" "$(settings)"'
+}
+
+scenario_it_should_write_nothing_on_a_dry_run() {
+    echo "Scenario: --dry-run shows the change and writes nothing"
+
+    local out rc=0
+    # given
+    scratch dry "$PUBLIC"
+    mkdir -p "$HOME_DIR/.claude"
+    echo '{"editorMode": "normal"}' > "$(settings)"
+
+    # when
+    out=$(merge --dry-run 2>&1) || rc=$?
+
+    # then
+    check "exit 0 (got $rc: $out)" '[ "$rc" -eq 0 ]'
+    check "the change shown" 'echo "$out" | grep -q "^+.*\"vim\""'
+    check "the file untouched" 'jqe ". == {\"editorMode\": \"normal\"}" "$(settings)"'
+    check "no backup" '[ "$(backups)" -eq 0 ]'
+}
+
+scenario_it_should_leave_settings_that_arent_json_alone() {
+    echo "Scenario: settings that aren't JSON: an error, the file untouched"
+
+    local out rc=0
+    # given
+    scratch broken "$PUBLIC"
+    mkdir -p "$HOME_DIR/.claude"
+    echo '{"editorMode": ' > "$(settings)"
+
+    # when
+    out=$(merge 2>&1) || rc=$?
+
+    # then
+    check "exit 1 (got $rc: $out)" '[ "$rc" -eq 1 ]'
+    check "names the file (got: $out)" 'echo "$out" | grep -q "settings.json"'
+    check "the file untouched" '[ "$(cat "$(settings)")" = "{\"editorMode\": " ]'
+    check "no backup" '[ "$(backups)" -eq 0 ]'
+}
+
+scenario_it_should_only_run_public_tools_in_the_public_fragment() {
+    echo "Scenario: every hook of the real public fragment runs a tool this repo versions publicly (a personal host has no private repo)"
+
+    local fragment="$ROOT/bootstrap/claude/settings.json" tool missing=""
+    # given: the programs the real fragment's hooks run
+    # when
+    for tool in $(jq -r '.hooks[][].hooks[].command | split(" ")[1] | split("/") | last' "$fragment" | sort -u); do
+        if [ ! -f "$BIN_DIR/$tool" ] || git -C "$ROOT" check-ignore -q "$BIN_DIR/$tool"; then
+            missing="$missing $tool"
+        fi
+    done
+
+    # then
+    check "the fragment has hooks" 'jqe ".hooks | length > 0" "$fragment"'
+    check "all public (not public:${missing:- none})" '[ -z "$missing" ]'
+}
+
+run_suite "claude settings tests" "$@"

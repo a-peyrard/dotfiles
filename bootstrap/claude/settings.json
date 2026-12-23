@@ -1,0 +1,124 @@
+{
+  "editorMode": "vim",
+  "vimInsertModeRemaps": {
+    "jk": "<Esc>"
+  },
+  "tui": "fullscreen",
+  "prefersReducedMotion": true,
+  "alwaysThinkingEnabled": true,
+  "effortLevel": "medium",
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "xhigh"
+    }
+  },
+  "idleCompaction": false,
+  "env": {
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5",
+    "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "90",
+    "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000"
+  },
+  "hooks": {
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "command": "bash ~/.local/bin/agent-state notification",
+            "type": "command"
+          },
+          {
+            "command": "bash ~/.local/bin/agent-notify notification",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "bash ~/.local/bin/agent-state post-tool-use",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "bash ~/.local/bin/agent-state pre-tool-use",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "command": "bash ~/.local/bin/agent-state session-end",
+            "type": "command"
+          },
+          {
+            "command": "bash ~/.local/bin/swarm-hook-session-end",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "command": "bash ~/.local/bin/agent-state session-start",
+            "type": "command"
+          },
+          {
+            "command": "bash ~/.local/bin/agent-notify init",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "command": "bash ~/.local/bin/agent-state stop",
+            "type": "command"
+          },
+          {
+            "command": "bash ~/.local/bin/agent-notify stop",
+            "type": "command"
+          },
+          {
+            "command": "bash ~/.local/bin/swarm-hook-stop",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "command": "bash ~/.local/bin/agent-state prompt-submit",
+            "type": "command"
+          },
+          {
+            "command": "bash ~/.local/bin/agent-notify cancel",
+            "type": "command"
+          }
+        ],
+        "matcher": ""
+      }
+    ]
+  }
+}
