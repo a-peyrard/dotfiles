@@ -1,0 +1,220 @@
+#!/usr/bin/env bash
+# claude-statusline-test — tests for claude-statusline (Claude Code's status line: the fields from the
+# session's JSON and transcript; the JSON saved for agent-tower)
+#
+# Usage: claude-statusline-test              Run all scenarios (seconds)
+#        claude-statusline-test <name>...    Run those scenarios, in order
+#        claude-statusline-test --list       List available scenarios
+#        claude-statusline-test --help       This help
+#
+# Exit code = failed checks. Built on agent-test-lib. Each scenario runs the tool with a scratch HOME,
+# its own transcript and git repo: the real ~/.cache and transcripts aren't touched.
+
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+. "$HOME/.local/bin/agent-test-lib"
+
+TOOL="$BIN_DIR/claude-statusline"
+
+suite_setup() {
+    RUN_DIR=$(mktemp -d /tmp/claude-statusline-test-XXXXXX)
+}
+
+suite_teardown() {
+    [ -n "${RUN_DIR:-}" ] && rm -rf "$RUN_DIR"
+    return 0
+}
+
+# scratch <name> — an empty home under $RUN_DIR/<name>; sets H
+scratch() {
+    H="$RUN_DIR/$1"
+    mkdir -p "$H"
+}
+
+# ago <seconds> — that long ago, as a transcript timestamp
+ago() {
+    jq -n -r --argjson s "$1" '(now - $s) | strftime("%Y-%m-%dT%H:%M:%S.000Z")'
+}
+
+# transcript <file> <cache kind: 1h|5m> <reply seconds ago> — two prompts (plan mode), a tool result,
+# the /rename title "heron", and a reply that wrote <kind> cache that long ago
+transcript() {
+    local reply
+    reply=$(ago "$3")
+    {
+        echo '{"type":"user","message":{"role":"user","content":"first"},"permissionMode":"default"}'
+        echo '{"type":"assistant","timestamp":"'"$(ago 7200)"'","message":{"usage":{"cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":10}}}}'
+        echo '{"type":"user","message":{"role":"user","content":[{"type":"tool_result","content":"ok"}]}}'
+        echo '{"type":"custom-title","customTitle":"heron"}'
+        echo '{"type":"user","message":{"role":"user","content":"second"},"permissionMode":"plan"}'
+        if [ "$2" = 1h ]; then
+            echo '{"type":"assistant","timestamp":"'"$reply"'","message":{"usage":{"cache_creation":{"ephemeral_1h_input_tokens":500,"ephemeral_5m_input_tokens":0}}}}'
+        else
+            echo '{"type":"assistant","timestamp":"'"$reply"'","message":{"usage":{"cache_creation":{"ephemeral_1h_input_tokens":0,"ephemeral_5m_input_tokens":500}}}}'
+        fi
+    } > "$1"
+}
+
+# input <session id> <cwd> <transcript> <used %|null> <lines added> <lines removed> — the JSON Claude
+# passes on stdin (the fields the tool reads, as claude 2.1.356 sends them)
+input() {
+    jq -n -c --arg id "$1" --arg cwd "$2" --arg t "$3" --argjson pct "$4" --argjson add "$5" --argjson rm "$6" '{
+        session_id: $id, transcript_path: $t, cwd: $cwd,
+        workspace: {current_dir: $cwd, project_dir: $cwd},
+        model: {id: "claude-opus-5-5", display_name: "Opus 5.5"}, effort: {level: "xhigh"},
+        context_window: {context_window_size: 1000000, used_percentage: $pct},
+        cost: {total_cost_usd: 1.5, total_lines_added: $add, total_lines_removed: $rm}}'
+}
+
+# repo <dir> <branch> — a git repo on that branch
+repo() {
+    git init -q -b "$2" "$1"
+}
+
+run_tool() {
+    env HOME="$H" bash "$TOOL" "$@"
+}
+
+scenario_it_should_print_every_field_from_the_input_and_the_transcript() {
+    echo "Scenario: directory and branch, the /rename title and mode, model and effort, context %, turns, the session's lines, the cache's time left"
+
+    local json out rc=0
+    # given: a repo on branch lark, a transcript whose last reply wrote 1-hour cache 10 minutes ago
+    scratch full
+    repo "$H/repo" lark
+    transcript "$H/t.jsonl" 1h 600
+    json=$(input full-1 "$H/repo" "$H/t.jsonl" 42.4 12 3)
+
+    # when
+    out=$(printf '%s' "$json" | run_tool 2>&1) || rc=$?
+
+    # then
+    check "exit 0 (got $rc)" '[ "$rc" -eq 0 ]'
+    check "the fields, in order (got: $out)" \
+        'echo "$out" | grep -qE "^~/repo  lark \| heron · plan \| Opus 5\.5 · xhigh \| ctx 42% of 1M \| 2 turns \| \+12 -3 \| cache (49|50)m$"'
+}
+
+scenario_it_should_print_the_same_under_macos_bash_3_2() {
+    echo "Scenario: claude may run it with the Mac's /bin/bash (3.2): the same line as under a newer bash"
+
+    local json out new
+    [ -x /bin/bash ] || { pass "no /bin/bash here: nothing to compare"; return 0; }
+    # given
+    scratch bash32
+    repo "$H/repo" lark
+    transcript "$H/t.jsonl" 1h 600
+    json=$(input bash32-1 "$H/repo" "$H/t.jsonl" 42.4 12 3)
+
+    # when
+    out=$(printf '%s' "$json" | env HOME="$H" /bin/bash "$TOOL" 2>&1)
+    new=$(printf '%s' "$json" | run_tool 2>&1)
+
+    # then
+    check "the same line (/bin/bash: $out)" '[ -n "$out" ] && [ "${out% cache*}" = "${new% cache*}" ]'
+}
+
+scenario_it_should_stay_fast_on_a_long_transcript() {
+    echo "Scenario: a transcript of thousands of big lines (a long session: 10 MB) still prints within seconds (a whole-tail regex split took 45 s on a real one, 12-23)"
+
+    local json out rc=0 pad
+    # given: 4000 lines of ~2 KB before the usual entries
+    scratch long
+    pad=$(head -c 2000 /dev/zero | tr '\0' 'x')
+    awk -v p="$pad" 'BEGIN { for (i = 0; i < 4000; i++) print "{\"type\":\"attachment\",\"content\":\"" p "\"}" }' > "$H/t.jsonl"
+    transcript "$H/tail.jsonl" 1h 600
+    cat "$H/tail.jsonl" >> "$H/t.jsonl"
+    json=$(input long-1 "$H" "$H/t.jsonl" 42 0 0)
+
+    # when
+    out=$(printf '%s' "$json" | env HOME="$H" timeout 5 bash "$TOOL" 2>&1) || rc=$?
+
+    # then
+    check "done within 5 s (exit $rc)" '[ "$rc" -eq 0 ]'
+    check "with the transcript's fields (got: $out)" 'echo "$out" | grep -q "heron · plan"'
+}
+
+scenario_it_should_save_the_input_verbatim_for_the_tower() {
+    echo "Scenario: every run writes the JSON as received to ~/.cache/agent-sessions/statusline/<session_id>.json (agent-tower reads the window from it), no temp file left"
+
+    local json saved
+    # given
+    scratch save
+    transcript "$H/t.jsonl" 1h 600
+    json=$(input save-1 "$H" "$H/t.jsonl" 10 0 0)
+    saved="$H/.cache/agent-sessions/statusline/save-1.json"
+
+    # when
+    printf '%s' "$json" | run_tool > /dev/null
+
+    # then
+    check "the file holds the input byte for byte" '[ "$(cat "$saved")" = "$json" ]'
+    check "nothing else in the folder" '[ "$(command ls -A "$H/.cache/agent-sessions/statusline" | wc -l | tr -d " ")" -eq 1 ]'
+}
+
+scenario_it_should_only_save_with_save() {
+    echo "Scenario: --save (the private wrapper's call) writes the file and prints nothing"
+
+    local json out
+    # given
+    scratch saveonly
+    json=$(input saveonly-1 "$H" "$H/none.jsonl" null 0 0)
+
+    # when
+    out=$(printf '%s' "$json" | run_tool --save)
+
+    # then
+    check "nothing printed (got: $out)" '[ -z "$out" ]'
+    check "the file saved" '[ "$(cat "$H/.cache/agent-sessions/statusline/saveonly-1.json")" = "$json" ]'
+}
+
+scenario_it_should_say_cold_once_the_cache_has_expired() {
+    echo "Scenario: the last reply wrote 5-minute cache 10 minutes ago: cold"
+
+    local json out
+    # given
+    scratch cold
+    transcript "$H/t.jsonl" 5m 600
+    json=$(input cold-1 "$H" "$H/t.jsonl" 42 0 0)
+
+    # when
+    out=$(printf '%s' "$json" | run_tool)
+
+    # then
+    check "ends with cold (got: $out)" 'echo "$out" | grep -q "| cold$"'
+}
+
+scenario_it_should_leave_out_what_it_cannot_know() {
+    echo "Scenario: no transcript yet, not a repo, no usage, no edits: the directory, model and effort only"
+
+    local json out rc=0
+    # given
+    scratch bare
+    mkdir -p "$H/plain"
+    json=$(input bare-1 "$H/plain" "$H/none.jsonl" null 0 0)
+
+    # when
+    out=$(printf '%s' "$json" | run_tool 2>&1) || rc=$?
+
+    # then
+    check "exit 0 (got $rc)" '[ "$rc" -eq 0 ]'
+    check "only what's known (got: $out)" '[ "$out" = "~/plain | Opus 5.5 · xhigh" ]'
+}
+
+scenario_it_should_not_save_under_an_unsafe_session_id() {
+    echo "Scenario: a session id that isn't letters, digits and dashes saves nothing (it names the file)"
+
+    local json
+    # given
+    scratch unsafe
+    json=$(input "../escape" "$H" "$H/none.jsonl" null 0 0)
+
+    # when
+    printf '%s' "$json" | run_tool > /dev/null
+
+    # then
+    check "no file outside the folder" '[ ! -e "$H/.cache/agent-sessions/escape.json" ]'
+    check "nothing in the folder either" '[ -z "$(command ls -A "$H/.cache/agent-sessions/statusline" 2>/dev/null)" ]'
+}
+
+run_suite "claude-statusline tests" "$@"

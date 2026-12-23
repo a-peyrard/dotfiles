@@ -1,0 +1,9 @@
+#compdef claude-statusline
+
+_claude-statusline() {
+    _arguments \
+        '(- *)'{-h,--help}'[Show help]' \
+        '(- *)--save[Only save the session JSON for agent-tower, print nothing]'
+}
+
+_claude-statusline "$@"
