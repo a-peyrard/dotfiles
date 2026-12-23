@@ -23,6 +23,7 @@ links/.claude/skills/*
 !links/.claude/skills/dev-guide
 !links/.claude/skills/nvc
 !links/.claude/skills/quiet-mode
+!links/.claude/skills/results-walkthrough
 !links/.claude/skills/swarm
 !links/.claude/skills/todolist
 **/CLAUDE.md
@@ -87,6 +88,7 @@ links/.agents/skills/*
 !links/.agents/skills/dev-guide/
 !links/.agents/skills/nvc/
 !links/.agents/skills/quiet-mode/
+!links/.agents/skills/results-walkthrough/
 !links/.agents/skills/swarm/
 !links/.agents/skills/todolist/
 lib/
