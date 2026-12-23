@@ -73,6 +73,9 @@ links/.config/nvim/lua/claude/review.lua
 # Private (via dotfiles-private-link) or plugin-installed symlinks
 links/.agents/skills/*
 !links/.agents/skills/ascii-art/
+!links/.agents/skills/dev-guide/
+!links/.agents/skills/quiet-mode/
+!links/.agents/skills/todolist/
 lib/
 userscripts/
 
