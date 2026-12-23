@@ -18,6 +18,11 @@
     "CLAUDE_AUTOCOMPACT_PCT_OVERRIDE": "90",
     "CLAUDE_CODE_AUTO_COMPACT_WINDOW": "1000000"
   },
+  "statusLine": {
+    "type": "command",
+    "command": "bash ~/.bin/claude-statusline",
+    "refreshInterval": 60
+  },
   "hooks": {
     "Notification": [
       {

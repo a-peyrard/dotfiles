@@ -214,19 +214,20 @@ scenario_it_should_leave_settings_that_arent_json_alone() {
 }
 
 scenario_it_should_only_run_public_tools_in_the_public_fragment() {
-    echo "Scenario: every hook of the real public fragment runs a tool this repo versions publicly (a personal host has no private repo)"
+    echo "Scenario: every hook of the real public fragment, and its status line, runs a script this repo versions publicly (a personal host has no private repo)"
 
-    local fragment="$ROOT/bootstrap/claude/settings.json" tool missing=""
-    # given: the programs the real fragment's hooks run
+    local fragment="$ROOT/bootstrap/claude/settings.json" script path missing=""
+    # given: the scripts the real fragment's commands run (bash ~/<path> ...)
     # when
-    for tool in $(jq -r '.hooks[][].hooks[].command | split(" ")[1] | split("/") | last' "$fragment" | sort -u); do
-        if [ ! -f "$BIN_DIR/$tool" ] || git -C "$ROOT" check-ignore -q "$BIN_DIR/$tool"; then
-            missing="$missing $tool"
+    for script in $(jq -r '[.hooks[][].hooks[].command, (.statusLine.command // empty)][] | split(" ")[1]' "$fragment" | sort -u); do
+        path="$ROOT/links/${script#\~/}"
+        if [ ! -f "$path" ] || git -C "$ROOT" check-ignore -q "$path"; then
+            missing="$missing $script"
         fi
     done
 
     # then
-    check "the fragment has hooks" 'jqe ".hooks | length > 0" "$fragment"'
+    check "the fragment has hooks and a status line" 'jqe "(.hooks | length > 0) and ((.statusLine.command // \"\") | length > 0)" "$fragment"'
     check "all public (not public:${missing:- none})" '[ -z "$missing" ]'
 }
 
