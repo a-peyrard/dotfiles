@@ -224,8 +224,8 @@ EOF
 scenario_without_the_site_lib_slack_isn_t_configured() {
     echo "Scenario: the Slack send is agent-site-lib's (private: it names the site's tools); without it a Slack ping is logged skipped, Slack not configured, and leaves a dead letter"
 
-    # given: no site lib (the suite's default)
-    fresh; fake_ps_outside
+    # given: no site lib (the suite's default), the mode slack
+    fresh; fake_ps_outside; set_mode slack
     export AGENT_SITE_LIB="$T/none/agent-site-lib"
 
     # when
@@ -285,15 +285,17 @@ scenario_a_native_ping_lost_while_the_mac_is_away_is_no_failure() {
 }
 
 scenario_agent_notify_mode_reads_and_sets_the_mode() {
-    echo "Scenario: agent-notify mode prints the mode (slack when none is set) and sets one of off, slack, native, auto; anything else: exit 2, the mode unchanged"
+    echo "Scenario: agent-notify mode prints the mode (none set: slack where the site has a Slack send, else native) and sets one of off, slack, native, auto; anything else: exit 2, the mode unchanged"
 
     # given
     fresh
     mode_cmd() { env HOME="$T/home" "$BIN_DIR/agent-notify" mode "$@" </dev/null; }
     local out rc
 
-    # when/then: none set
-    check "none set: slack" '[ "$(mode_cmd)" = slack ]'
+    # when/then: none set, no site lib (the suite's default), then a site lib with a Slack send
+    check "none set, no Slack send: native (got: $(mode_cmd))" '[ "$(mode_cmd)" = native ]'
+    fake_slack 0
+    check "none set, a Slack send: slack (got: $(mode_cmd))" '[ "$(mode_cmd)" = slack ]'
 
     # when/then: set auto
     out=$(mode_cmd auto)
@@ -547,6 +549,50 @@ scenario_a_native_ping_s_text_cannot_break_the_mac_s_applescript() {
     check "the message: the excerpt, cleaned, then the host (got: $(grep "^message=" <<< "$args"))" \
         'grep -qx "message=all said '"'"'hi'"'"' / then left · $(hostname -s)" <<< "$args"'
     check "no \" or \\ anywhere" '! grep -q "[\"\\\\]" <<< "$args"'
+}
+
+scenario_with_no_slack_send_and_no_mode_a_ping_goes_to_the_mac() {
+    echo "Scenario: with no mode set and no Slack send (no agent-site-lib: a personal Mac with the public repo only, 12-23), a ping goes out as a Mac notification, not to a Slack that isn't configured (no ping at all)"
+
+    # given: no site lib (the suite's default), no mode set
+    fresh; fake_devbridge 0; fake_ps_outside
+    export AGENT_SITE_LIB="$T/none/agent-site-lib"
+
+    # when
+    notify stop '{"session_id": "pm1", "last_assistant_message": "done"}'
+    wait_for 'notes | grep -qE "\"to\":\"(sent|skipped)\""' 40 0.2 || true
+
+    # then
+    check "one Mac notification (got $(natives))" '[ "$(natives)" -eq 1 ]'
+    check "logged: sent, native (got $(notes | jq -c "[.to, .why]" | tail -1))" \
+        'notes | jq -se "last | .to == \"sent\" and .why == \"native\""'
+}
+
+scenario_on_a_mac_no_servers_toml_names_a_native_ping_goes_to_its_own_server() {
+    echo "Scenario: on a Mac no servers.toml names the laptop (a personal Mac with the public repo only, 12-23), a native ping goes to its own devbridge server (-p 19998), as on the laptop entry's host: devbridge's default send port has no notify handler"
+
+    # given: no servers.toml, the host a Mac (uname: Darwin)
+    fresh; fake_slack 0; fake_devbridge 0; fake_ps_outside; set_mode native
+    printf '#!/bin/bash\necho Darwin\n' > "$T/fake/uname"; chmod +x "$T/fake/uname"
+
+    # when
+    notify stop '{"session_id": "pm2", "last_assistant_message": "done"}' TMUX_REMOTE_SERVERS=
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+    local args; args=$(cat "$T/devbridge-calls" 2>/dev/null)
+
+    # then
+    check "send -p 19998 notify (got: $(head -4 <<< "$args" | paste -sd " "))" \
+        '[ "$(head -4 <<< "$args" | paste -sd " ")" = "send -p 19998 notify" ]'
+
+    # when: the same with no servers.toml on Linux (a devserver)
+    fresh; fake_slack 0; fake_devbridge 0; fake_ps_outside; set_mode native
+    notify stop '{"session_id": "pm3", "last_assistant_message": "done"}' TMUX_REMOTE_SERVERS=
+    wait_for '[ "$(natives)" -eq 1 ]' 40 0.2 || true
+    args=$(cat "$T/devbridge-calls" 2>/dev/null)
+
+    # then
+    check "on Linux, devbridge's default (got: $(head -2 <<< "$args" | paste -sd " "))" \
+        '[ "$(head -2 <<< "$args" | paste -sd " ")" = "send notify" ]'
 }
 
 scenario_a_native_ping_on_the_laptop_goes_to_its_own_server() {

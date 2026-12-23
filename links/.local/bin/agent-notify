@@ -23,8 +23,9 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     echo "when a session needs attention and its tmux window is unwatched for"
     echo "the countdown (30 s), where the mode says:"
     echo "  off      nowhere (the transition log still says what was skipped)"
-    echo "  slack    a Slack DM (the default; agent-site-lib's send, else not configured)"
-    echo "  native   a Mac notification through devbridge; lost if it can't be delivered"
+    echo "  slack    a Slack DM (agent-site-lib's send; the default where the site has one)"
+    echo "  native   a Mac notification through devbridge; lost if it can't be delivered (the"
+    echo "           default without a Slack send)"
     echo "  auto     native if the laptop answers, else slack (asleep, closed or"
     echo "           unreachable: you're away)"
     echo "mode prints the mode, or sets it (it applies to the next send)."
@@ -84,14 +85,25 @@ if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
     exit 0
 fi
 
-# The notification mode, read at each send so a change applies at once; none set or
-# unknown: slack.
+# The site's Slack send (site_slack_send): agent-site-lib, private, as it names the site's
+# tools; without it Slack isn't configured. Loaded before the mode, whose default depends on it.
+. "${AGENT_SITE_LIB:-${BASH_SOURCE[0]%/*}/agent-site-lib}" 2>/dev/null || true
+
+# The notification mode, read at each send so a change applies at once; none set or unknown:
+# slack where the site has a Slack send, else native (a Mac's own notifications: a personal Mac
+# has the public repo only, 12-23: no ping went out at all).
 MODE_FILE="$HOME/.config/agent-sessions/notify-mode"
 MODES="off|slack|native|auto"
 notify_mode() {
     local m=""
     read -r m 2>/dev/null < "$MODE_FILE" || true
-    if [[ "$m" =~ ^($MODES)$ ]]; then echo "$m"; else echo slack; fi
+    if [[ "$m" =~ ^($MODES)$ ]]; then
+        echo "$m"
+    elif declare -F site_slack_send >/dev/null; then
+        echo slack
+    else
+        echo native
+    fi
 }
 
 # The his-asks rule (a try, on by default; Augustin, 12-15: "I'm only interested by notifications
@@ -550,9 +562,6 @@ esac
 
 # ── Delivery ──────────────────────────────────────────────────────────────────
 
-# The site's Slack send (site_slack_send): agent-site-lib, private, as it names the site's
-# tools; without it Slack isn't configured.
-. "${AGENT_SITE_LIB:-${BASH_SOURCE[0]%/*}/agent-site-lib}" 2>/dev/null || true
 
 # The Mac's notify handler puts the text in an AppleScript string: no " or \ (they'd end or
 # escape it); and devbridge reads a value starting with @ as a file's name.
@@ -565,7 +574,7 @@ applescript_text() { tr '"\\' "'/" <<< "$1" | sed 's/^@*//'; }
 # jump on a click (agent-jump's target): jump=<alias>:<pane>, session=<its id>, workspace=<its tmux
 # session>, when known.
 native_send() {
-    local line icon alias title body devbridge workspace jump=() port=()
+    local line icon alias title body devbridge workspace laptop jump=() port=()
     line=$(sed -n 1p <<< "$ping_msg")
     icon=${line%%\*\**}
     alias=$(host_alias)
@@ -580,8 +589,10 @@ native_send() {
     fi
     devbridge=$(command -v devbridge || echo "$HOME/.bin/devbridge")
     # on the laptop, its own server: devbridge's default send port there is the devserver side,
-    # which has no notify handler (every Mac ping was lost: a Mac session, 12-14)
-    if [ -n "$alias" ] && [ "$alias" = "$(agent_servers --laptop 2>/dev/null)" ]; then
+    # which has no notify handler (every Mac ping was lost: a Mac session, 12-14); a Mac no
+    # servers.toml names (a personal Mac, the public repo only: 12-23) is its own laptop too
+    laptop=$(agent_servers --laptop 2>/dev/null)
+    if { [ -n "$alias" ] && [ "$alias" = "$laptop" ]; } || { [ -z "$laptop" ] && [ "$(uname)" = Darwin ]; }; then
         port=(-p "${DEVBRIDGE_MAC_PORT:-19998}")
     fi
     # its error, kept for the dead letter (stderr; its stdout goes)
