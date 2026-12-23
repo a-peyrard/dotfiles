@@ -35,7 +35,6 @@ exclude = [
     ".bin/start_*",
     ".bin/stop_*",
     ".bin/toggle-*.sh",
-    ".bin/window_reorg.sh",
     # Not needed on dev server
     ".bin/color",
     ".bin/create-problem",

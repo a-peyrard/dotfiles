@@ -47,7 +47,7 @@ exec zsh -l
 - **Modern shell:** Zsh with Starship prompt, syntax highlighting, fzf-tab
 - **Git integration:** Delta pager, extensive aliases
 - **Tmux:** Plugin manager with resurrect/continuum
-- **Window management:** Yabai + skhd (macOS only)
+- **Window management:** AeroSpace + JankyBorders (macOS only)
 
 ## Documentation
 
@@ -71,9 +71,8 @@ exec zsh -l
 - Tmux with plugin manager
 
 **macOS:**
-- Yabai window management
-- skhd hotkey daemon
-- Custom window reorganization scripts
+- AeroSpace tiling window manager (workspaces, hotkeys)
+- JankyBorders window borders
 
 ## Installation Methods
 
