@@ -9,7 +9,7 @@ config-version = 2
 # Available commands : https://nikitabobko.github.io/AeroSpace/commands
 # Ghostty too (12-12, Q20): it starts the Mac's tmux (local-tmux), so a reboot restores tmux and the
 # agents without anyone opening Ghostty; already running: nothing
-after-startup-command = ['exec-and-forget /opt/homebrew/bin/borders', 'exec-and-forget pgrep -xq ghostty || open -a Ghostty']
+after-startup-command = ['exec-and-forget for b in /opt/homebrew/bin/borders /usr/local/bin/borders; do [ -x "$b" ] && exec "$b"; done', 'exec-and-forget pgrep -xq ghostty || open -a Ghostty']
 
 # Start AeroSpace at login
 start-at-login = true
@@ -214,7 +214,8 @@ on-mode-changed = []
 
     # Back where the last agent jump left, as tmux's prefix BSpace but without the devserver hop
     # (the devbridge jump handler, run here: Augustin, 2026-12-03); Homebrew's python, not launchd's
-    alt-shift-backspace = 'exec-and-forget /opt/homebrew/bin/python3 ~/.config/devbridge/handlers/jump --back --key'
+    # (Apple Silicon's /opt/homebrew, else an Intel Mac's /usr/local)
+    alt-shift-backspace = 'exec-and-forget for p in /opt/homebrew/bin/python3 /usr/local/bin/python3; do [ -x "$p" ] && exec "$p" ~/.config/devbridge/handlers/jump --back --key; done'
     # The newest agent ping, as tmux's prefix Tab but from any app (12-12, Q37): its click, run here
     # (agent-jump-ping-key); again goes to the next older one
     alt-a = 'exec-and-forget ~/.bin/agent-jump-ping-key'

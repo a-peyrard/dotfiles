@@ -74,7 +74,7 @@ pkg_install "docker" ${dry_run}
 pkg_install_cask "qlstephen" ${dry_run}
 
 # GUI Applications
-pkg_install_cask "alfred" ${dry_run}
+pkg_install_cask "alfred@5" ${dry_run}  # the licence is for v5: the alfred cask is v6 now
 pkg_install_cask "firefox" ${dry_run}
 pkg_install_cask "firefox@developer-edition" ${dry_run}
 pkg_install_cask "ghostty" ${dry_run}

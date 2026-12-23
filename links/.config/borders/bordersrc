@@ -8,4 +8,7 @@ options=(
 	inactive_color=0xff414550
 )
 
-borders "${options[@]}"
+# By its path: AeroSpace's PATH has Apple Silicon's /opt/homebrew/bin, not an Intel Mac's /usr/local/bin
+for b in /opt/homebrew/bin/borders /usr/local/bin/borders; do
+	[ -x "$b" ] && exec "$b" "${options[@]}"
+done
