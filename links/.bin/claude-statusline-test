@@ -56,15 +56,17 @@ transcript() {
     } > "$1"
 }
 
-# input <session id> <cwd> <transcript> <used %|null> <lines added> <lines removed> — the JSON Claude
-# passes on stdin (the fields the tool reads, as claude 2.1.356 sends them)
+# input <session id> <cwd> <transcript> <used %|null> <lines added> <lines removed> [<more JSON>] — the
+# JSON Claude passes on stdin (the fields the tool reads, as claude 2.1.356 sends them), merged with
+# <more JSON> (2.1.357's prompt_cache, a Pro plan's rate_limits)
 input() {
-    jq -n -c --arg id "$1" --arg cwd "$2" --arg t "$3" --argjson pct "$4" --argjson add "$5" --argjson rm "$6" '{
+    jq -n -c --arg id "$1" --arg cwd "$2" --arg t "$3" --argjson pct "$4" --argjson add "$5" --argjson rm "$6" \
+        --argjson more "${7:-{\}}" '{
         session_id: $id, transcript_path: $t, cwd: $cwd,
         workspace: {current_dir: $cwd, project_dir: $cwd},
         model: {id: "claude-opus-5-5", display_name: "Opus 5.5"}, effort: {level: "xhigh"},
         context_window: {context_window_size: 1000000, used_percentage: $pct},
-        cost: {total_cost_usd: 1.5, total_lines_added: $add, total_lines_removed: $rm}}'
+        cost: {total_cost_usd: 1.5, total_lines_added: $add, total_lines_removed: $rm}} + $more'
 }
 
 # repo <dir> <branch> — a git repo on that branch
@@ -93,6 +95,39 @@ scenario_it_should_print_every_field_from_the_input_and_the_transcript() {
     check "exit 0 (got $rc)" '[ "$rc" -eq 0 ]'
     check "the fields, in order (got: $out)" \
         'echo "$out" | grep -qE "^~/repo  lark \| heron · plan \| Opus 5\.5 · xhigh \| ctx 42% of 1M \| 2 turns \| \+12 -3 \| cache (49|50)m$"'
+}
+
+scenario_it_should_show_the_limits_when_claude_passes_them() {
+    echo "Scenario: a Pro plan's input carries rate_limits (five_hour, seven_day: used_percentage, resets_at; the personal Mac, 12-23): the line ends with both"
+
+    local json out
+    # given
+    scratch limits
+    json=$(input limits-1 "$H" "$H/none.jsonl" 4 0 0 \
+        '{"rate_limits": {"five_hour": {"used_percentage": 11, "resets_at": 1798078200}, "seven_day": {"used_percentage": 5.4, "resets_at": 1798520400}}}')
+
+    # when
+    out=$(printf '%s' "$json" | run_tool)
+
+    # then
+    check "ends with the limits (got: $out)" 'echo "$out" | grep -q "| 5h 11% · week 5%$"'
+}
+
+scenario_it_should_take_the_cache_expiry_claude_reports() {
+    echo "Scenario: claude 2.1.357 passes prompt_cache.expires_at: it wins over the transcript's estimate (here: cold by the transcript, 30 minutes left by claude)"
+
+    local json out exp
+    # given: a transcript whose 5-minute cache expired, and claude saying 30 minutes left
+    scratch promptcache
+    transcript "$H/t.jsonl" 5m 600
+    exp=$(jq -n '(now + 1800) | floor')
+    json=$(input promptcache-1 "$H" "$H/t.jsonl" 4 0 0 "{\"prompt_cache\": {\"warm\": true, \"ttl\": \"1h\", \"expires_at\": $exp}}")
+
+    # when
+    out=$(printf '%s' "$json" | run_tool)
+
+    # then
+    check "claude's expiry (got: $out)" 'echo "$out" | grep -qE "\| cache (29|30)m$"'
 }
 
 scenario_it_should_print_the_same_under_macos_bash_3_2() {

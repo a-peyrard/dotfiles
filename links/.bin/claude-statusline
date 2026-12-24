@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # claude-statusline — Claude Code's status line (settings.json's statusLine.command): one line from the
 # session's JSON (stdin) and its transcript, e.g.
-#   ~/config/dotfiles  main | heron · auto | Opus 5.5 · xhigh | ctx 42% of 1M | 37 turns | +12 -3 | cache 51m
+#   ~/config/dotfiles  main | heron · auto | Opus 5.5 · xhigh | ctx 42% of 1M | 37 turns | +12 -3 | cache 51m | 5h 11% · week 5%
 # the directory and its git branch; the /rename title and the last prompt's permission mode; model and
 # effort; the context used and the window; the prompts so far (every user message with text, pastes
-# included); the lines this session added and removed; the prompt cache's time left (the last reply's
-# time, plus an hour when the session writes 1-hour cache, else 5 minutes), or cold. A field it can't
-# know yet is left out.
+# included); the lines this session added and removed; the prompt cache's time left (claude's
+# prompt_cache.expires_at, 2.1.357; before it, the last reply's time plus an hour when the session
+# writes 1-hour cache, else 5 minutes), or cold; the 5-hour and weekly limits used, when claude passes
+# them (rate_limits: plans with limits, not a cost-billed host). A field it can't know yet is left out.
 #
 # Every run also saves the JSON as received to ~/.cache/agent-sessions/statusline/<session_id>.json:
 # agent-tower reads the context window from it (agent-freeze prunes old ones).
@@ -20,7 +21,7 @@
 set -uo pipefail
 
 case "${1:-}" in
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     --save) save_only=1 ;;
     "") save_only=0 ;;
     *) echo "claude-statusline: unknown argument: $1 (see --help)" >&2; exit 2 ;;
@@ -91,12 +92,17 @@ jq -r -n --argjson in "$input" --argjson f "$facts" --arg home "$HOME" --arg bra
          else "" end),
         (if $turns == "" then "" elif $turns == "1" then "1 turn" else "\($turns) turns" end),
         (if $added + $removed > 0 then "+\($added) -\($removed)" else "" end),
-        (if $f.reply == null then ""
-         else ($f.reply + (if $f.hour then 3600 else 300 end) - now) as $left
-              | if $left <= 0 then "cold"
-                elif $left < 60 then "cache <1m"
-                else "cache \($left / 60 | rounded)m" end
-         end)
+        ((if $in.prompt_cache.expires_at != null then $in.prompt_cache.expires_at
+          elif $f.reply != null then $f.reply + (if $f.hour then 3600 else 300 end)
+          else null end) as $expires
+         | if $expires == null then ""
+           else ($expires - now) as $left
+                | if $left <= 0 then "cold"
+                  elif $left < 60 then "cache <1m"
+                  else "cache \($left / 60 | rounded)m" end
+           end),
+        both(($in.rate_limits.five_hour.used_percentage // null | if . == null then null else "5h \(rounded)%" end);
+             ($in.rate_limits.seven_day.used_percentage // null | if . == null then null else "week \(rounded)%" end))
       ]
     | map(select(. != "")) | join(" | ")'
 exit 0
